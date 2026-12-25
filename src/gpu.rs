@@ -504,9 +504,12 @@ struct DotKernels {
     quant: ClKernel,
     /// One token, by `GpuMatKind::index`; null for formats that stay with the float kernels.
     gemv: [ClKernel; 8],
-    /// Many tokens at once.
-    gemm: [ClKernel; 8],
+    /// Many tokens at once, by group size as in `DOT_TOKENS`.
+    gemm: [[ClKernel; 2]; 8],
 }
+
+/// Tokens in one group of `DOT_MANY_SRC`.
+const DOT_TOKENS: [usize; 2] = [64, 16];
 
 struct GpuKernels {
     dot: Option<DotKernels>,
@@ -522,7 +525,7 @@ struct GpuKernels {
     /// The same for one token, see `ATTN_ONE_SRC`.
     attn_one: ClKernel,
     attn_join: ClKernel,
-    /// Tokens in one group of `attn_batch`.
+    /// Queries in one group of `attn_batch`.
     attn_nq: usize,
     act_mul: ClKernel,
     embed_q8: ClKernel,
@@ -549,7 +552,7 @@ impl GpuKernels {
         .into_iter()
         .chain(self.gemv)
         .chain(self.gemm)
-        .chain(self.dot.iter().flat_map(|d| d.gemm.into_iter().chain(d.gemv).chain([d.quant])))
+        .chain(self.dot.iter().flat_map(|d| d.gemm.into_iter().flatten().chain(d.gemv).chain([d.quant])))
         {
             if !k.is_null() {
                 let _ = (api.clReleaseKernel)(k);
@@ -1413,8 +1416,6 @@ impl GpuEngine {
         let eps = self.cfg.rms_eps;
         let is_relu2 = if self.cfg.is_relu2 { 1u32 } else { 0u32 };
         let is_norm_rope = if self.is_norm_rope { 1u32 } else { 0u32 };
-        let inv_sqrt_hd = 1.0f32 / (hd as f32).sqrt();
-        let gqa_mul = (self.cfg.num_heads / self.cfg.num_kv_heads) as u32;
         let wg_norm = 128usize.min(self.device.max_wg_size);
 
         let prof = gpu_profile_enabled();
@@ -1491,26 +1492,9 @@ impl GpuEngine {
                     let bufs = [&self.buf_q, &layer.kv_k, &layer.kv_v, &self.buf_parts, &self.buf_attn];
                     enqueue_attn_one(&self.api, self.queue, &self.kernels, bufs, self.cfg.num_heads, kv_dim, hd, start_pos + 1, q_pad);
                 } else {
-                    let ka = if many { self.kernels.attn_batch } else { self.kernels.gqa_attn };
-                    set_arg(&self.api, ka, 0, &self.buf_q.mem);
-                    set_arg(&self.api, ka, 1, &layer.kv_k.mem);
-                    set_arg(&self.api, ka, 2, &layer.kv_v.mem);
-                    set_arg(&self.api, ka, 3, &self.buf_attn.mem);
-                    set_arg(&self.api, ka, 4, &(self.cfg.num_heads as u32));
-                    set_arg(&self.api, ka, 5, &(kv_dim as u32));
-                    set_arg(&self.api, ka, 6, &(hd as u32));
-                    set_arg(&self.api, ka, 7, &gqa_mul);
-                    set_arg(&self.api, ka, 8, &(start_pos as u32));
-                    set_arg(&self.api, ka, 9, &inv_sqrt_hd);
-                    set_arg(&self.api, ka, 10, &(q_pad as u32));
-                    if many {
-                        set_arg(&self.api, ka, 11, &(b as u32));
-                        let (nq, wg) = (self.kernels.attn_nq, 2 * self.kernels.attn_nq);
-                        enqueue_2d(&self.api, self.queue, ka, self.cfg.num_heads * wg, b.div_ceil(nq), wg, 1);
-                    } else {
-                        let wg_att = hd.min(256);
-                        enqueue_2d(&self.api, self.queue, ka, self.cfg.num_heads * wg_att, b, wg_att, 1);
-                    }
+                    let bufs = [&self.buf_q, &layer.kv_k, &layer.kv_v, &self.buf_attn];
+                    let f = if many { enqueue_attn_batch } else { enqueue_attn_plain };
+                    f(&self.api, self.queue, &self.kernels, bufs, self.cfg.num_heads, kv_dim, hd, start_pos, q_pad, b);
                 }
                 sync_t(self.queue, &self.api);
                 if prof { t_attn += ts.elapsed().as_secs_f64() * 1000.0; }
@@ -1595,7 +1579,7 @@ impl GpuEngine {
 
     /// Multiplies the matrices of `jobs` (matrix, result, add to the result, stride of the result) by the same input.
     unsafe fn enqueue_mats(&self, x: &GpuBuf, b: usize, jobs: &[(&GpuMatrix, &GpuBuf, u32, usize)]) {
-        let fits = |m: &GpuMatrix| self.kernels.dot.as_ref().filter(|d| !d.gemm[m.kind.index()].is_null());
+        let fits = |m: &GpuMatrix| self.kernels.dot.as_ref().filter(|d| !d.gemv[m.kind.index()].is_null());
         if let Some(d) = jobs.iter().find_map(|j| fits(j.0)) {
             enqueue_quant(&self.api, self.queue, d, x, &self.buf_quant, jobs[0].0.bpr, b);
         }
@@ -1798,6 +1782,57 @@ unsafe fn enqueue_attn_one(
     enqueue_1d(api, queue, j, out_stride.next_multiple_of(64), 64);
 }
 
+/// Attention of `b` tokens; `bufs`: queries, keys, values, the result.
+#[allow(clippy::too_many_arguments)]
+unsafe fn enqueue_attn_batch(
+    api: &OpenClApi,
+    queue: ClCommandQueue,
+    kernels: &GpuKernels,
+    bufs: [&GpuBuf; 4],
+    heads: usize,
+    kv_dim: usize,
+    hd: usize,
+    start_pos: usize,
+    out_stride: usize,
+    b: usize,
+) {
+    let (k, nq) = (kernels.attn_batch, kernels.attn_nq);
+    let kv_heads = kv_dim / hd;
+    for (i, m) in bufs.iter().enumerate() {
+        set_arg(api, k, i as u32, &m.mem);
+    }
+    for (i, v) in [(4, heads), (5, kv_dim), (6, start_pos), (8, out_stride), (9, b)] {
+        set_arg(api, k, i, &(v as u32));
+    }
+    set_arg(api, k, 7, &(1.0f32 / (hd as f32).sqrt()));
+    enqueue_2d(api, queue, k, kv_heads * 2 * nq, b.div_ceil(nq / (heads / kv_heads)), 2 * nq, 1);
+}
+
+/// The same with the simple kernel, for head sizes that the others do not take.
+#[allow(clippy::too_many_arguments)]
+unsafe fn enqueue_attn_plain(
+    api: &OpenClApi,
+    queue: ClCommandQueue,
+    kernels: &GpuKernels,
+    bufs: [&GpuBuf; 4],
+    heads: usize,
+    kv_dim: usize,
+    hd: usize,
+    start_pos: usize,
+    out_stride: usize,
+    b: usize,
+) {
+    let k = kernels.gqa_attn;
+    for (i, m) in bufs.iter().enumerate() {
+        set_arg(api, k, i as u32, &m.mem);
+    }
+    for (i, v) in [(4, heads), (5, kv_dim), (6, hd), (7, heads * hd / kv_dim), (8, start_pos), (10, out_stride)] {
+        set_arg(api, k, i, &(v as u32));
+    }
+    set_arg(api, k, 9, &(1.0f32 / (hd as f32).sqrt()));
+    enqueue_2d(api, queue, k, heads * hd.min(256), b, hd.min(256), 1);
+}
+
 /// Turns `b` tokens of `x` into 8 bits.
 unsafe fn enqueue_quant(api: &OpenClApi, queue: ClCommandQueue, dot: &DotKernels, x: &GpuBuf, quant: &[GpuBuf; 3], bpr: usize, b: usize) {
     set_arg(api, dot.quant, 0, &x.mem);
@@ -1822,7 +1857,8 @@ unsafe fn enqueue_dot(
     out_stride: usize,
 ) {
     let kind = mat.kind.index();
-    let k = if b == 1 { dot.gemv[kind] } else { dot.gemm[kind] };
+    let size = usize::from(b <= DOT_TOKENS[1]);
+    let k = if b == 1 { dot.gemv[kind] } else { dot.gemm[kind][size] };
     set_arg(api, k, 0, &mat.buf.mem);
     for (i, q) in quant.iter().enumerate() {
         set_arg(api, k, 1 + i as u32, &q.mem);
@@ -1836,8 +1872,8 @@ unsafe fn enqueue_dot(
         enqueue_1d(api, queue, k, mat.rows.div_ceil(4) * 32, 32);
         return;
     }
-    let local = 16 * b.min(64).div_ceil(8);
-    enqueue_2d(api, queue, k, mat.rows.div_ceil(64) * local, b.div_ceil(64), local, 1);
+    let toks = DOT_TOKENS[size];
+    enqueue_2d(api, queue, k, mat.rows.div_ceil(64) * 2 * toks, b.div_ceil(toks), 2 * toks, 1);
 }
 
 #[inline]
@@ -2148,11 +2184,15 @@ unsafe fn dot_kernels(api: &OpenClApi, ctx: ClContext, dev: ClDeviceId) -> Optio
         return None;
     }
     let mut src = String::from(DOT_HELPERS);
-    for (_, name, groups, min, body) in DOT_FORMATS {
-        src.push_str(&DOT_SRC.replace("$BODY", body).replace("$NAME", name).replace("$G", groups).replace("$MIN", min));
+    for (_, name, groups, min, scale, body) in DOT_FORMATS {
+        let fill = |s: &str| s.replace("$NAME", name).replace("$G", groups).replace("$MIN", min).replace("$SC", scale);
+        src.push_str(&fill(&DOT_SRC.replace("$BODY", body)));
+        for toks in DOT_TOKENS {
+            src.push_str(&fill(&DOT_MANY_SRC.replace("$TOKS", &toks.to_string())));
+        }
     }
     let program = build_program(api, ctx, dev, &src, "-cl-fast-relaxed-math").ok()?;
-    let mut kernels = DotKernels { program, quant: ptr::null_mut(), gemv: [ptr::null_mut(); 8], gemm: [ptr::null_mut(); 8] };
+    let mut kernels = DotKernels { program, quant: ptr::null_mut(), gemv: [ptr::null_mut(); 8], gemm: [[ptr::null_mut(); 2]; 8] };
     let make = |name: &str| {
         let mut err: ClInt = 0;
         let name = CString::new(name).unwrap();
@@ -2161,7 +2201,7 @@ unsafe fn dot_kernels(api: &OpenClApi, ctx: ClContext, dev: ClDeviceId) -> Optio
     kernels.quant = make("quant8");
     for (kind, name, ..) in DOT_FORMATS {
         kernels.gemv[kind] = make(&format!("dotv_{name}"));
-        kernels.gemm[kind] = make(&format!("dot_{name}"));
+        kernels.gemm[kind] = DOT_TOKENS.map(|toks| make(&format!("dot{toks}_{name}")));
     }
     Some(kernels)
 }
@@ -2185,7 +2225,7 @@ unsafe fn init_opencl_context(
 
     let mut local_mem = 0u64;
     let _ = (api.clGetDeviceInfo)(dev, CL_DEVICE_LOCAL_MEM_SIZE, 8, &mut local_mem as *mut u64 as *mut c_void, ptr::null_mut());
-    let attn_nq = attn_group_tokens(head_dim, local_mem as usize);
+    let attn_nq = attn_group_queries(head_dim, gqa, local_mem as usize);
     let keys = if gqa > 4 { 16 } else { 32 };
     let one_local = keys * gqa * (head_dim + 4) + 8 * head_dim + 8;
     let one = head_dim > 0 && head_dim % 32 == 0 && head_dim <= 256 && one_local as u64 <= local_mem;
@@ -2271,13 +2311,13 @@ const GPU_FORMATS: [(&str, &str, &str); 8] = [
     return convert_float4(((const __global char4*)(t + 72u + s * 128u + r * 32u))[w]) * d;"#),
 ];
 
-/// Tokens that one group of `attn_batch` takes, 0 when the kernel cannot be used. Queries, 32 keys and their scores
-/// must fit in the local memory.
-fn attn_group_tokens(head_dim: usize, local_mem: usize) -> usize {
+/// Queries that one group of `attn_batch` takes, 0 when the kernel cannot be used: they, 32 keys and the weights must fit
+/// in local memory.
+fn attn_group_queries(head_dim: usize, gqa: usize, local_mem: usize) -> usize {
     if head_dim == 0 || head_dim % 32 != 0 {
         return 0;
     }
-    [32, 16].into_iter().find(|nq| (nq * head_dim + 32 * head_dim + 33 * nq) * 4 + 1024 <= local_mem).unwrap_or(0)
+    [64, 32].into_iter().find(|nq| gqa <= *nq && nq * head_dim * 2 + 128 * head_dim + 160 * nq + 512 <= local_mem).unwrap_or(0)
 }
 
 /// Full text of the program: the fixed kernels, one batch kernel for each weight format, batch attention.
@@ -2490,95 +2530,118 @@ fn attn_stretch(end: usize) -> (usize, usize) {
     (keys, end.div_ceil(keys))
 }
 
-/// Attention of one head for `NQ` tokens. 32 keys at a time are opened into local memory, scored against all the tokens,
-/// then their values are added with a running softmax. `HD` is the head size, a multiple of 32.
+/// Attention for many tokens. A group takes one head of the past and `NQ` queries: `NT` tokens of each of the `GQ` heads
+/// that share it. 32 keys at a time go into local memory; their values are asked for in the same breath, so the card waits
+/// for its memory once. A thread scores 4 queries against 4 keys, then adds the values to `HD / 8` columns of the 4
+/// queries with a running softmax. `HD` is the head size, a multiple of 32.
 const ATTN_BATCH_SRC: &str = r#"
 #define QT (NQ / 4)
 #define HD4 (HD / 4)
-__kernel void attn_batch(
+#define NT (NQ / GQ)
+#define TH (2 * NQ)
+// 8 values of the past in one read
+#define READS (32 * (HD / 8) / TH)
+inline float8 open8(ushort8 v) { return vload_half8(0, (const half*)&v); }
+inline float4 open4(ushort4 v) { return vload_half4(0, (const half*)&v); }
+__kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void attn_batch(
     const __global float* q,
-    const __global half* kv_k,
-    const __global half* kv_v,
+    const __global ushort* kv_k,
+    const __global ushort* kv_v,
     __global float* out,
     uint num_heads,
     uint kv_dim,
-    uint hd,
-    uint gqa_mul,
     uint start_pos,
     float inv_sqrt_hd,
     uint out_stride,
     uint b_cnt
 ) {
-    uint lid = get_local_id(0), threads = get_local_size(0);
-    uint hq = get_group_id(0), tok0 = get_group_id(1) * NQ;
+    uint lid = get_local_id(0), hkv = get_group_id(0), tok0 = get_group_id(1) * NT;
     uint qt = lid % QT, kt = lid / QT;
-    uint q_dim = num_heads * HD, kv_off = (hq / gqa_mul) * HD;
-    __local float4 lq[HD * QT];
+    uint q_dim = num_heads * HD;
+    __local ushort4 lq[HD * QT];
     __local float4 lk[HD * 8];
-    __local float ls[32 * NQ];
-    __local float lr[NQ];
+    __local float4 lw[32 * QT];
+    __local float4 lt[8 * QT];
 
-    for (uint id = lid; id < NQ * HD4; id += threads) {
-        uint i = id / HD4, w = id % HD4;
+    for (uint id = lid; id < NQ * HD4; id += TH) {
+        uint u = id / HD4, w = id % HD4, g = u / NT, tok = tok0 + u % NT;
         float4 v = (float4)0.0f;
-        if (tok0 + i < b_cnt) v = vload4(0, q + (tok0 + i) * q_dim + hq * HD + w * 4u);
-        __local float* o = (__local float*)lq;
-        o[(w * 4u) * NQ + i] = v.s0;
-        o[(w * 4u + 1u) * NQ + i] = v.s1;
-        o[(w * 4u + 2u) * NQ + i] = v.s2;
-        o[(w * 4u + 3u) * NQ + i] = v.s3;
+        if (g < GQ && tok < b_cnt) v = vload4(0, q + tok * q_dim + (hkv * GQ + g) * HD + w * 4u) * inv_sqrt_hd;
+        __local half* o = (__local half*)lq;
+        vstore_half(v.s0, (w * 4u) * NQ + u, o);
+        vstore_half(v.s1, (w * 4u + 1u) * NQ + u, o);
+        vstore_half(v.s2, (w * 4u + 2u) * NQ + u, o);
+        vstore_half(v.s3, (w * 4u + 3u) * NQ + u, o);
     }
+    // The last key each of the 4 queries may see.
+    int4 last;
+    last.s0 = (int)(start_pos + tok0 + (qt * 4u) % NT);
+    last.s1 = (int)(start_pos + tok0 + (qt * 4u + 1u) % NT);
+    last.s2 = (int)(start_pos + tok0 + (qt * 4u + 2u) % NT);
+    last.s3 = (int)(start_pos + tok0 + (qt * 4u + 3u) % NT);
     float4 acc[4][HD / 32];
     for (uint i = 0; i < 4u; ++i) for (uint j = 0; j < HD / 32; ++j) acc[i][j] = (float4)0.0f;
-    float best = -1e30f, sum = 0.0f;
-    uint end = start_pos + min(tok0 + NQ, b_cnt);
+    float4 best = (float4)-1e30f, sum = (float4)0.0f;
+    uint end = start_pos + min(tok0 + NT, b_cnt);
+    const __global ushort8* keys = (const __global ushort8*)(kv_k + hkv * HD);
+    const __global ushort8* vals = (const __global ushort8*)(kv_v + hkv * HD);
+    uint step = kv_dim / 8u;
 
     for (uint t0 = 0; t0 < end; t0 += 32u) {
-        for (uint id = lid; id < HD * 8; id += threads) {
-            uint i = id / HD4, w = id % HD4;
-            float4 v = (float4)0.0f;
-            if (t0 + i < end) v = vload_half4(0, kv_k + (t0 + i) * kv_dim + kv_off + w * 4u);
-            __local float* o = (__local float*)lk;
-            o[(w * 4u) * 32u + i] = v.s0;
-            o[(w * 4u + 1u) * 32u + i] = v.s1;
-            o[(w * 4u + 2u) * 32u + i] = v.s2;
-            o[(w * 4u + 3u) * 32u + i] = v.s3;
+        ushort8 rk[READS], rv[READS];
+        #pragma unroll
+        for (uint n = 0; n < READS; ++n) {
+            uint id = lid + n * TH;
+            uint at = min(t0 + id / (HD / 8), end - 1u) * step + id % (HD / 8);
+            rk[n] = keys[at];
+            rv[n] = vals[at];
+        }
+        #pragma unroll
+        for (uint n = 0; n < READS; ++n) {
+            uint id = lid + n * TH, i = id / (HD / 8);
+            __local float* o = (__local float*)lk + (id % (HD / 8)) * 256u + i;
+            float8 v = open8(rk[n]);
+            o[0] = v.s0;
+            o[32] = v.s1;
+            o[64] = v.s2;
+            o[96] = v.s3;
+            o[128] = v.s4;
+            o[160] = v.s5;
+            o[192] = v.s6;
+            o[224] = v.s7;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         float4 s0 = (float4)0.0f, s1 = (float4)0.0f, s2 = (float4)0.0f, s3 = (float4)0.0f;
         for (uint d = 0; d < HD; ++d) {
-            float4 a = lq[d * QT + qt], k = lk[d * 8u + kt];
+            float4 a = open4(lq[d * QT + qt]), k = lk[d * 8u + kt];
             s0 = fma(a, (float4)k.s0, s0);
             s1 = fma(a, (float4)k.s1, s1);
             s2 = fma(a, (float4)k.s2, s2);
             s3 = fma(a, (float4)k.s3, s3);
         }
-        vstore4(s0 * inv_sqrt_hd, 0, ls + (kt * 4u) * NQ + qt * 4u);
-        vstore4(s1 * inv_sqrt_hd, 0, ls + (kt * 4u + 1u) * NQ + qt * 4u);
-        vstore4(s2 * inv_sqrt_hd, 0, ls + (kt * 4u + 2u) * NQ + qt * 4u);
-        vstore4(s3 * inv_sqrt_hd, 0, ls + (kt * 4u + 3u) * NQ + qt * 4u);
+        int key = (int)(t0 + kt * 4u);
+        s0 = select((float4)-1e30f, s0, (int4)key <= last);
+        s1 = select((float4)-1e30f, s1, (int4)(key + 1) <= last);
+        s2 = select((float4)-1e30f, s2, (int4)(key + 2) <= last);
+        s3 = select((float4)-1e30f, s3, (int4)(key + 3) <= last);
+        lt[lid] = fmax(fmax(s0, s1), fmax(s2, s3));
         barrier(CLK_LOCAL_MEM_FENCE);
-        if (lid < NQ) {
-            uint pos = start_pos + tok0 + lid;
-            uint n = (t0 <= pos) ? min(32u, pos - t0 + 1u) : 0u;
-            float top = best;
-            for (uint i = 0; i < n; ++i) top = fmax(top, ls[i * NQ + lid]);
-            float keep = exp(best - top);
-            sum *= keep;
-            for (uint i = 0; i < 32u; ++i) {
-                float w = (i < n) ? exp(ls[i * NQ + lid] - top) : 0.0f;
-                ls[i * NQ + lid] = w;
-                sum += w;
-            }
-            lr[lid] = keep;
-            best = top;
-        }
-        for (uint id = lid; id < HD * 8; id += threads) {
-            uint i = id / HD4, w = id % HD4;
-            lk[id] = (t0 + i < end) ? vload_half4(0, kv_v + (t0 + i) * kv_dim + kv_off + w * 4u) : (float4)0.0f;
-        }
+        float4 top = best;
+        for (uint i = 0; i < 8u; ++i) top = fmax(top, lt[i * QT + qt]);
+        float4 keep = exp(best - top);
+        best = top;
+        s0 = exp(s0 - top);
+        s1 = exp(s1 - top);
+        s2 = exp(s2 - top);
+        s3 = exp(s3 - top);
+        sum = sum * keep + (s0 + s1) + (s2 + s3);
+        lw[(kt * 4u) * QT + qt] = s0;
+        lw[(kt * 4u + 1u) * QT + qt] = s1;
+        lw[(kt * 4u + 2u) * QT + qt] = s2;
+        lw[(kt * 4u + 3u) * QT + qt] = s3;
+        #pragma unroll
+        for (uint n = 0; n < READS; ++n) ((__local float8*)lk)[lid + n * TH] = open8(rv[n]);
         barrier(CLK_LOCAL_MEM_FENCE);
-        float4 keep = vload4(qt, lr);
         for (uint j = 0; j < HD / 32; ++j) {
             acc[0][j] *= keep.s0;
             acc[1][j] *= keep.s1;
@@ -2586,7 +2649,7 @@ __kernel void attn_batch(
             acc[3][j] *= keep.s3;
         }
         for (uint i = 0; i < 32u; ++i) {
-            float4 w = vload4(0, ls + i * NQ + qt * 4u);
+            float4 w = lw[i * QT + qt];
             for (uint j = 0; j < HD / 32; ++j) {
                 float4 v = lk[i * HD4 + kt * (HD / 32) + j];
                 acc[0][j] = fma((float4)w.s0, v, acc[0][j]);
@@ -2597,77 +2660,66 @@ __kernel void attn_batch(
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
-    if (lid < NQ) lr[lid] = 1.0f / sum;
+    lt[lid] = sum;
     barrier(CLK_LOCAL_MEM_FENCE);
+    sum = (float4)0.0f;
+    for (uint i = 0; i < 8u; ++i) sum += lt[i * QT + qt];
+    float inv[4];
+    vstore4(1.0f / sum, 0, inv);
     for (uint i = 0; i < 4u; ++i) {
-        uint tok = tok0 + qt * 4u + i;
-        if (tok >= b_cnt) break;
-        float inv = lr[qt * 4u + i];
-        __global float* o = out + tok * out_stride + hq * HD + kt * (HD / 8);
-        for (uint j = 0; j < HD / 32; ++j) vstore4(acc[i][j] * inv, j, o);
+        uint u = qt * 4u + i, g = u / NT, tok = tok0 + u % NT;
+        if (g >= GQ || tok >= b_cnt) continue;
+        __global float* o = out + tok * out_stride + (hkv * GQ + g) * HD + kt * (HD / 8);
+        for (uint j = 0; j < HD / 32; ++j) vstore4(acc[i][j] * inv[i], j, o);
     }
-    if (hq == 0u && lid < NQ && tok0 + lid < b_cnt) {
+    if (hkv == 0u && lid < NT && tok0 + lid < b_cnt) {
         for (uint z = q_dim; z < out_stride; ++z) out[(tok0 + lid) * out_stride + z] = 0.0f;
     }
 }
 "#;
 
-/// Formats of `DOT_SRC`: place in `GPU_FORMATS`, name, scales in a sub-block of 32 values, 1 if it has minimums, and the
-/// functions `wq` (values `4 * w ..` of sub-blocks `2 * p` and `2 * p + 1` as signed bytes), `sq` (whole-number scale) and
-/// `wv` (half `h`, 16 values, of both sub-blocks).
-const DOT_FORMATS: [(usize, &str, &str, &str, &str); 4] = [
-    (0, "q4", "1u", "1", r#"
-inline uint2 wq_q4(const __global uchar* t, uint r, uint p, uint w) {
-    uint v = ((const __global uint*)(t + 80u + p * 128u + r * 32u))[w];
-    return (uint2)(v, v >> 4) & 0x0F0F0F0Fu;
+/// Formats of `DOT_SRC`: place in `GPU_FORMATS`, name, scales in a sub-block of 32 values, 1 if it has minimums, type of
+/// the scales, and the functions. `raw` reads half `h` (16 values of each) of sub-blocks `2 * p` and `2 * p + 1`, `opened`
+/// makes signed bytes of it, `sq` is a whole-number scale. Reading and opening are apart so that nobody waits for a read
+/// before its values are needed.
+const DOT_FORMATS: [(usize, &str, &str, &str, &str, &str); 4] = [
+    (0, "q4", "1u", "1", "uchar4", r#"
+inline uint8 raw_q4(const __global uchar* t, uint r, uint p, uint h) {
+    return (uint8)(((const __global uint4*)(t + 80u + p * 128u + r * 32u))[h], (uint4)0u);
 }
-inline int sq_q4(const __global uchar* t, uint r, uint s, uint h) { return t[16u + s * 4u + r]; }
-inline uint8 wv_q4(const __global uchar* t, uint r, uint p, uint h) {
-    uint4 v = ((const __global uint4*)(t + 80u + p * 128u + r * 32u))[h];
-    return (uint8)(v, v >> 4) & 0x0F0F0F0Fu;
-}"#),
-    (4, "q5k", "1u", "1", r#"
-inline uint2 wq_q5k(const __global uchar* t, uint r, uint p, uint w) {
-    uint v = ((const __global uint*)(t + 80u + p * 128u + r * 32u))[w];
-    uint h = ((const __global uint*)(t + 592u + r * 32u))[w] >> (2u * p);
-    return ((uint2)(v, v >> 4) & 0x0F0F0F0Fu) | (((uint2)(h, h >> 1) & 0x01010101u) << 4);
+inline uint8 opened_q4(uint8 v, uint p) { return (uint8)(v.lo, v.lo >> 4) & 0x0F0F0F0Fu; }
+inline int sq_q4(const __global uchar* t, uint r, uint s, uint h) { return t[16u + s * 4u + r]; }"#),
+    (4, "q5k", "1u", "1", "uchar4", r#"
+inline uint8 raw_q5k(const __global uchar* t, uint r, uint p, uint h) {
+    return (uint8)(((const __global uint4*)(t + 80u + p * 128u + r * 32u))[h], ((const __global uint4*)(t + 592u + r * 32u))[h]);
 }
-inline int sq_q5k(const __global uchar* t, uint r, uint s, uint h) { return t[16u + s * 4u + r]; }
-inline uint8 wv_q5k(const __global uchar* t, uint r, uint p, uint h) {
-    uint4 v = ((const __global uint4*)(t + 80u + p * 128u + r * 32u))[h];
-    uint4 b = ((const __global uint4*)(t + 592u + r * 32u))[h] >> (2u * p);
-    return ((uint8)(v, v >> 4) & 0x0F0F0F0Fu) | (((uint8)(b, b >> 1) & 0x01010101u) << 4);
-}"#),
-    (6, "q6", "2u", "0", r#"
-inline uint2 wq_q6(const __global uchar* t, uint r, uint p, uint w) {
-    uint v = ((const __global uint*)(t + 72u + p * 128u + r * 32u))[w];
-    uint h = ((const __global uint*)(t + 584u + (p >> 1) * 128u + r * 32u))[w] >> (4u * (p & 1u));
-    uint2 q = ((uint2)(v, v >> 4) & 0x0F0F0F0Fu) | (((uint2)(h, h >> 2) & 0x03030303u) << 4);
-    // minus 32 in every byte: turn bit 5 over and copy it to bits 6 and 7
-    q ^= 0x20202020u;
-    uint2 top = q & 0x20202020u;
-    return q | (top << 1) | (top << 2);
+inline uint8 opened_q5k(uint8 v, uint p) {
+    uint4 b = v.hi >> (2u * p);
+    return ((uint8)(v.lo, v.lo >> 4) & 0x0F0F0F0Fu) | (((uint8)(b, b >> 1) & 0x01010101u) << 4);
 }
-inline int sq_q6(const __global uchar* t, uint r, uint s, uint h) { return ((const __global char*)t)[8u + (s * 2u + h) * 4u + r]; }
-inline uint8 wv_q6(const __global uchar* t, uint r, uint p, uint h) {
+inline int sq_q5k(const __global uchar* t, uint r, uint s, uint h) { return t[16u + s * 4u + r]; }"#),
+    (6, "q6", "2u", "0", "char4", r#"
+inline uint8 raw_q6(const __global uchar* t, uint r, uint p, uint h) {
     const __global uint2* a = (const __global uint2*)(t + 72u + p * 128u + r * 32u) + h * 2u;
     const __global uint2* c = (const __global uint2*)(t + 584u + (p >> 1) * 128u + r * 32u) + h * 2u;
-    uint4 v = (uint4)(a[0], a[1]), b = (uint4)(c[0], c[1]) >> (4u * (p & 1u));
-    uint8 q = ((uint8)(v, v >> 4) & 0x0F0F0F0Fu) | (((uint8)(b, b >> 2) & 0x03030303u) << 4);
+    return (uint8)(a[0], a[1], c[0], c[1]);
+}
+inline uint8 opened_q6(uint8 v, uint p) {
+    uint4 b = v.hi >> (4u * (p & 1u));
+    uint8 q = ((uint8)(v.lo, v.lo >> 4) & 0x0F0F0F0Fu) | (((uint8)(b, b >> 2) & 0x03030303u) << 4);
+    // minus 32 in every byte: turn bit 5 over and copy it to bits 6 and 7
     q ^= 0x20202020u;
     uint8 top = q & 0x20202020u;
     return q | (top << 1) | (top << 2);
-}"#),
-    (7, "q8", "2u", "0", r#"
-inline uint2 wq_q8(const __global uchar* t, uint r, uint p, uint w) {
-    const __global uint* v = (const __global uint*)(t + 72u + p * 256u + r * 32u);
-    return (uint2)(v[w], v[w + 32u]);
 }
-inline int sq_q8(const __global uchar* t, uint r, uint s, uint h) { return ((const __global char*)t)[8u + (s * 2u + h) * 4u + r]; }
-inline uint8 wv_q8(const __global uchar* t, uint r, uint p, uint h) {
+inline int sq_q6(const __global uchar* t, uint r, uint s, uint h) { return ((const __global char*)t)[8u + (s * 2u + h) * 4u + r]; }"#),
+    (7, "q8", "2u", "0", "char4", r#"
+inline uint8 raw_q8(const __global uchar* t, uint r, uint p, uint h) {
     const __global uint2* v = (const __global uint2*)(t + 72u + p * 256u + r * 32u) + h * 2u;
     return (uint8)(v[0], v[1], v[16], v[17]);
-}"#),
+}
+inline uint8 opened_q8(uint8 v, uint p) { return v; }
+inline int sq_q8(const __global uchar* t, uint r, uint s, uint h) { return ((const __global char*)t)[8u + (s * 2u + h) * 4u + r]; }"#),
 ];
 
 const DOT_HELPERS: &str = r#"
@@ -2703,8 +2755,7 @@ __kernel void quant8(const __global float* x, __global char* xq, __global float*
 }
 "#;
 
-/// `GEMM_SRC` in whole numbers, as the CPU does it: inputs in 8 bits, four products in one instruction. 64 columns at a
-/// time are opened into local memory; the float scales are applied once for 256 columns.
+/// One token in whole numbers, as the CPU does it: inputs in 8 bits, four products in one instruction.
 const DOT_SRC: &str = r#"$BODY
 // One token. 8 threads share a row, each takes 32 of every 256 columns.
 __kernel void dotv_$NAME(
@@ -2728,7 +2779,7 @@ __kernel void dotv_$NAME(
         const __global uchar* t = tiles + (ulong)(rg * bpr) * (ulong)stride;
         const __global uint4* x = xq + p * 4u + h;
         for (uint b = 0; b < bpr; ++b, t += stride, x += 16) {
-            uint8 w = wv_$NAME(t, r, p, h);
+            uint8 w = opened_$NAME(raw_$NAME(t, r, p, h), p);
             uint4 e = x[0], o = x[2];
             int a = dp(w.s0, e.s0, dp(w.s1, e.s1, dp(w.s2, e.s2, dp(w.s3, e.s3, 0))));
             int c = dp(w.s4, o.s0, dp(w.s5, o.s1, dp(w.s6, o.s2, dp(w.s7, o.s3, 0))));
@@ -2747,9 +2798,27 @@ __kernel void dotv_$NAME(
         out[row] = (add_res != 0u) ? out[row] + v : v;
     }
 }
-__kernel void dot_$NAME(
+"#;
+
+/// 64 rows by `TOKS` tokens. 64 columns at a time are opened into local memory; the next 64 are asked for before the
+/// present ones are multiplied, so the card does not wait for its memory. Scales, minimums and sums of the inputs come
+/// once for 256 columns.
+const DOT_MANY_SRC: &str = r#"
+#undef TOKS
+#undef TH
+#undef RW
+#undef RS
+#undef ASK
+#define TOKS $TOKS
+#define TH (2 * TOKS)
+#define RW (128 / TH)
+#define RS ((64 * $G + TH - 1) / TH)
+#define ASK(at, pair) \
+    _Pragma("unroll") for (uint n = 0; n < RW; ++n) nw[n] = raw_$NAME(wt[n] + (at) * stride, wr[n] & 3u, pair, wh[n]); \
+    _Pragma("unroll") for (uint n = 0; n < 2u; ++n) nx[n] = xp[n][(at) * 16u + (pair) * 4u];
+__kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void dot$TOKS_$NAME(
     const __global uchar* tiles,
-    const __global uint* xq,
+    const __global uint4* xq,
     const __global float* xs,
     const __global int* sums,
     __global float* out,
@@ -2760,113 +2829,175 @@ __kernel void dot_$NAME(
     uint add_res,
     uint out_stride
 ) {
-    uint lid = get_local_id(0), threads = get_local_size(0);
-    uint row0 = get_group_id(0) * 64u, tok0 = get_group_id(1) * 64u;
-    uint rt = lid & 15u, ct = lid >> 4, toks = (threads >> 4) * 8u;
+    uint lid = get_local_id(0), row0 = get_group_id(0) * 64u, tok0 = get_group_id(1) * TOKS;
+    uint rt = lid & 15u, ct = lid >> 4;
+    uint last_tile = (rows - 1u) >> 2, last_tok = b_cnt - 1u;
     __local uint4 la[16 * 16];
-    __local uint8 lb[16 * 8];
-    __local int4 lsc[4 * 16];
-    __local int4 lmn[2 * 16];
-    __local int8 lsum[2 * 8];
-    __local float ld[64];
-    __local float lm[64];
-    __local float lx[64];
+    __local uint8 lb[16 * (TOKS / 8)];
+    __local $SC lsc[8 * $G * 16];
+    __local uchar4 lmn[8 * 16];
+    __local short8 lsum[8 * (TOKS / 8)];
+    __local float4 ld[16];
+    __local float4 lm[16];
+    __local float8 lx[TOKS / 8];
     float8 c0 = (float8)0.0f, c1 = (float8)0.0f, c2 = (float8)0.0f, c3 = (float8)0.0f;
 
+    // What this thread brings: 16 values of two sub-blocks of a row, 16 of a token.
+    uint wr[RW], wh[RW], xn[2], xh[2];
+    const __global uchar* wt[RW];
+    const __global uint4* xp[2];
+    #pragma unroll
+    for (uint n = 0; n < RW; ++n) {
+        uint id = lid + n * TH;
+        wr[n] = id >> 1;
+        wh[n] = id & 1u;
+        wt[n] = tiles + (ulong)(min((row0 + wr[n]) >> 2, last_tile) * bpr) * (ulong)stride;
+    }
+    #pragma unroll
+    for (uint n = 0; n < 2u; ++n) {
+        uint id = lid + n * TH;
+        xn[n] = id >> 2;
+        xh[n] = id & 3u;
+        xp[n] = xq + min(tok0 + xn[n], last_tok) * bpr * 16u + xh[n];
+    }
+    uint8 nw[RW];
+    uint4 nx[2];
+    ASK(0u, 0u)
+
     for (uint b = 0; b < bpr; ++b) {
-        int8 p0 = (int8)0, p1 = (int8)0, p2 = (int8)0, p3 = (int8)0;
-        int8 m0 = (int8)0, m1 = (int8)0, m2 = (int8)0, m3 = (int8)0;
-        for (uint pr = 0; pr < 4u; ++pr) {
-            for (uint id = lid; id < 512u; id += threads) {
-                uint i = id >> 3, w = id & 7u, row = row0 + i;
-                uint2 v = (uint2)0u;
-                if (row < rows) v = wq_$NAME(tiles + (ulong)((row >> 2) * bpr + b) * (ulong)stride, row & 3u, pr, w);
-                ((__local uint*)la)[w * 64u + i] = v.s0;
-                ((__local uint*)la)[(w + 8u) * 64u + i] = v.s1;
+        uint2 s[RS], dd = (uint2)0u, dm = (uint2)0u;
+        float f = 0.0f;
+        #pragma unroll
+        for (uint n = 0; n < RS; ++n) {
+            uint id = min(lid + n * TH, 64u * $G - 1u);
+            s[n] = ((const __global uint2*)(tiles + (ulong)(min((row0 >> 2) + id / (4u * $G), last_tile) * bpr + b) * (ulong)stride + ($MIN ? 16u : 8u)))[id % (4u * $G)];
+        }
+#if $MIN
+        uint2 mn[RS];
+        int4 u = *(const __global int4*)(sums + (min(tok0 + (lid >> 1), last_tok) * bpr + b) * 8u + (lid & 1u) * 4u);
+        #pragma unroll
+        for (uint n = 0; n < RS; ++n) {
+            uint id = min(lid + n * TH, 63u);
+            mn[n] = ((const __global uint2*)(tiles + (ulong)(min((row0 + id) >> 2, last_tile) * bpr + b) * (ulong)stride + 48u))[id & 3u];
+        }
+#endif
+        if (lid < 16u) {
+            const __global uint2* t = (const __global uint2*)(tiles + (ulong)(min((row0 >> 2) + lid, last_tile) * bpr + b) * (ulong)stride);
+            dd = t[0];
+#if $MIN
+            dm = t[1];
+#endif
+        }
+        if (lid < TOKS) f = xs[min(tok0 + lid, last_tok) * bpr + b];
+        #pragma unroll
+        for (uint n = 0; n < RS; ++n) {
+            uint id = lid + n * TH;
+            if (id < 64u * $G) {
+                __local uint* o = (__local uint*)lsc + (id % (4u * $G)) * 32u + id / (4u * $G);
+                o[0] = s[n].s0;
+                o[16] = s[n].s1;
             }
-            for (uint id = lid; id < 128u * $G; id += threads) {
-                uint i = id / (2u * $G), g = id % (2u * $G), row = row0 + i;
-                int v = 0;
-                if (row < rows) v = sq_$NAME(tiles + (ulong)((row >> 2) * bpr + b) * (ulong)stride, row & 3u, pr * 2u + g / $G, g % $G);
-                ((__local int*)lsc)[g * 64u + i] = v;
-            }
-            for (uint id = lid; id < toks * 4u; id += threads) {
-                uint i = id >> 2, w = id & 3u;
-                uint4 v = (uint4)0u;
-                if (tok0 + i < b_cnt) v = vload4(w, xq + ((tok0 + i) * bpr + b) * 64u + pr * 16u);
-                __local uint* o = (__local uint*)lb + w * 256u + i;
+        }
+#if $MIN
+        #pragma unroll
+        for (uint n = 0; n < RS; ++n) {
+            uint id = lid + n * TH;
+            if (id < 64u) {
+                uchar8 v = as_uchar8(mn[n]);
+                __local uchar* o = (__local uchar*)lmn + id;
                 o[0] = v.s0;
                 o[64] = v.s1;
                 o[128] = v.s2;
                 o[192] = v.s3;
+                o[256] = v.s4;
+                o[320] = v.s5;
+                o[384] = v.s6;
+                o[448] = v.s7;
             }
-#if $MIN
-            for (uint id = lid; id < 128u; id += threads) {
-                uint i = id >> 1, s = id & 1u, row = row0 + i;
-                int v = 0;
-                if (row < rows) v = tiles[(ulong)((row >> 2) * bpr + b) * (ulong)stride + 48u + (row & 3u) * 8u + pr * 2u + s];
-                ((__local int*)lmn)[s * 64u + i] = v;
-            }
-            for (uint id = lid; id < toks * 2u; id += threads) {
-                uint i = id >> 1, s = id & 1u;
-                ((__local int*)lsum)[s * 64u + i] = (tok0 + i < b_cnt) ? sums[((tok0 + i) * bpr + b) * 8u + pr * 2u + s] : 0;
-            }
+        }
+        {
+            __local short* o = (__local short*)lsum + (lid & 1u) * 4u * TOKS + (lid >> 1);
+            o[0] = (short)u.s0;
+            o[TOKS] = (short)u.s1;
+            o[2 * TOKS] = (short)u.s2;
+            o[3 * TOKS] = (short)u.s3;
+        }
+        if (lid < 16u) lm[lid] = vload_half4(0, (const half*)&dm);
 #endif
-            if (pr == 0u) {
-                for (uint i = lid; i < 64u; i += threads) {
-                    uint row = row0 + i;
-                    const __global uchar* t = tiles + (ulong)((row >> 2) * bpr + b) * (ulong)stride;
-                    ld[i] = (row < rows) ? vload_half(row & 3u, (const __global half*)t) : 0.0f;
-#if $MIN
-                    lm[i] = (row < rows) ? vload_half(row & 3u, (const __global half*)(t + 8u)) : 0.0f;
-#endif
-                }
-                for (uint i = lid; i < toks; i += threads) lx[i] = (tok0 + i < b_cnt) ? xs[(tok0 + i) * bpr + b] : 0.0f;
+        if (lid < 16u) ld[lid] = vload_half4(0, (const half*)&dd);
+        if (lid < TOKS) ((__local float*)lx)[lid] = f;
+
+        int8 p0 = (int8)0, p1 = (int8)0, p2 = (int8)0, p3 = (int8)0;
+        #pragma unroll 1
+        for (uint pr = 0; pr < 4u; ++pr) {
+            #pragma unroll
+            for (uint n = 0; n < RW; ++n) {
+                uint8 v = opened_$NAME(nw[n], pr);
+                __local uint* o = (__local uint*)la + wh[n] * 256u + wr[n];
+                o[0] = v.s0;
+                o[64] = v.s1;
+                o[128] = v.s2;
+                o[192] = v.s3;
+                o[512] = v.s4;
+                o[576] = v.s5;
+                o[640] = v.s6;
+                o[704] = v.s7;
             }
+            #pragma unroll
+            for (uint n = 0; n < 2u; ++n) {
+                __local uint* o = (__local uint*)lb + xh[n] * 4u * TOKS + xn[n];
+                o[0] = nx[n].s0;
+                o[TOKS] = nx[n].s1;
+                o[2 * TOKS] = nx[n].s2;
+                o[3 * TOKS] = nx[n].s3;
+            }
+            uint next = (pr + 1u) & 3u, at = min(b + (pr == 3u ? 1u : 0u), bpr - 1u);
+            ASK(at, next)
             barrier(CLK_LOCAL_MEM_FENCE);
+            #pragma unroll
             for (uint g = 0; g < 2u * $G; ++g) {
                 int8 q0 = (int8)0, q1 = (int8)0, q2 = (int8)0, q3 = (int8)0;
+                #pragma unroll
                 for (uint k = g * (8u / $G); k < (g + 1u) * (8u / $G); ++k) {
                     uint4 a = la[k * 16u + rt];
-                    uint8 v = lb[k * 8u + ct];
+                    uint8 v = lb[k * (TOKS / 8u) + ct];
                     q0 = dp8(a.s0, v, q0);
                     q1 = dp8(a.s1, v, q1);
                     q2 = dp8(a.s2, v, q2);
                     q3 = dp8(a.s3, v, q3);
                 }
-                int4 sc = lsc[g * 16u + rt];
+                int4 sc = convert_int4(lsc[(pr * 2u * $G + g) * 16u + rt]);
                 p0 += sc.s0 * q0;
                 p1 += sc.s1 * q1;
                 p2 += sc.s2 * q2;
                 p3 += sc.s3 * q3;
             }
-#if $MIN
-            for (uint s = 0; s < 2u; ++s) {
-                int4 mn = lmn[s * 16u + rt];
-                int8 u = lsum[s * 8u + ct];
-                m0 += mn.s0 * u;
-                m1 += mn.s1 * u;
-                m2 += mn.s2 * u;
-                m3 += mn.s3 * u;
-            }
-#endif
-            if (pr == 3u) {
-                float4 d = vload4(rt, ld);
-                float8 f = vload8(ct, lx);
-                c0 += f * (d.s0 * convert_float8(p0));
-                c1 += f * (d.s1 * convert_float8(p1));
-                c2 += f * (d.s2 * convert_float8(p2));
-                c3 += f * (d.s3 * convert_float8(p3));
-#if $MIN
-                float4 e = vload4(rt, lm);
-                c0 -= f * (e.s0 * convert_float8(m0));
-                c1 -= f * (e.s1 * convert_float8(m1));
-                c2 -= f * (e.s2 * convert_float8(m2));
-                c3 -= f * (e.s3 * convert_float8(m3));
-#endif
-            }
             barrier(CLK_LOCAL_MEM_FENCE);
         }
+        float4 d = ld[rt];
+        float8 fx = lx[ct];
+        c0 += fx * (d.s0 * convert_float8(p0));
+        c1 += fx * (d.s1 * convert_float8(p1));
+        c2 += fx * (d.s2 * convert_float8(p2));
+        c3 += fx * (d.s3 * convert_float8(p3));
+#if $MIN
+        int8 m0 = (int8)0, m1 = (int8)0, m2 = (int8)0, m3 = (int8)0;
+        #pragma unroll
+        for (uint g = 0; g < 8u; ++g) {
+            int4 a = convert_int4(lmn[g * 16u + rt]);
+            int8 v = convert_int8(lsum[g * (TOKS / 8u) + ct]);
+            m0 += a.s0 * v;
+            m1 += a.s1 * v;
+            m2 += a.s2 * v;
+            m3 += a.s3 * v;
+        }
+        float4 e = lm[rt];
+        c0 -= fx * (e.s0 * convert_float8(m0));
+        c1 -= fx * (e.s1 * convert_float8(m1));
+        c2 -= fx * (e.s2 * convert_float8(m2));
+        c3 -= fx * (e.s3 * convert_float8(m3));
+#endif
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
     float c[4][8];
     vstore8(c0, 0, c[0]);
@@ -3775,10 +3906,10 @@ mod tests {
         v
     }
 
-    fn assert_near(a: &[f32], b: &[f32], what: &str) {
+    fn assert_near(a: &[f32], b: &[f32], within: f32, what: &str) {
         let top = a.iter().fold(0f32, |m, v| m.max(v.abs()));
         let off = a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
-        assert!(top > 0.0 && off <= top * 2e-5, "{what}: off by {off}, largest value {top}");
+        assert!(top > 0.0 && off <= top * within, "{what}: off by {off}, largest value {top}");
     }
 
     /// On every card of this computer, many tokens at once must give what one token at a time gives.
@@ -3825,8 +3956,8 @@ mod tests {
                 want.extend(read(api, q, &one, rows));
             }
             let xb = alloc_copy_f32(api, ctx, &x, &mut used).unwrap();
-            let dot = kernels.dot.as_ref().filter(|d| !d.gemm[kind.index()].is_null());
-            for (b, whole) in [1usize, 2, 9, 64, 70].into_iter().flat_map(|b| [(b, false), (b, true)]) {
+            let dot = kernels.dot.as_ref().filter(|d| !d.gemv[kind.index()].is_null());
+            for (b, whole) in [1usize, 2, 9, 40, 64, 70].into_iter().flat_map(|b| [(b, false), (b, true)]) {
                 match dot {
                     Some(d) if whole => {
                         let quant = alloc_quant(api, ctx, 70, bpr * 256, &mut used).unwrap();
@@ -3842,7 +3973,7 @@ mod tests {
                 let got = read(api, q, &out, b * 160);
                 for (tok, w) in want.chunks(rows).take(b).enumerate() {
                     let w: Vec<f32> = w.iter().map(|v| v * 2.0).collect();
-                    assert_near(&w, &got[tok * 160..tok * 160 + rows], &format!("{name}, {}, {b} tokens, token {tok}, whole {whole}", GPU_FORMATS[kind.index()].0));
+                    assert_near(&w, &got[tok * 160..tok * 160 + rows], 2e-5, &format!("{name}, {}, {b} tokens, token {tok}, whole {whole}", GPU_FORMATS[kind.index()].0));
                 }
             }
         }
@@ -3866,24 +3997,13 @@ mod tests {
                     enqueue_attn_one(api, q, &kernels, [&qb, &kb, &vb, &parts, &out], heads, kv_dim, hd, start + 1, stride);
                     return read(api, q, &out, stride);
                 }
-                for (i, m) in [&qb, &kb, &vb, &out].into_iter().enumerate() {
-                    set_arg(api, k, i as u32, &m.mem);
-                }
-                for (i, v) in [heads, kv_dim, hd, heads / kv_heads, start].into_iter().enumerate() {
-                    set_arg(api, k, 4 + i as u32, &(v as u32));
-                }
-                set_arg(api, k, 9, &(1.0f32 / (hd as f32).sqrt()));
-                set_arg(api, k, 10, &(stride as u32));
-                if k == kernels.attn_batch {
-                    set_arg(api, k, 11, &(b as u32));
-                    enqueue_2d(api, q, k, heads * 2 * kernels.attn_nq, b.div_ceil(kernels.attn_nq), 2 * kernels.attn_nq, 1);
-                } else {
-                    enqueue_2d(api, q, k, heads * hd, b, hd, 1);
-                }
+                let f = if k == kernels.attn_batch { enqueue_attn_batch } else { enqueue_attn_plain };
+                f(api, q, &kernels, [&qb, &kb, &vb, &out], heads, kv_dim, hd, start, stride, b);
                 read(api, q, &out, b * stride)
             };
             let new = if b == 1 { kernels.attn_one } else { kernels.attn_batch };
-            assert_near(&run(kernels.gqa_attn), &run(new), &format!("{name}, attention, {b} tokens"));
+            // Many tokens keep their queries in 16 bits, as the past is kept.
+            assert_near(&run(kernels.gqa_attn), &run(new), if b == 1 { 2e-5 } else { 1e-3 }, &format!("{name}, attention, {b} tokens"));
         }
     }
 }
