@@ -43,6 +43,7 @@ const CL_DEVICE_MAX_COMPUTE_UNITS: ClUint = 0x1002;
 const CL_DEVICE_MAX_WORK_GROUP_SIZE: ClUint = 0x1004;
 const CL_DEVICE_MAX_MEM_ALLOC_SIZE: ClUint = 0x1010;
 const CL_DEVICE_GLOBAL_MEM_SIZE: ClUint = 0x101F;
+const CL_DEVICE_LOCAL_MEM_SIZE: ClUint = 0x1023;
 const CL_DEVICE_NAME: ClUint = 0x102B;
 const CL_DEVICE_VENDOR: ClUint = 0x102C;
 const CL_DEVICE_HOST_UNIFIED_MEMORY: ClUint = 0x1035;
@@ -257,6 +258,12 @@ unsafe impl Send for GpuDeviceInfo {}
 unsafe impl Sync for GpuDeviceInfo {}
 
 impl GpuDeviceInfo {
+    /// Tokens of a prompt that are read at once. A small matrix gives too few groups for a card with many units,
+    /// more tokens fill them; on a small card they would only take memory.
+    fn batch_tokens(&self) -> usize {
+        if self.is_unified_memory || self.compute_units < 8 { 64 } else { 128 }
+    }
+
     /// Safe usable VRAM budget leaving display/driver headroom for any GPU (2 GB MX230 -> 24 GB RTX).
     pub fn safe_vram_budget(&self) -> usize {
         let total = self.vram_bytes as usize;
@@ -419,6 +426,22 @@ enum GpuMatKind {
     Q8,
 }
 
+impl GpuMatKind {
+    /// Place in `GpuKernels::gemv` and `gemm`, the same as in `GPU_FORMATS`.
+    fn index(self) -> usize {
+        match self {
+            GpuMatKind::Q4 => 0,
+            GpuMatKind::Q4_0 => 1,
+            GpuMatKind::Q4_1 => 2,
+            GpuMatKind::Q5_0 => 3,
+            GpuMatKind::Q5K => 4,
+            GpuMatKind::I2S { .. } => 5,
+            GpuMatKind::Q6 => 6,
+            GpuMatKind::Q8 => 7,
+        }
+    }
+}
+
 struct GpuMatrix {
     kind: GpuMatKind,
     rows: usize,
@@ -449,74 +472,91 @@ struct GpuLayer {
 }
 
 struct GpuLmHead {
-    fmt: RowFormat,
     vocab_size: usize,
     row_bytes: usize,
-    weights: GpuBuf,
+    weights: HeadWeights,
     output_norm: GpuBuf,
+    logits: GpuBuf,
     partial_ids: GpuBuf,
     partial_vals: GpuBuf,
     n_groups: usize,
 }
 
+enum HeadWeights {
+    /// `Q8_0` rows as they are in the file.
+    Rows(GpuBuf),
+    /// `Q6_K` as tiles, multiplied like any other matrix.
+    Tiles(GpuMatrix),
+}
+
+impl HeadWeights {
+    fn mem(&self) -> ClMem {
+        match self {
+            Self::Rows(b) => b.mem,
+            Self::Tiles(m) => m.buf.mem,
+        }
+    }
+}
+
+/// Kernels with whole-number dot products, only where the card has the instruction. See `DOT_SRC`.
+struct DotKernels {
+    program: ClProgram,
+    quant: ClKernel,
+    /// One token, by `GpuMatKind::index`; null for formats that stay with the float kernels.
+    gemv: [ClKernel; 8],
+    /// Many tokens at once.
+    gemm: [ClKernel; 8],
+}
+
 struct GpuKernels {
+    dot: Option<DotKernels>,
     rmsnorm: ClKernel,
-    gemv_q4: ClKernel,
-    gemm4_q4: ClKernel,
-    gemv_q4_0: ClKernel,
-    gemm4_q4_0: ClKernel,
-    gemv_q4_1: ClKernel,
-    gemm4_q4_1: ClKernel,
-    gemv_q5_0: ClKernel,
-    gemm4_q5_0: ClKernel,
-    gemv_q5k: ClKernel,
-    gemm4_q5k: ClKernel,
-    gemv_i2s: ClKernel,
-    gemm4_i2s: ClKernel,
-    gemv_q6: ClKernel,
-    gemm4_q6: ClKernel,
-    gemv_q8: ClKernel,
-    gemm4_q8: ClKernel,
+    /// One token, by `GpuMatKind::index`.
+    gemv: [ClKernel; 8],
+    /// Many tokens at once.
+    gemm: [ClKernel; 8],
     qk_rope_kv: ClKernel,
     gqa_attn: ClKernel,
+    /// Attention of many tokens at once; null when the head size or the local memory does not allow it.
+    attn_batch: ClKernel,
+    /// The same for one token, see `ATTN_ONE_SRC`.
+    attn_one: ClKernel,
+    attn_join: ClKernel,
+    /// Tokens in one group of `attn_batch`.
+    attn_nq: usize,
     act_mul: ClKernel,
     embed_q8: ClKernel,
     embed_q6: ClKernel,
-    argmax_q8: ClKernel,
-    argmax_q6: ClKernel,
+    logits_q8: ClKernel,
+    argmax: ClKernel,
 }
 
 impl GpuKernels {
     unsafe fn release(&self, api: &OpenClApi) {
         for k in [
             self.rmsnorm,
-            self.gemv_q4,
-            self.gemm4_q4,
-            self.gemv_q4_0,
-            self.gemm4_q4_0,
-            self.gemv_q4_1,
-            self.gemm4_q4_1,
-            self.gemv_q5_0,
-            self.gemm4_q5_0,
-            self.gemv_q5k,
-            self.gemm4_q5k,
-            self.gemv_i2s,
-            self.gemm4_i2s,
-            self.gemv_q6,
-            self.gemm4_q6,
-            self.gemv_q8,
-            self.gemm4_q8,
             self.qk_rope_kv,
             self.gqa_attn,
+            self.attn_batch,
+            self.attn_one,
+            self.attn_join,
             self.act_mul,
             self.embed_q8,
             self.embed_q6,
-            self.argmax_q8,
-            self.argmax_q6,
-        ] {
+            self.logits_q8,
+            self.argmax,
+        ]
+        .into_iter()
+        .chain(self.gemv)
+        .chain(self.gemm)
+        .chain(self.dot.iter().flat_map(|d| d.gemm.into_iter().chain(d.gemv).chain([d.quant])))
+        {
             if !k.is_null() {
                 let _ = (api.clReleaseKernel)(k);
             }
+        }
+        if let Some(ref d) = self.dot {
+            let _ = (api.clReleaseProgram)(d.program);
         }
     }
 }
@@ -546,6 +586,10 @@ pub struct GpuEngine {
     buf_gate: GpuBuf,
     buf_up: GpuBuf,
     buf_tok_ids: GpuBuf,
+    /// Results of the stretches of `ATTN_ONE_SRC`.
+    buf_parts: GpuBuf,
+    /// Inputs in 8 bits for `DotKernels`: values, one scale for 256 values, sums of 32 values.
+    buf_quant: [GpuBuf; 3],
     pub vram_used_bytes: usize,
 }
 
@@ -572,6 +616,8 @@ impl Drop for GpuEngine {
             rel(self.buf_gate.mem);
             rel(self.buf_up.mem);
             rel(self.buf_tok_ids.mem);
+            self.buf_quant.iter().for_each(|b| rel(b.mem));
+            rel(self.buf_parts.mem);
             for l in &self.layers {
                 rel(l.attn_norm.mem);
                 if let Some(ref b) = l.q_norm { rel(b.mem); }
@@ -593,7 +639,8 @@ impl Drop for GpuEngine {
                 rel(l.kv_v.mem);
             }
             if let Some(ref h) = self.lm_head {
-                rel(h.weights.mem);
+                rel(h.weights.mem());
+                rel(h.logits.mem);
                 rel(h.output_norm.mem);
                 rel(h.partial_ids.mem);
                 rel(h.partial_vals.mem);
@@ -671,13 +718,13 @@ impl GpuEngine {
             return Ok(None);
         }
 
-        let (ctx, queue, program, kernels) = unsafe { init_opencl_context(&api, device.device_id)? };
+        let (ctx, queue, program, kernels) = unsafe { init_opencl_context(&api, device.device_id, cfg.head_dim, cfg.num_heads / cfg.num_kv_heads)? };
 
         // In Auto mode, run a quick (~15 ms) 14 MiB Q4 GEMV probe comparing GPU vs CPU throughput.
         // Only engage GPU when it is measurably faster (>= 1.15x) than this machine's CPU!
         if mode == GpuLayersMode::Auto {
             let (gpu_gbs, cpu_gbs) =
-                benchmark_gpu_vs_cpu_q4_probe(&api, ctx, queue, kernels.gemv_q4, pool);
+                benchmark_gpu_vs_cpu_q4_probe(&api, ctx, queue, kernels.gemv[0], pool);
             if gpu_gbs < cpu_gbs * 1.15 {
                 eprintln!(
                     "[BeeBit GPU] Auto-mode skipped {} (probe: GPU {:.1} GB/s vs CPU {:.1} GB/s; use --gpu-layers all to force VRAM offload).",
@@ -697,7 +744,7 @@ impl GpuEngine {
         let rope_cos = alloc_copy_f32(&api, ctx, &rope.cos, &mut vram_used)?;
         let rope_sin = alloc_copy_f32(&api, ctx, &rope.sin, &mut vram_used)?;
 
-        let init_cap = 64usize;
+        let init_cap = device.batch_tokens();
         let d_pad = ((cfg.hidden_size + 255) / 256) * 256;
         let q_pad = ((cfg.q_dim + 255) / 256) * 256;
         let m_pad = ((cfg.intermediate_size + 255) / 256) * 256;
@@ -710,6 +757,8 @@ impl GpuEngine {
         let buf_gate = alloc_rw(&api, ctx, init_cap * m_pad * 4, &mut vram_used)?;
         let buf_up = alloc_rw(&api, ctx, init_cap * m_pad * 4, &mut vram_used)?;
         let buf_tok_ids = alloc_rw(&api, ctx, init_cap * 4, &mut vram_used)?;
+        let buf_parts = alloc_rw(&api, ctx, ATTN_SEGS * (cfg.q_dim + 2 * cfg.num_heads) * 4, &mut vram_used)?;
+        let buf_quant = alloc_quant(&api, ctx, init_cap, d_pad.max(q_pad).max(m_pad), &mut vram_used)?;
 
         Ok(Some(Self {
             api,
@@ -734,8 +783,15 @@ impl GpuEngine {
             buf_gate,
             buf_up,
             buf_tok_ids,
+            buf_parts,
+            buf_quant,
             vram_used_bytes: vram_used,
         }))
+    }
+
+    /// Tokens of a prompt that are read at once.
+    pub fn batch_tokens(&self) -> usize {
+        self.device.batch_tokens()
     }
 
     pub fn num_layers(&self) -> usize {
@@ -872,24 +928,69 @@ impl GpuEngine {
         head: &RowMatrixQ8,
         output_norm: &[f32],
     ) -> Result<bool, String> {
-        let w_bytes = head.data.len();
         let n_groups = 512usize;
-        let need = w_bytes + output_norm.len() * 4 + n_groups * 8;
+        let tile = std::mem::size_of::<Tile4x256Q6>();
+        let (tile_rows, bpr) = (head.rows.div_ceil(4), head.cols.div_ceil(256));
+        let w_bytes = match head.fmt {
+            RowFormat::Q8_0 => head.data.len(),
+            RowFormat::Q6K => tile_rows * bpr * tile,
+        };
+        let need = w_bytes + output_norm.len() * 4 + n_groups * 8 + head.rows * 4;
         if need > self.remaining_vram_budget() || w_bytes > self.device.max_alloc_bytes as usize {
             return Ok(false);
         }
         let mut used = 0usize;
-        let weights = alloc_copy_bytes(&self.api, self.ctx, head.data.as_slice(), &mut used)?;
+        let weights = match head.fmt {
+            RowFormat::Q8_0 => HeadWeights::Rows(alloc_copy_bytes(&self.api, self.ctx, head.data.as_slice(), &mut used)?),
+            RowFormat::Q6K => {
+                let buf = alloc_rw(&self.api, self.ctx, w_bytes, &mut used)?;
+                let row = bpr * tile;
+                let mut part = vec![0u8; tile_rows.min(4096) * row];
+                for at in (0..tile_rows).step_by(4096) {
+                    let n = (tile_rows - at).min(4096);
+                    std::thread::scope(|s| {
+                        for (c, out) in part[..n * row].chunks_mut(1024 * row).enumerate() {
+                            s.spawn(move || {
+                                for (i, o) in out.chunks_exact_mut(tile).enumerate() {
+                                    q6_tile_for_gpu(head, (at + c * 1024 + i / bpr) * 4, i % bpr, o);
+                                }
+                            });
+                        }
+                    });
+                    // SAFETY: the call blocks, so `part` can be filled again after it.
+                    let err = unsafe {
+                        (self.api.clEnqueueWriteBuffer)(
+                            self.queue,
+                            buf.mem,
+                            CL_TRUE,
+                            at * row,
+                            n * row,
+                            part.as_ptr() as *const c_void,
+                            0,
+                            ptr::null(),
+                            ptr::null_mut(),
+                        )
+                    };
+                    if err != CL_SUCCESS {
+                        // SAFETY: nothing else holds the buffer yet.
+                        unsafe { (self.api.clReleaseMemObject)(buf.mem) };
+                        return Err(format!("writing the head to the card failed: {err}"));
+                    }
+                }
+                HeadWeights::Tiles(GpuMatrix { kind: GpuMatKind::Q6, rows: head.rows, bpr, tile_stride: tile, buf })
+            }
+        };
         let g_norm = alloc_copy_f32(&self.api, self.ctx, output_norm, &mut used)?;
+        let logits = alloc_rw(&self.api, self.ctx, head.rows * 4, &mut used)?;
         let partial_ids = alloc_rw(&self.api, self.ctx, n_groups * 4, &mut used)?;
         let partial_vals = alloc_rw(&self.api, self.ctx, n_groups * 4, &mut used)?;
         self.vram_used_bytes += used;
         self.lm_head = Some(GpuLmHead {
-            fmt: head.fmt,
             vocab_size: head.rows,
             row_bytes: head.row_bytes,
             weights,
             output_norm: g_norm,
+            logits,
             partial_ids,
             partial_vals,
             n_groups,
@@ -914,7 +1015,8 @@ impl GpuEngine {
                 + self.buf_attn.bytes
                 + self.buf_gate.bytes
                 + self.buf_up.bytes
-                + self.buf_tok_ids.bytes;
+                + self.buf_tok_ids.bytes
+                + self.buf_quant.iter().map(|b| b.bytes).sum::<usize>();
             self.vram_used_bytes = self.vram_used_bytes.saturating_sub(old);
             rel(self.buf_x.mem);
             rel(self.buf_x_norm.mem);
@@ -925,6 +1027,7 @@ impl GpuEngine {
             rel(self.buf_gate.mem);
             rel(self.buf_up.mem);
             rel(self.buf_tok_ids.mem);
+            self.buf_quant.iter().for_each(|b| rel(b.mem));
         }
         let mut used = 0usize;
         let d_pad = ((self.cfg.hidden_size + 255) / 256) * 256;
@@ -939,6 +1042,7 @@ impl GpuEngine {
         self.buf_gate = alloc_rw(&self.api, self.ctx, b * m_pad * 4, &mut used).expect("GPU buf_gate alloc");
         self.buf_up = alloc_rw(&self.api, self.ctx, b * m_pad * 4, &mut used).expect("GPU buf_up alloc");
         self.buf_tok_ids = alloc_rw(&self.api, self.ctx, b * 4, &mut used).expect("GPU buf_tok_ids alloc");
+        self.buf_quant = alloc_quant(&self.api, self.ctx, b, d_pad.max(q_pad).max(m_pad), &mut used).expect("GPU buf_quant alloc");
         self.vram_used_bytes += used;
         self.batch_cap = b;
     }
@@ -1158,16 +1262,35 @@ impl GpuEngine {
         accepted
     }
 
-    /// Runs `output_norm` + exact full-vocab GPU `argmax` on token `tok_idx` already sitting in `self.buf_x`.
-    pub fn gpu_argmax_at(&self, tok_idx: usize) -> (u32, f32) {
+    /// The scores of the whole vocabulary after token `tok_idx`, which is already in `self.buf_x`.
+    pub fn read_logits_at(&self, tok_idx: usize, logits: &mut Vec<f32>) {
+        self.enqueue_logits(tok_idx);
+        let head = self.lm_head.as_ref().expect("GPU lm_head not uploaded");
+        logits.resize(head.vocab_size, 0.0);
+        // SAFETY: the buffer holds one float for each word and the call blocks.
+        unsafe {
+            let _ = (self.api.clEnqueueReadBuffer)(
+                self.queue,
+                head.logits.mem,
+                CL_TRUE,
+                0,
+                head.vocab_size * 4,
+                logits.as_mut_ptr() as *mut c_void,
+                0,
+                ptr::null(),
+                ptr::null_mut(),
+            );
+        }
+    }
+
+    /// `output_norm` and the head for one token of `buf_x`, into `head.logits`.
+    fn enqueue_logits(&self, tok_idx: usize) {
         let head = self.lm_head.as_ref().expect("GPU lm_head not uploaded");
         let d = self.cfg.hidden_size;
         let eps = self.cfg.rms_eps;
         let x_off = (tok_idx * d) as u32;
         let zero_off = 0u32;
-
-        // 1. output_norm(buf_x[tok_idx * d ..], output_norm, buf_x_norm[0..d])
-        let d_pad = ((d + 255) / 256) * 256;
+        let d_pad = d.div_ceil(256) * 256;
         unsafe {
             let k = self.kernels.rmsnorm;
             set_arg(&self.api, k, 0, &self.buf_x.mem);
@@ -1182,23 +1305,37 @@ impl GpuEngine {
             let wg = 128usize.min(self.device.max_wg_size);
             enqueue_1d(&self.api, self.queue, k, wg, wg);
 
-            // 2. Stage-1 parallel full-vocab exact dot-product + workgroup reduction
-            let ak = match head.fmt {
-                RowFormat::Q8_0 => self.kernels.argmax_q8,
-                RowFormat::Q6K => self.kernels.argmax_q6,
-            };
-            set_arg(&self.api, ak, 0, &head.weights.mem);
-            set_arg(&self.api, ak, 1, &self.buf_x_norm.mem);
-            set_arg(&self.api, ak, 2, &head.partial_ids.mem);
-            set_arg(&self.api, ak, 3, &head.partial_vals.mem);
-            set_arg(&self.api, ak, 4, &(head.vocab_size as u32));
-            set_arg(&self.api, ak, 5, &(d as u32));
-            set_arg(&self.api, ak, 6, &(head.row_bytes as u32));
-            let smem_bytes = if d <= 4096 { d * 4 } else { 4 };
-            let _ = (self.api.clSetKernelArg)(ak, 7, smem_bytes, ptr::null());
-            let wg_a = 128usize; // 16 rows/WG (8 lanes/row, 4 warps/WG)
-            let global_a = head.n_groups * wg_a;
-            enqueue_1d(&self.api, self.queue, ak, global_a, wg_a);
+            match &head.weights {
+                HeadWeights::Tiles(m) => self.enqueue_mats(&self.buf_x_norm, 1, &[(m, &head.logits, 0, head.vocab_size)]),
+                HeadWeights::Rows(w) => {
+                    let k = self.kernels.logits_q8;
+                    set_arg(&self.api, k, 0, &w.mem);
+                    set_arg(&self.api, k, 1, &self.buf_x_norm.mem);
+                    set_arg(&self.api, k, 2, &head.logits.mem);
+                    set_arg(&self.api, k, 3, &(head.vocab_size as u32));
+                    set_arg(&self.api, k, 4, &(d as u32));
+                    set_arg(&self.api, k, 5, &(head.row_bytes as u32));
+                    let smem_bytes = if d <= 4096 { d * 4 } else { 4 };
+                    let _ = (self.api.clSetKernelArg)(k, 6, smem_bytes, ptr::null());
+                    // 16 rows in a group, 8 threads for a row
+                    enqueue_1d(&self.api, self.queue, k, head.n_groups * 128, 128);
+                }
+            }
+        }
+    }
+
+    /// The best next word after token `tok_idx`, which is already in `self.buf_x`, and its score.
+    pub fn gpu_argmax_at(&self, tok_idx: usize) -> (u32, f32) {
+        self.enqueue_logits(tok_idx);
+        let head = self.lm_head.as_ref().expect("GPU lm_head not uploaded");
+        let d = self.cfg.hidden_size;
+        unsafe {
+            let ak = self.kernels.argmax;
+            set_arg(&self.api, ak, 0, &head.logits.mem);
+            set_arg(&self.api, ak, 1, &head.partial_ids.mem);
+            set_arg(&self.api, ak, 2, &head.partial_vals.mem);
+            set_arg(&self.api, ak, 3, &(head.vocab_size as u32));
+            enqueue_1d(&self.api, self.queue, ak, head.n_groups * 32, 32);
 
             let prof = gpu_profile_enabled();
             let t0 = if prof { Some(std::time::Instant::now()) } else { None };
@@ -1246,15 +1383,16 @@ impl GpuEngine {
         let head = self.lm_head.as_ref().expect("tied GPU embed requires lm_head");
         let d = self.cfg.hidden_size;
         unsafe {
-            let k = match head.fmt {
-                RowFormat::Q8_0 => self.kernels.embed_q8,
-                RowFormat::Q6K => self.kernels.embed_q6,
+            // Bytes of a row, or tiles in a row.
+            let (k, width) = match &head.weights {
+                HeadWeights::Rows(_) => (self.kernels.embed_q8, head.row_bytes),
+                HeadWeights::Tiles(m) => (self.kernels.embed_q6, m.bpr),
             };
-            set_arg(&self.api, k, 0, &head.weights.mem);
+            set_arg(&self.api, k, 0, &head.weights.mem());
             set_arg(&self.api, k, 1, &self.buf_tok_ids.mem);
             set_arg(&self.api, k, 2, &self.buf_x.mem);
             set_arg(&self.api, k, 3, &(d as u32));
-            set_arg(&self.api, k, 4, &(head.row_bytes as u32));
+            set_arg(&self.api, k, 4, &(width as u32));
             set_arg(&self.api, k, 5, &(b as u32));
             let wg = 128usize;
             let total = b * d;
@@ -1298,9 +1436,7 @@ impl GpuEngine {
 
                 // 2. Q, K, V projections
                 let ts = std::time::Instant::now();
-                self.enqueue_mat(&layer.wq, &self.buf_x_norm, &self.buf_q, b, 0, q_dim);
-                self.enqueue_mat(&layer.wk, &self.buf_x_norm, &self.buf_k, b, 0, kv_dim);
-                self.enqueue_mat(&layer.wv, &self.buf_x_norm, &self.buf_v, b, 0, kv_dim);
+                self.enqueue_mats(&self.buf_x_norm, b, &[(&layer.wq, &self.buf_q, 0, q_dim), (&layer.wk, &self.buf_k, 0, kv_dim), (&layer.wv, &self.buf_v, 0, kv_dim)]);
                 sync_t(self.queue, &self.api);
                 if prof { t_qkv += ts.elapsed().as_secs_f64() * 1000.0; }
 
@@ -1349,20 +1485,33 @@ impl GpuEngine {
 
                 // 4. Online Flash GQA Attention (directly over GPU F16 KV-Cache!)
                 let ts = std::time::Instant::now();
-                let ka = self.kernels.gqa_attn;
-                set_arg(&self.api, ka, 0, &self.buf_q.mem);
-                set_arg(&self.api, ka, 1, &layer.kv_k.mem);
-                set_arg(&self.api, ka, 2, &layer.kv_v.mem);
-                set_arg(&self.api, ka, 3, &self.buf_attn.mem);
-                set_arg(&self.api, ka, 4, &(self.cfg.num_heads as u32));
-                set_arg(&self.api, ka, 5, &(kv_dim as u32));
-                set_arg(&self.api, ka, 6, &(hd as u32));
-                set_arg(&self.api, ka, 7, &gqa_mul);
-                set_arg(&self.api, ka, 8, &(start_pos as u32));
-                set_arg(&self.api, ka, 9, &inv_sqrt_hd);
-                set_arg(&self.api, ka, 10, &(q_pad as u32));
-                let wg_att = hd.min(256);
-                enqueue_2d(&self.api, self.queue, ka, self.cfg.num_heads * wg_att, b, wg_att, 1);
+                let many = b > 1 && !self.kernels.attn_batch.is_null();
+                let one = b == 1 && !self.kernels.attn_one.is_null();
+                if one {
+                    let bufs = [&self.buf_q, &layer.kv_k, &layer.kv_v, &self.buf_parts, &self.buf_attn];
+                    enqueue_attn_one(&self.api, self.queue, &self.kernels, bufs, self.cfg.num_heads, kv_dim, hd, start_pos + 1, q_pad);
+                } else {
+                    let ka = if many { self.kernels.attn_batch } else { self.kernels.gqa_attn };
+                    set_arg(&self.api, ka, 0, &self.buf_q.mem);
+                    set_arg(&self.api, ka, 1, &layer.kv_k.mem);
+                    set_arg(&self.api, ka, 2, &layer.kv_v.mem);
+                    set_arg(&self.api, ka, 3, &self.buf_attn.mem);
+                    set_arg(&self.api, ka, 4, &(self.cfg.num_heads as u32));
+                    set_arg(&self.api, ka, 5, &(kv_dim as u32));
+                    set_arg(&self.api, ka, 6, &(hd as u32));
+                    set_arg(&self.api, ka, 7, &gqa_mul);
+                    set_arg(&self.api, ka, 8, &(start_pos as u32));
+                    set_arg(&self.api, ka, 9, &inv_sqrt_hd);
+                    set_arg(&self.api, ka, 10, &(q_pad as u32));
+                    if many {
+                        set_arg(&self.api, ka, 11, &(b as u32));
+                        let (nq, wg) = (self.kernels.attn_nq, 2 * self.kernels.attn_nq);
+                        enqueue_2d(&self.api, self.queue, ka, self.cfg.num_heads * wg, b.div_ceil(nq), wg, 1);
+                    } else {
+                        let wg_att = hd.min(256);
+                        enqueue_2d(&self.api, self.queue, ka, self.cfg.num_heads * wg_att, b, wg_att, 1);
+                    }
+                }
                 sync_t(self.queue, &self.api);
                 if prof { t_attn += ts.elapsed().as_secs_f64() * 1000.0; }
 
@@ -1371,7 +1520,7 @@ impl GpuEngine {
                 if let Some(ref asn) = layer.attn_sub_norm {
                     self.enqueue_rmsnorm(&self.buf_attn, asn, &self.buf_attn, q_dim, q_pad, q_pad, eps, b, wg_norm);
                 }
-                self.enqueue_mat(&layer.wo, &self.buf_attn, &self.buf_x, b, 1, d);
+                self.enqueue_mats(&self.buf_attn, b, &[(&layer.wo, &self.buf_x, 1, d)]);
                 sync_t(self.queue, &self.api);
                 if prof { t_wo += ts.elapsed().as_secs_f64() * 1000.0; }
 
@@ -1383,8 +1532,7 @@ impl GpuEngine {
 
                 // 7. W_gate + W_up + SiLU / ReLU^2 activation (stride m_pad)
                 let ts = std::time::Instant::now();
-                self.enqueue_mat(&layer.w_gate, &self.buf_x_norm, &self.buf_gate, b, 0, m_pad);
-                self.enqueue_mat(&layer.w_up, &self.buf_x_norm, &self.buf_up, b, 0, m_pad);
+                self.enqueue_mats(&self.buf_x_norm, b, &[(&layer.w_gate, &self.buf_gate, 0, m_pad), (&layer.w_up, &self.buf_up, 0, m_pad)]);
                 sync_t(self.queue, &self.api);
                 if prof { t_gu += ts.elapsed().as_secs_f64() * 1000.0; }
 
@@ -1407,7 +1555,7 @@ impl GpuEngine {
                 if let Some(ref fsn) = layer.ffn_sub_norm {
                     self.enqueue_rmsnorm(&self.buf_gate, fsn, &self.buf_gate, m, m_pad, m_pad, eps, b, wg_norm);
                 }
-                self.enqueue_mat(&layer.w_down, &self.buf_gate, &self.buf_x, b, 1, d);
+                self.enqueue_mats(&self.buf_gate, b, &[(&layer.w_down, &self.buf_x, 1, d)]);
                 sync_t(self.queue, &self.api);
                 if prof { t_dn += ts.elapsed().as_secs_f64() * 1000.0; }
             }
@@ -1445,221 +1593,16 @@ impl GpuEngine {
         enqueue_2d(&self.api, self.queue, k, wg, b, wg, 1);
     }
 
-    unsafe fn enqueue_mat(
-        &self,
-        mat: &GpuMatrix,
-        x: &GpuBuf,
-        out: &GpuBuf,
-        b: usize,
-        add_res: u32,
-        out_stride: usize,
-    ) {
-        let n_rg = (mat.rows + 3) / 4;
-        // 4 warps of 32 lanes (128 threads) per workgroup -> 16 output rows/WG, 8 lanes/row, 128B coalesced LDG.U32!
-        let n_rg_pad = (n_rg + 3) & !3;
-        let global_x = n_rg_pad * 32;
-        let local_x = 128usize;
-
-        match mat.kind {
-            GpuMatKind::Q4 => {
-                if b == 1 {
-                    let k = self.kernels.gemv_q4;
-                    set_arg(&self.api, k, 0, &mat.buf.mem);
-                    set_arg(&self.api, k, 1, &x.mem);
-                    set_arg(&self.api, k, 2, &out.mem);
-                    set_arg(&self.api, k, 3, &(mat.bpr as u32));
-                    set_arg(&self.api, k, 4, &(mat.rows as u32));
-                    set_arg(&self.api, k, 5, &(mat.tile_stride as u32));
-                    set_arg(&self.api, k, 6, &add_res);
-                    enqueue_1d(&self.api, self.queue, k, global_x, local_x);
-                } else {
-                    let k = self.kernels.gemm4_q4;
-                    set_arg(&self.api, k, 0, &mat.buf.mem);
-                    set_arg(&self.api, k, 1, &x.mem);
-                    set_arg(&self.api, k, 2, &out.mem);
-                    set_arg(&self.api, k, 3, &(mat.bpr as u32));
-                    set_arg(&self.api, k, 4, &(mat.rows as u32));
-                    set_arg(&self.api, k, 5, &(mat.tile_stride as u32));
-                    set_arg(&self.api, k, 6, &(b as u32));
-                    set_arg(&self.api, k, 7, &add_res);
-                    set_arg(&self.api, k, 8, &(out_stride as u32));
-                    enqueue_2d(&self.api, self.queue, k, global_x, (b + 7) / 8, local_x, 1);
-                }
-            }
-            GpuMatKind::Q4_0 => {
-                if b == 1 {
-                    let k = self.kernels.gemv_q4_0;
-                    set_arg(&self.api, k, 0, &mat.buf.mem);
-                    set_arg(&self.api, k, 1, &x.mem);
-                    set_arg(&self.api, k, 2, &out.mem);
-                    set_arg(&self.api, k, 3, &(mat.bpr as u32));
-                    set_arg(&self.api, k, 4, &(mat.rows as u32));
-                    set_arg(&self.api, k, 5, &(mat.tile_stride as u32));
-                    set_arg(&self.api, k, 6, &add_res);
-                    enqueue_1d(&self.api, self.queue, k, global_x, local_x);
-                } else {
-                    let k = self.kernels.gemm4_q4_0;
-                    set_arg(&self.api, k, 0, &mat.buf.mem);
-                    set_arg(&self.api, k, 1, &x.mem);
-                    set_arg(&self.api, k, 2, &out.mem);
-                    set_arg(&self.api, k, 3, &(mat.bpr as u32));
-                    set_arg(&self.api, k, 4, &(mat.rows as u32));
-                    set_arg(&self.api, k, 5, &(mat.tile_stride as u32));
-                    set_arg(&self.api, k, 6, &(b as u32));
-                    set_arg(&self.api, k, 7, &add_res);
-                    set_arg(&self.api, k, 8, &(out_stride as u32));
-                    enqueue_2d(&self.api, self.queue, k, global_x, (b + 7) / 8, local_x, 1);
-                }
-            }
-            GpuMatKind::Q4_1 => {
-                if b == 1 {
-                    let k = self.kernels.gemv_q4_1;
-                    set_arg(&self.api, k, 0, &mat.buf.mem);
-                    set_arg(&self.api, k, 1, &x.mem);
-                    set_arg(&self.api, k, 2, &out.mem);
-                    set_arg(&self.api, k, 3, &(mat.bpr as u32));
-                    set_arg(&self.api, k, 4, &(mat.rows as u32));
-                    set_arg(&self.api, k, 5, &(mat.tile_stride as u32));
-                    set_arg(&self.api, k, 6, &add_res);
-                    enqueue_1d(&self.api, self.queue, k, global_x, local_x);
-                } else {
-                    let k = self.kernels.gemm4_q4_1;
-                    set_arg(&self.api, k, 0, &mat.buf.mem);
-                    set_arg(&self.api, k, 1, &x.mem);
-                    set_arg(&self.api, k, 2, &out.mem);
-                    set_arg(&self.api, k, 3, &(mat.bpr as u32));
-                    set_arg(&self.api, k, 4, &(mat.rows as u32));
-                    set_arg(&self.api, k, 5, &(mat.tile_stride as u32));
-                    set_arg(&self.api, k, 6, &(b as u32));
-                    set_arg(&self.api, k, 7, &add_res);
-                    set_arg(&self.api, k, 8, &(out_stride as u32));
-                    enqueue_2d(&self.api, self.queue, k, global_x, (b + 7) / 8, local_x, 1);
-                }
-            }
-            GpuMatKind::Q5_0 => {
-                if b == 1 {
-                    let k = self.kernels.gemv_q5_0;
-                    set_arg(&self.api, k, 0, &mat.buf.mem);
-                    set_arg(&self.api, k, 1, &x.mem);
-                    set_arg(&self.api, k, 2, &out.mem);
-                    set_arg(&self.api, k, 3, &(mat.bpr as u32));
-                    set_arg(&self.api, k, 4, &(mat.rows as u32));
-                    set_arg(&self.api, k, 5, &(mat.tile_stride as u32));
-                    set_arg(&self.api, k, 6, &add_res);
-                    enqueue_1d(&self.api, self.queue, k, global_x, local_x);
-                } else {
-                    let k = self.kernels.gemm4_q5_0;
-                    set_arg(&self.api, k, 0, &mat.buf.mem);
-                    set_arg(&self.api, k, 1, &x.mem);
-                    set_arg(&self.api, k, 2, &out.mem);
-                    set_arg(&self.api, k, 3, &(mat.bpr as u32));
-                    set_arg(&self.api, k, 4, &(mat.rows as u32));
-                    set_arg(&self.api, k, 5, &(mat.tile_stride as u32));
-                    set_arg(&self.api, k, 6, &(b as u32));
-                    set_arg(&self.api, k, 7, &add_res);
-                    set_arg(&self.api, k, 8, &(out_stride as u32));
-                    enqueue_2d(&self.api, self.queue, k, global_x, (b + 7) / 8, local_x, 1);
-                }
-            }
-            GpuMatKind::Q5K => {
-                if b == 1 {
-                    let k = self.kernels.gemv_q5k;
-                    set_arg(&self.api, k, 0, &mat.buf.mem);
-                    set_arg(&self.api, k, 1, &x.mem);
-                    set_arg(&self.api, k, 2, &out.mem);
-                    set_arg(&self.api, k, 3, &(mat.bpr as u32));
-                    set_arg(&self.api, k, 4, &(mat.rows as u32));
-                    set_arg(&self.api, k, 5, &(mat.tile_stride as u32));
-                    set_arg(&self.api, k, 6, &add_res);
-                    enqueue_1d(&self.api, self.queue, k, global_x, local_x);
-                } else {
-                    let k = self.kernels.gemm4_q5k;
-                    set_arg(&self.api, k, 0, &mat.buf.mem);
-                    set_arg(&self.api, k, 1, &x.mem);
-                    set_arg(&self.api, k, 2, &out.mem);
-                    set_arg(&self.api, k, 3, &(mat.bpr as u32));
-                    set_arg(&self.api, k, 4, &(mat.rows as u32));
-                    set_arg(&self.api, k, 5, &(mat.tile_stride as u32));
-                    set_arg(&self.api, k, 6, &(b as u32));
-                    set_arg(&self.api, k, 7, &add_res);
-                    set_arg(&self.api, k, 8, &(out_stride as u32));
-                    enqueue_2d(&self.api, self.queue, k, global_x, (b + 7) / 8, local_x, 1);
-                }
-            }
-            GpuMatKind::I2S { scale } => {
-                if b == 1 {
-                    let k = self.kernels.gemv_i2s;
-                    set_arg(&self.api, k, 0, &mat.buf.mem);
-                    set_arg(&self.api, k, 1, &x.mem);
-                    set_arg(&self.api, k, 2, &out.mem);
-                    set_arg(&self.api, k, 3, &(mat.bpr as u32));
-                    set_arg(&self.api, k, 4, &(mat.rows as u32));
-                    set_arg(&self.api, k, 5, &scale);
-                    set_arg(&self.api, k, 6, &add_res);
-                    enqueue_1d(&self.api, self.queue, k, global_x, local_x);
-                } else {
-                    let k = self.kernels.gemm4_i2s;
-                    set_arg(&self.api, k, 0, &mat.buf.mem);
-                    set_arg(&self.api, k, 1, &x.mem);
-                    set_arg(&self.api, k, 2, &out.mem);
-                    set_arg(&self.api, k, 3, &(mat.bpr as u32));
-                    set_arg(&self.api, k, 4, &(mat.rows as u32));
-                    set_arg(&self.api, k, 5, &scale);
-                    set_arg(&self.api, k, 6, &(b as u32));
-                    set_arg(&self.api, k, 7, &add_res);
-                    set_arg(&self.api, k, 8, &(out_stride as u32));
-                    enqueue_2d(&self.api, self.queue, k, global_x, (b + 7) / 8, local_x, 1);
-                }
-            }
-            GpuMatKind::Q6 => {
-                if b == 1 {
-                    let k = self.kernels.gemv_q6;
-                    set_arg(&self.api, k, 0, &mat.buf.mem);
-                    set_arg(&self.api, k, 1, &x.mem);
-                    set_arg(&self.api, k, 2, &out.mem);
-                    set_arg(&self.api, k, 3, &(mat.bpr as u32));
-                    set_arg(&self.api, k, 4, &(mat.rows as u32));
-                    set_arg(&self.api, k, 5, &(mat.tile_stride as u32));
-                    set_arg(&self.api, k, 6, &add_res);
-                    enqueue_1d(&self.api, self.queue, k, global_x, local_x);
-                } else {
-                    let k = self.kernels.gemm4_q6;
-                    set_arg(&self.api, k, 0, &mat.buf.mem);
-                    set_arg(&self.api, k, 1, &x.mem);
-                    set_arg(&self.api, k, 2, &out.mem);
-                    set_arg(&self.api, k, 3, &(mat.bpr as u32));
-                    set_arg(&self.api, k, 4, &(mat.rows as u32));
-                    set_arg(&self.api, k, 5, &(mat.tile_stride as u32));
-                    set_arg(&self.api, k, 6, &(b as u32));
-                    set_arg(&self.api, k, 7, &add_res);
-                    set_arg(&self.api, k, 8, &(out_stride as u32));
-                    enqueue_2d(&self.api, self.queue, k, global_x, (b + 7) / 8, local_x, 1);
-                }
-            }
-            GpuMatKind::Q8 => {
-                if b == 1 {
-                    let k = self.kernels.gemv_q8;
-                    set_arg(&self.api, k, 0, &mat.buf.mem);
-                    set_arg(&self.api, k, 1, &x.mem);
-                    set_arg(&self.api, k, 2, &out.mem);
-                    set_arg(&self.api, k, 3, &(mat.bpr as u32));
-                    set_arg(&self.api, k, 4, &(mat.rows as u32));
-                    set_arg(&self.api, k, 5, &(mat.tile_stride as u32));
-                    set_arg(&self.api, k, 6, &add_res);
-                    enqueue_1d(&self.api, self.queue, k, global_x, local_x);
-                } else {
-                    let k = self.kernels.gemm4_q8;
-                    set_arg(&self.api, k, 0, &mat.buf.mem);
-                    set_arg(&self.api, k, 1, &x.mem);
-                    set_arg(&self.api, k, 2, &out.mem);
-                    set_arg(&self.api, k, 3, &(mat.bpr as u32));
-                    set_arg(&self.api, k, 4, &(mat.rows as u32));
-                    set_arg(&self.api, k, 5, &(mat.tile_stride as u32));
-                    set_arg(&self.api, k, 6, &(b as u32));
-                    set_arg(&self.api, k, 7, &add_res);
-                    set_arg(&self.api, k, 8, &(out_stride as u32));
-                    enqueue_2d(&self.api, self.queue, k, global_x, (b + 7) / 8, local_x, 1);
-                }
+    /// Multiplies the matrices of `jobs` (matrix, result, add to the result, stride of the result) by the same input.
+    unsafe fn enqueue_mats(&self, x: &GpuBuf, b: usize, jobs: &[(&GpuMatrix, &GpuBuf, u32, usize)]) {
+        let fits = |m: &GpuMatrix| self.kernels.dot.as_ref().filter(|d| !d.gemm[m.kind.index()].is_null());
+        if let Some(d) = jobs.iter().find_map(|j| fits(j.0)) {
+            enqueue_quant(&self.api, self.queue, d, x, &self.buf_quant, jobs[0].0.bpr, b);
+        }
+        for &(mat, out, add_res, out_stride) in jobs {
+            match fits(mat) {
+                Some(d) => enqueue_dot(&self.api, self.queue, d, mat, &self.buf_quant, out, b, add_res, out_stride),
+                None => enqueue_matmul(&self.api, self.queue, &self.kernels, mat, x, out, b, add_res, out_stride),
             }
         }
     }
@@ -1786,6 +1729,117 @@ unsafe fn set_arg<T>(api: &OpenClApi, k: ClKernel, idx: u32, val: &T) {
     debug_assert_eq!(err, CL_SUCCESS, "clSetKernelArg({idx}) failed: {err}");
 }
 
+/// Multiplies `mat` by `b` tokens of `x`, one kernel for a single token and another for many.
+#[allow(clippy::too_many_arguments)]
+unsafe fn enqueue_matmul(
+    api: &OpenClApi,
+    queue: ClCommandQueue,
+    kernels: &GpuKernels,
+    mat: &GpuMatrix,
+    x: &GpuBuf,
+    out: &GpuBuf,
+    b: usize,
+    add_res: u32,
+    out_stride: usize,
+) {
+    let kind = mat.kind.index();
+    let k = if b == 1 { kernels.gemv[kind] } else { kernels.gemm[kind] };
+    set_arg(api, k, 0, &mat.buf.mem);
+    set_arg(api, k, 1, &x.mem);
+    set_arg(api, k, 2, &out.mem);
+    set_arg(api, k, 3, &(mat.bpr as u32));
+    set_arg(api, k, 4, &(mat.rows as u32));
+    match mat.kind {
+        GpuMatKind::I2S { scale } => set_arg(api, k, 5, &scale),
+        _ => set_arg(api, k, 5, &(mat.tile_stride as u32)),
+    }
+    if b == 1 {
+        set_arg(api, k, 6, &add_res);
+        // 4 warps of 32 lanes make 16 rows, 8 lanes a row.
+        enqueue_1d(api, queue, k, mat.rows.div_ceil(16) * 128, 128);
+    } else {
+        set_arg(api, k, 6, &(b as u32));
+        set_arg(api, k, 7, &add_res);
+        set_arg(api, k, 8, &(out_stride as u32));
+        // One group makes 64 rows of up to 64 tokens; 16 threads for every 8 tokens.
+        let local = 16 * b.min(64).div_ceil(8);
+        enqueue_2d(api, queue, k, mat.rows.div_ceil(64) * local, b.div_ceil(64), local, 1);
+    }
+}
+
+/// Attention of one token over `end` keys; `bufs`: queries, keys, values, the parts, the result.
+#[allow(clippy::too_many_arguments)]
+unsafe fn enqueue_attn_one(
+    api: &OpenClApi,
+    queue: ClCommandQueue,
+    kernels: &GpuKernels,
+    bufs: [&GpuBuf; 5],
+    heads: usize,
+    kv_dim: usize,
+    hd: usize,
+    end: usize,
+    out_stride: usize,
+) {
+    let (keys, segs) = attn_stretch(end);
+    let (k, j) = (kernels.attn_one, kernels.attn_join);
+    for (i, b) in bufs[..4].iter().enumerate() {
+        set_arg(api, k, i as u32, &b.mem);
+    }
+    for (i, v) in [heads, kv_dim, end, keys].into_iter().enumerate() {
+        set_arg(api, k, 4 + i as u32, &(v as u32));
+    }
+    set_arg(api, k, 8, &(1.0f32 / (hd as f32).sqrt()));
+    enqueue_2d(api, queue, k, kv_dim / hd * (hd / 2), segs, hd / 2, 1);
+    set_arg(api, j, 0, &bufs[3].mem);
+    set_arg(api, j, 1, &bufs[4].mem);
+    for (i, v) in [heads, segs, out_stride].into_iter().enumerate() {
+        set_arg(api, j, 2 + i as u32, &(v as u32));
+    }
+    enqueue_1d(api, queue, j, out_stride.next_multiple_of(64), 64);
+}
+
+/// Turns `b` tokens of `x` into 8 bits.
+unsafe fn enqueue_quant(api: &OpenClApi, queue: ClCommandQueue, dot: &DotKernels, x: &GpuBuf, quant: &[GpuBuf; 3], bpr: usize, b: usize) {
+    set_arg(api, dot.quant, 0, &x.mem);
+    for (i, q) in quant.iter().enumerate() {
+        set_arg(api, dot.quant, 1 + i as u32, &q.mem);
+    }
+    set_arg(api, dot.quant, 4, &(bpr as u32));
+    enqueue_2d(api, queue, dot.quant, bpr * 32, b, 32, 1);
+}
+
+/// `enqueue_matmul` for the 8-bit inputs that `enqueue_quant` has made.
+#[allow(clippy::too_many_arguments)]
+unsafe fn enqueue_dot(
+    api: &OpenClApi,
+    queue: ClCommandQueue,
+    dot: &DotKernels,
+    mat: &GpuMatrix,
+    quant: &[GpuBuf; 3],
+    out: &GpuBuf,
+    b: usize,
+    add_res: u32,
+    out_stride: usize,
+) {
+    let kind = mat.kind.index();
+    let k = if b == 1 { dot.gemv[kind] } else { dot.gemm[kind] };
+    set_arg(api, k, 0, &mat.buf.mem);
+    for (i, q) in quant.iter().enumerate() {
+        set_arg(api, k, 1 + i as u32, &q.mem);
+    }
+    set_arg(api, k, 4, &out.mem);
+    for (i, v) in [mat.bpr, mat.rows, mat.tile_stride, b, add_res as usize, out_stride].into_iter().enumerate() {
+        set_arg(api, k, 5 + i as u32, &(v as u32));
+    }
+    if b == 1 {
+        // 32 threads make 4 rows.
+        enqueue_1d(api, queue, k, mat.rows.div_ceil(4) * 32, 32);
+        return;
+    }
+    let local = 16 * b.min(64).div_ceil(8);
+    enqueue_2d(api, queue, k, mat.rows.div_ceil(64) * local, b.div_ceil(64), local, 1);
+}
+
 #[inline]
 unsafe fn enqueue_1d(api: &OpenClApi, q: ClCommandQueue, k: ClKernel, global: usize, local: usize) {
     let err = (api.clEnqueueNDRangeKernel)(
@@ -1837,6 +1891,36 @@ fn alloc_rw(api: &OpenClApi, ctx: ClContext, bytes: usize, used: &mut usize) -> 
     }
     *used += sz;
     Ok(GpuBuf { mem, bytes: sz })
+}
+
+/// Block `blk` of the `Q6_K` rows `row .. row + 4` as one `Tile4x256Q6` in the order of the kernels; rows past the end are zero.
+fn q6_tile_for_gpu(m: &RowMatrixQ8, row: usize, blk: usize, out: &mut [u8]) {
+    for r in 0..4 {
+        let Some(b) = m.data.as_slice().get(((row + r) * m.row_bytes + blk * 210)..).and_then(|b| b.first_chunk::<210>()) else {
+            out[2 * r..2 * r + 2].fill(0);
+            continue;
+        };
+        out[2 * r..2 * r + 2].copy_from_slice(&b[208..210]);
+        for i in 0..16 {
+            out[8 + i * 4 + r] = b[192 + i];
+        }
+        for h in 0..2 {
+            // Low nibbles: sub-blocks 0 and 1 of the half, then 2 and 3.
+            let (a, c) = (&b[h * 64..h * 64 + 32], &b[h * 64 + 32..h * 64 + 64]);
+            let at = 72 + h * 256 + r * 32;
+            for l in 0..32 {
+                out[at + l] = (a[l] & 15) | (c[l] << 4);
+                out[at + 128 + l] = (a[l] >> 4) | (c[l] & 0xF0);
+            }
+            let at = 584 + h * 128 + r * 32;
+            out[at..at + 32].copy_from_slice(&b[128 + h * 32..160 + h * 32]);
+        }
+    }
+}
+
+/// Buffers of the 8-bit inputs for `b` tokens of up to `cols` values.
+fn alloc_quant(api: &OpenClApi, ctx: ClContext, b: usize, cols: usize, used: &mut usize) -> Result<[GpuBuf; 3], String> {
+    Ok([alloc_rw(api, ctx, b * cols, used)?, alloc_rw(api, ctx, b * cols / 64, used)?, alloc_rw(api, ctx, b * cols / 8, used)?])
 }
 
 fn alloc_copy_bytes(
@@ -2037,9 +2121,56 @@ fn upload_tiled_matrix(
     }
 }
 
+unsafe fn build_program(api: &OpenClApi, ctx: ClContext, dev: ClDeviceId, src: &str, opts: &str) -> Result<ClProgram, String> {
+    let mut err: ClInt = 0;
+    let (src_ptr, src_len) = (src.as_ptr() as *const c_char, src.len());
+    let program = (api.clCreateProgramWithSource)(ctx, 1, &src_ptr, &src_len, &mut err);
+    if err != CL_SUCCESS || program.is_null() {
+        return Err(format!("clCreateProgramWithSource failed: {err}"));
+    }
+    let opts = CString::new(opts).unwrap();
+    let berr = (api.clBuildProgram)(program, 1, &dev, opts.as_ptr(), ptr::null(), ptr::null_mut());
+    if berr == CL_SUCCESS {
+        return Ok(program);
+    }
+    let mut log_len = 0usize;
+    let _ = (api.clGetProgramBuildInfo)(program, dev, CL_PROGRAM_BUILD_LOG, 0, ptr::null_mut(), &mut log_len);
+    let mut log = vec![0u8; log_len.max(1)];
+    let _ = (api.clGetProgramBuildInfo)(program, dev, CL_PROGRAM_BUILD_LOG, log.len(), log.as_mut_ptr() as *mut c_void, ptr::null_mut());
+    let _ = (api.clReleaseProgram)(program);
+    Err(format!("OpenCL build failed ({berr}):\n{}", String::from_utf8_lossy(&log)))
+}
+
+/// `None` on cards of other makers and on NVIDIA cards older than the instruction (sm_61): there the program does not
+/// build and the float kernels do the work. `BEEBIT_GPU_FLOAT=1` turns them off by hand.
+unsafe fn dot_kernels(api: &OpenClApi, ctx: ClContext, dev: ClDeviceId) -> Option<DotKernels> {
+    if !query_device_string(api, dev, CL_DEVICE_VENDOR).contains("NVIDIA") || std::env::var_os("BEEBIT_GPU_FLOAT").is_some() {
+        return None;
+    }
+    let mut src = String::from(DOT_HELPERS);
+    for (_, name, groups, min, body) in DOT_FORMATS {
+        src.push_str(&DOT_SRC.replace("$BODY", body).replace("$NAME", name).replace("$G", groups).replace("$MIN", min));
+    }
+    let program = build_program(api, ctx, dev, &src, "-cl-fast-relaxed-math").ok()?;
+    let mut kernels = DotKernels { program, quant: ptr::null_mut(), gemv: [ptr::null_mut(); 8], gemm: [ptr::null_mut(); 8] };
+    let make = |name: &str| {
+        let mut err: ClInt = 0;
+        let name = CString::new(name).unwrap();
+        (api.clCreateKernel)(program, name.as_ptr(), &mut err)
+    };
+    kernels.quant = make("quant8");
+    for (kind, name, ..) in DOT_FORMATS {
+        kernels.gemv[kind] = make(&format!("dotv_{name}"));
+        kernels.gemm[kind] = make(&format!("dot_{name}"));
+    }
+    Some(kernels)
+}
+
 unsafe fn init_opencl_context(
     api: &OpenClApi,
     dev: ClDeviceId,
+    head_dim: usize,
+    gqa: usize,
 ) -> Result<(ClContext, ClCommandQueue, ClProgram, GpuKernels), String> {
     let mut err: ClInt = 0;
     let ctx = (api.clCreateContext)(ptr::null(), 1, &dev, ptr::null(), ptr::null_mut(), &mut err);
@@ -2052,42 +2183,22 @@ unsafe fn init_opencl_context(
         return Err(format!("clCreateCommandQueue failed: {err}"));
     }
 
-    let src_ptr = OPENCL_KERNEL_SRC.as_ptr() as *const c_char;
-    let src_len = OPENCL_KERNEL_SRC.len();
-    let program = (api.clCreateProgramWithSource)(ctx, 1, &src_ptr, &src_len, &mut err);
-    if err != CL_SUCCESS || program.is_null() {
-        let _ = (api.clReleaseCommandQueue)(queue);
-        let _ = (api.clReleaseContext)(ctx);
-        return Err(format!("clCreateProgramWithSource failed: {err}"));
-    }
-
-    let opts = b"-cl-fast-relaxed-math\0".as_ptr() as *const c_char;
-    let berr = (api.clBuildProgram)(program, 1, &dev, opts, ptr::null(), ptr::null_mut());
-    if berr != CL_SUCCESS {
-        let mut log_len = 0usize;
-        let _ = (api.clGetProgramBuildInfo)(
-            program,
-            dev,
-            CL_PROGRAM_BUILD_LOG,
-            0,
-            ptr::null_mut(),
-            &mut log_len,
-        );
-        let mut log = vec![0u8; log_len.max(1)];
-        let _ = (api.clGetProgramBuildInfo)(
-            program,
-            dev,
-            CL_PROGRAM_BUILD_LOG,
-            log.len(),
-            log.as_mut_ptr() as *mut c_void,
-            ptr::null_mut(),
-        );
-        let msg = String::from_utf8_lossy(&log).into_owned();
-        let _ = (api.clReleaseProgram)(program);
-        let _ = (api.clReleaseCommandQueue)(queue);
-        let _ = (api.clReleaseContext)(ctx);
-        return Err(format!("OpenCL build failed ({berr}):\n{msg}"));
-    }
+    let mut local_mem = 0u64;
+    let _ = (api.clGetDeviceInfo)(dev, CL_DEVICE_LOCAL_MEM_SIZE, 8, &mut local_mem as *mut u64 as *mut c_void, ptr::null_mut());
+    let attn_nq = attn_group_tokens(head_dim, local_mem as usize);
+    let keys = if gqa > 4 { 16 } else { 32 };
+    let one_local = keys * gqa * (head_dim + 4) + 8 * head_dim + 8;
+    let one = head_dim > 0 && head_dim % 32 == 0 && head_dim <= 256 && one_local as u64 <= local_mem;
+    let src = kernel_source(attn_nq > 0, one);
+    let opts = format!("-cl-fast-relaxed-math -DHD={head_dim} -DNQ={attn_nq} -DGQ={gqa}");
+    let program = match build_program(api, ctx, dev, &src, &opts) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = (api.clReleaseCommandQueue)(queue);
+            let _ = (api.clReleaseContext)(ctx);
+            return Err(e);
+        }
+    };
 
     let make_k = |name: &str| -> Result<ClKernel, String> {
         let cname = CString::new(name).unwrap();
@@ -2099,39 +2210,678 @@ unsafe fn init_opencl_context(
         Ok(k)
     };
 
+    let (mut gemv, mut gemm) = ([ptr::null_mut(); 8], [ptr::null_mut(); 8]);
+    for (i, (name, ..)) in GPU_FORMATS.iter().enumerate() {
+        gemv[i] = make_k(&format!("gemv_tile4_{name}"))?;
+        gemm[i] = make_k(&format!("gemm_{name}"))?;
+    }
     let kernels = GpuKernels {
+        dot: dot_kernels(api, ctx, dev),
         rmsnorm: make_k("rmsnorm_batch")?,
-        gemv_q4: make_k("gemv_tile4_q4")?,
-        gemm4_q4: make_k("gemm4_tile4_q4")?,
-        gemv_q4_0: make_k("gemv_tile4_q4_0")?,
-        gemm4_q4_0: make_k("gemm4_tile4_q4_0")?,
-        gemv_q4_1: make_k("gemv_tile4_q4_1")?,
-        gemm4_q4_1: make_k("gemm4_tile4_q4_1")?,
-        gemv_q5_0: make_k("gemv_tile4_q5_0")?,
-        gemm4_q5_0: make_k("gemm4_tile4_q5_0")?,
-        gemv_q5k: make_k("gemv_tile4_q5k")?,
-        gemm4_q5k: make_k("gemm4_tile4_q5k")?,
-        gemv_i2s: make_k("gemv_tile4_i2s")?,
-        gemm4_i2s: make_k("gemm4_tile4_i2s")?,
-        gemv_q6: make_k("gemv_tile4_q6")?,
-        gemm4_q6: make_k("gemm4_tile4_q6")?,
-        gemv_q8: make_k("gemv_tile4_q8")?,
-        gemm4_q8: make_k("gemm4_tile4_q8")?,
+        gemv,
+        gemm,
         qk_rope_kv: make_k("qk_norm_rope_kv_store")?,
         gqa_attn: make_k("gqa_attention_f16")?,
+        attn_batch: if attn_nq > 0 { make_k("attn_batch")? } else { ptr::null_mut() },
+        attn_one: if one { make_k("attn_one")? } else { ptr::null_mut() },
+        attn_join: if one { make_k("attn_join")? } else { ptr::null_mut() },
+        attn_nq,
         act_mul: make_k("act_mul_batch")?,
         embed_q8: make_k("embed_lookup_q8_0")?,
-        embed_q6: make_k("embed_lookup_q6_k")?,
-        argmax_q8: make_k("argmax_lm_head_q8_0")?,
-        argmax_q6: make_k("argmax_lm_head_q6_k")?,
+        embed_q6: make_k("embed_lookup_q6")?,
+        logits_q8: make_k("logits_q8_0")?,
+        argmax: make_k("argmax")?,
     };
 
     Ok((ctx, queue, program, kernels))
 }
 
 // ============================================================================
-// PORTABLE OPENCL 1.2 GPU KERNELS (NVIDIA / AMD / INTEL — ZERO EXTENSIONS!)
+// PORTABLE OPENCL 1.2 GPU KERNELS (NVIDIA / AMD / INTEL, no extensions)
 // ============================================================================
+
+/// Weight formats of the card: name, 5th argument of the batch kernel, and `wt`, which opens values `4 * w ..` of
+/// sub-block `s` (32 values) of row `r` of tile `t`.
+const GPU_FORMATS: [(&str, &str, &str); 8] = [
+    ("q4", "uint stride", r#"
+    float d = vload_half(r, (const __global half*)t) * (float)t[16u + s * 4u + r];
+    float m = vload_half(r, (const __global half*)(t + 8u)) * (float)t[48u + r * 8u + s];
+    return NIB4(WORD(80u)) * d - m;"#),
+    ("q4_0", "uint stride", r#"
+    return (NIB4(WORD(64u)) - 8.0f) * vload_half(r, (const __global half*)(t + s * 8u));"#),
+    ("q4_1", "uint stride", r#"
+    return NIB4(WORD(128u)) * vload_half(r, (const __global half*)(t + s * 8u)) + vload_half(r, (const __global half*)(t + 64u + s * 8u));"#),
+    ("q5_0", "uint stride", r#"
+    return (NIB4(WORD(64u)) + BIT4(576u) - 16.0f) * vload_half(r, (const __global half*)(t + s * 8u));"#),
+    ("q5k", "uint stride", r#"
+    float d = vload_half(r, (const __global half*)t) * (float)t[16u + s * 4u + r];
+    float m = vload_half(r, (const __global half*)(t + 8u)) * (float)t[48u + r * 8u + s];
+    return (NIB4(WORD(80u)) + BIT4(592u)) * d - m;"#),
+    ("i2s", "float scale", r#"
+    uint v = ((const __global uint*)(t + (s >> 2) * 128u + r * 32u))[w] >> (6u - 2u * (s & 3u));
+    return (convert_float4((uint4)(v, v >> 8, v >> 16, v >> 24) & 3u) - 1.0f) * scale;"#),
+    ("q6", "uint stride", r#"
+    uint lo = WORD(72u) >> (4u * (s & 1u));
+    uint hi = ((const __global uint*)(t + 584u + (s >> 2) * 128u + r * 32u))[w] >> (2u * (s & 3u));
+    float d = vload_half(r, (const __global half*)t) * (float)((const __global char*)t)[8u + (s * 2u + (w >> 2)) * 4u + r];
+    uint4 v = ((uint4)(lo, lo >> 8, lo >> 16, lo >> 24) & 15u) | (((uint4)(hi, hi >> 8, hi >> 16, hi >> 24) & 3u) << 4);
+    return (convert_float4(v) - 32.0f) * d;"#),
+    ("q8", "uint stride", r#"
+    float d = vload_half(r, (const __global half*)t) * (float)((const __global char*)t)[8u + (s * 2u + (w >> 2)) * 4u + r];
+    return convert_float4(((const __global char4*)(t + 72u + s * 128u + r * 32u))[w]) * d;"#),
+];
+
+/// Tokens that one group of `attn_batch` takes, 0 when the kernel cannot be used. Queries, 32 keys and their scores
+/// must fit in the local memory.
+fn attn_group_tokens(head_dim: usize, local_mem: usize) -> usize {
+    if head_dim == 0 || head_dim % 32 != 0 {
+        return 0;
+    }
+    [32, 16].into_iter().find(|nq| (nq * head_dim + 32 * head_dim + 33 * nq) * 4 + 1024 <= local_mem).unwrap_or(0)
+}
+
+/// Full text of the program: the fixed kernels, one batch kernel for each weight format, batch attention.
+fn kernel_source(with_attn: bool, with_one: bool) -> String {
+    let mut src = String::from(OPENCL_KERNEL_SRC);
+    src.push_str(GEMM_HELPERS);
+    for (name, arg, body) in GPU_FORMATS {
+        let stride = if name == "i2s" { "256u" } else { "stride" };
+        let pass = if name == "i2s" { "scale" } else { "0.0f" };
+        src.push_str(&GEMM_SRC.replace("$NAME", name).replace("$ARG", arg).replace("$STRIDE", stride).replace("$PASS", pass).replace("$BODY", body));
+    }
+    if with_one {
+        src.push_str(ATTN_ONE_SRC);
+    }
+    if with_attn {
+        src.push_str(ATTN_BATCH_SRC);
+    }
+    src
+}
+
+const GEMM_HELPERS: &str = r#"
+#define WORD(base) (((const __global uint*)(t + (base) + (s >> 1) * 128u + r * 32u))[w])
+inline float4 nib4(uint v, uint s) {
+    v >>= 4u * (s & 1u);
+    return convert_float4((uint4)(v, v >> 8, v >> 16, v >> 24) & 15u);
+}
+#define NIB4(v) nib4(v, s)
+// fifth bit of every value, times 16
+inline float4 bit4(uint v, uint s) {
+    v >>= s;
+    return convert_float4(((uint4)(v, v >> 8, v >> 16, v >> 24) & 1u) << 4);
+}
+#define BIT4(base) bit4(((const __global uint*)(t + (base) + r * 32u))[w], s)
+"#;
+
+/// Weights (64 rows) times inputs (up to 64 tokens). Both are opened into local memory, 32 columns at a time, so a weight
+/// is opened once for all tokens. Every thread sums 4 rows x 8 tokens.
+const GEMM_SRC: &str = r#"
+inline float4 wt_$NAME(const __global uchar* t, uint r, uint s, uint w, float scale) {$BODY
+}
+__kernel void gemm_$NAME(
+    const __global uchar* tiles,
+    const __global float* x,
+    __global float* out,
+    uint bpr,
+    uint rows,
+    $ARG,
+    uint b_cnt,
+    uint add_res,
+    uint out_stride
+) {
+    uint lid = get_local_id(0), threads = get_local_size(0);
+    uint row0 = get_group_id(0) * 64u, tok0 = get_group_id(1) * 64u;
+    uint rt = lid & 15u, ct = lid >> 4, toks = (threads >> 4) * 8u, cols = bpr * 256u;
+    __local float4 la[32 * 16];
+    __local float8 lb[32 * 8];
+    float8 c0 = (float8)0.0f, c1 = (float8)0.0f, c2 = (float8)0.0f, c3 = (float8)0.0f;
+
+    for (uint b = 0; b < bpr; ++b) for (uint s = 0; s < 8u; ++s) {
+        __local float* o = (__local float*)la;
+        for (uint id = lid; id < 512u; id += threads) {
+            uint i = id >> 3, w = id & 7u, row = row0 + i;
+            float4 v = (float4)0.0f;
+            if (row < rows) v = wt_$NAME(tiles + (ulong)((row >> 2) * bpr + b) * (ulong)$STRIDE, row & 3u, s, w, $PASS);
+            o[(w * 4u) * 64u + i] = v.s0;
+            o[(w * 4u + 1u) * 64u + i] = v.s1;
+            o[(w * 4u + 2u) * 64u + i] = v.s2;
+            o[(w * 4u + 3u) * 64u + i] = v.s3;
+        }
+        o = (__local float*)lb;
+        for (uint id = lid; id < toks * 8u; id += threads) {
+            uint i = id >> 3, w = id & 7u;
+            float4 v = (float4)0.0f;
+            if (tok0 + i < b_cnt) v = vload4(0, x + (tok0 + i) * cols + b * 256u + s * 32u + w * 4u);
+            o[(w * 4u) * 64u + i] = v.s0;
+            o[(w * 4u + 1u) * 64u + i] = v.s1;
+            o[(w * 4u + 2u) * 64u + i] = v.s2;
+            o[(w * 4u + 3u) * 64u + i] = v.s3;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint k = 0; k < 32u; ++k) {
+            float4 a = la[k * 16u + rt];
+            float8 v = lb[k * 8u + ct];
+            c0 = fma((float8)a.s0, v, c0);
+            c1 = fma((float8)a.s1, v, c1);
+            c2 = fma((float8)a.s2, v, c2);
+            c3 = fma((float8)a.s3, v, c3);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float c[4][8];
+    vstore8(c0, 0, c[0]);
+    vstore8(c1, 0, c[1]);
+    vstore8(c2, 0, c[2]);
+    vstore8(c3, 0, c[3]);
+    for (uint j = 0; j < 8u; ++j) for (uint i = 0; i < 4u; ++i) {
+        uint row = row0 + rt * 4u + i, tok = tok0 + ct * 8u + j;
+        if (row < rows && tok < b_cnt) {
+            __global float* p = out + tok * out_stride + row;
+            *p = (add_res != 0u) ? *p + c[i][j] : c[i][j];
+        }
+    }
+}
+"#;
+
+/// Attention for one token. A group takes one head of the past with all `GQ` queries that share it, so the past is read
+/// once, and one stretch of it (`seg`); `attn_join` puts the stretches together. In a group half of the threads take half
+/// of the `KR` keys, the rest the other half; a thread keeps to its 4 values of the head.
+const ATTN_ONE_SRC: &str = r#"
+#define HD4 (HD / 4)
+#define KR (GQ > 4 ? 16 : 32)
+__kernel __attribute__((reqd_work_group_size(HD / 2, 1, 1))) void attn_one(
+    const __global float* q,
+    const __global half* kv_k,
+    const __global half* kv_v,
+    __global float* parts,
+    uint num_heads,
+    uint kv_dim,
+    uint end,
+    uint seg_keys,
+    float inv_sqrt_hd
+) {
+    uint lid = get_local_id(0), hkv = get_group_id(0), seg = get_global_id(1);
+    uint w = lid % HD4, side = lid / HD4, q_dim = num_heads * HD;
+    __local float part[KR * GQ][HD4];
+    __local float ls[KR * GQ];
+    __local float4 la[2 * HD4];
+    __local float lsum[2];
+    const __global half* k = kv_k + hkv * HD + w * 4u;
+    const __global half* v = kv_v + hkv * HD + w * 4u;
+    float4 qv[GQ], acc[GQ];
+    float best[GQ], sum[GQ];
+    for (uint g = 0; g < GQ; ++g) {
+        qv[g] = vload4(0, q + (hkv * GQ + g) * HD + w * 4u) * inv_sqrt_hd;
+        acc[g] = (float4)0.0f;
+        best[g] = -1e30f;
+        sum[g] = 0.0f;
+    }
+    uint stop = min(end, (seg + 1u) * seg_keys);
+    for (uint t0 = seg * seg_keys; t0 < stop; t0 += KR) {
+        uint n = min((uint)KR, stop - t0), from = side * (KR / 2), to = min(from + KR / 2, n);
+        for (uint i = from; i < to; ++i) {
+            float4 x = vload_half4(0, k + (ulong)(t0 + i) * kv_dim);
+            for (uint g = 0; g < GQ; ++g) part[i * GQ + g][w] = dot(qv[g], x);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint i = lid; i < n * GQ; i += HD / 2) {
+            float s = 0.0f;
+            for (uint j = 0; j < HD4; ++j) s += part[i][j];
+            ls[i] = s;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint g = 0; g < GQ; ++g) {
+            float top = best[g];
+            for (uint i = 0; i < n; ++i) top = fmax(top, ls[i * GQ + g]);
+            float keep = exp(best[g] - top);
+            best[g] = top;
+            sum[g] *= keep;
+            acc[g] *= keep;
+        }
+        for (uint i = from; i < to; ++i) {
+            float4 x = vload_half4(0, v + (ulong)(t0 + i) * kv_dim);
+            for (uint g = 0; g < GQ; ++g) {
+                float e = exp(ls[i * GQ + g] - best[g]);
+                sum[g] += e;
+                acc[g] += e * x;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    // A stretch: the values of all heads, then the best score and the sum of the weights of every head.
+    __global float* o = parts + seg * (q_dim + 2u * num_heads);
+    for (uint g = 0; g < GQ; ++g) {
+        uint hq = hkv * GQ + g;
+        la[lid] = acc[g];
+        if (w == 0u) lsum[side] = sum[g];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (side == 0u) vstore4(la[w] + la[w + HD4], 0, o + hq * HD + w * 4u);
+        if (lid == 0u) {
+            o[q_dim + hq * 2u] = best[g];
+            o[q_dim + hq * 2u + 1u] = lsum[0] + lsum[1];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+__kernel void attn_join(const __global float* parts, __global float* out, uint num_heads, uint segs, uint out_stride) {
+    uint i = get_global_id(0), q_dim = num_heads * HD, hq = i / HD, step = q_dim + 2u * num_heads;
+    if (i >= out_stride) return;
+    float top = -1e30f, sum = 0.0f, acc = 0.0f;
+    if (i < q_dim) {
+        const __global float* s = parts + q_dim + hq * 2u;
+        for (uint j = 0; j < segs; ++j) top = fmax(top, s[j * step]);
+        for (uint j = 0; j < segs; ++j) {
+            float e = exp(s[j * step] - top);
+            sum += e * s[j * step + 1u];
+            acc += e * parts[j * step + i];
+        }
+        acc /= sum;
+    }
+    out[i] = acc;
+}
+"#;
+
+/// The past is cut in stretches of 128 keys or more, 16 at most.
+const ATTN_SEGS: usize = 16;
+
+fn attn_stretch(end: usize) -> (usize, usize) {
+    let keys = end.div_ceil(ATTN_SEGS).next_multiple_of(32).max(128);
+    (keys, end.div_ceil(keys))
+}
+
+/// Attention of one head for `NQ` tokens. 32 keys at a time are opened into local memory, scored against all the tokens,
+/// then their values are added with a running softmax. `HD` is the head size, a multiple of 32.
+const ATTN_BATCH_SRC: &str = r#"
+#define QT (NQ / 4)
+#define HD4 (HD / 4)
+__kernel void attn_batch(
+    const __global float* q,
+    const __global half* kv_k,
+    const __global half* kv_v,
+    __global float* out,
+    uint num_heads,
+    uint kv_dim,
+    uint hd,
+    uint gqa_mul,
+    uint start_pos,
+    float inv_sqrt_hd,
+    uint out_stride,
+    uint b_cnt
+) {
+    uint lid = get_local_id(0), threads = get_local_size(0);
+    uint hq = get_group_id(0), tok0 = get_group_id(1) * NQ;
+    uint qt = lid % QT, kt = lid / QT;
+    uint q_dim = num_heads * HD, kv_off = (hq / gqa_mul) * HD;
+    __local float4 lq[HD * QT];
+    __local float4 lk[HD * 8];
+    __local float ls[32 * NQ];
+    __local float lr[NQ];
+
+    for (uint id = lid; id < NQ * HD4; id += threads) {
+        uint i = id / HD4, w = id % HD4;
+        float4 v = (float4)0.0f;
+        if (tok0 + i < b_cnt) v = vload4(0, q + (tok0 + i) * q_dim + hq * HD + w * 4u);
+        __local float* o = (__local float*)lq;
+        o[(w * 4u) * NQ + i] = v.s0;
+        o[(w * 4u + 1u) * NQ + i] = v.s1;
+        o[(w * 4u + 2u) * NQ + i] = v.s2;
+        o[(w * 4u + 3u) * NQ + i] = v.s3;
+    }
+    float4 acc[4][HD / 32];
+    for (uint i = 0; i < 4u; ++i) for (uint j = 0; j < HD / 32; ++j) acc[i][j] = (float4)0.0f;
+    float best = -1e30f, sum = 0.0f;
+    uint end = start_pos + min(tok0 + NQ, b_cnt);
+
+    for (uint t0 = 0; t0 < end; t0 += 32u) {
+        for (uint id = lid; id < HD * 8; id += threads) {
+            uint i = id / HD4, w = id % HD4;
+            float4 v = (float4)0.0f;
+            if (t0 + i < end) v = vload_half4(0, kv_k + (t0 + i) * kv_dim + kv_off + w * 4u);
+            __local float* o = (__local float*)lk;
+            o[(w * 4u) * 32u + i] = v.s0;
+            o[(w * 4u + 1u) * 32u + i] = v.s1;
+            o[(w * 4u + 2u) * 32u + i] = v.s2;
+            o[(w * 4u + 3u) * 32u + i] = v.s3;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float4 s0 = (float4)0.0f, s1 = (float4)0.0f, s2 = (float4)0.0f, s3 = (float4)0.0f;
+        for (uint d = 0; d < HD; ++d) {
+            float4 a = lq[d * QT + qt], k = lk[d * 8u + kt];
+            s0 = fma(a, (float4)k.s0, s0);
+            s1 = fma(a, (float4)k.s1, s1);
+            s2 = fma(a, (float4)k.s2, s2);
+            s3 = fma(a, (float4)k.s3, s3);
+        }
+        vstore4(s0 * inv_sqrt_hd, 0, ls + (kt * 4u) * NQ + qt * 4u);
+        vstore4(s1 * inv_sqrt_hd, 0, ls + (kt * 4u + 1u) * NQ + qt * 4u);
+        vstore4(s2 * inv_sqrt_hd, 0, ls + (kt * 4u + 2u) * NQ + qt * 4u);
+        vstore4(s3 * inv_sqrt_hd, 0, ls + (kt * 4u + 3u) * NQ + qt * 4u);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid < NQ) {
+            uint pos = start_pos + tok0 + lid;
+            uint n = (t0 <= pos) ? min(32u, pos - t0 + 1u) : 0u;
+            float top = best;
+            for (uint i = 0; i < n; ++i) top = fmax(top, ls[i * NQ + lid]);
+            float keep = exp(best - top);
+            sum *= keep;
+            for (uint i = 0; i < 32u; ++i) {
+                float w = (i < n) ? exp(ls[i * NQ + lid] - top) : 0.0f;
+                ls[i * NQ + lid] = w;
+                sum += w;
+            }
+            lr[lid] = keep;
+            best = top;
+        }
+        for (uint id = lid; id < HD * 8; id += threads) {
+            uint i = id / HD4, w = id % HD4;
+            lk[id] = (t0 + i < end) ? vload_half4(0, kv_v + (t0 + i) * kv_dim + kv_off + w * 4u) : (float4)0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float4 keep = vload4(qt, lr);
+        for (uint j = 0; j < HD / 32; ++j) {
+            acc[0][j] *= keep.s0;
+            acc[1][j] *= keep.s1;
+            acc[2][j] *= keep.s2;
+            acc[3][j] *= keep.s3;
+        }
+        for (uint i = 0; i < 32u; ++i) {
+            float4 w = vload4(0, ls + i * NQ + qt * 4u);
+            for (uint j = 0; j < HD / 32; ++j) {
+                float4 v = lk[i * HD4 + kt * (HD / 32) + j];
+                acc[0][j] = fma((float4)w.s0, v, acc[0][j]);
+                acc[1][j] = fma((float4)w.s1, v, acc[1][j]);
+                acc[2][j] = fma((float4)w.s2, v, acc[2][j]);
+                acc[3][j] = fma((float4)w.s3, v, acc[3][j]);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid < NQ) lr[lid] = 1.0f / sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint i = 0; i < 4u; ++i) {
+        uint tok = tok0 + qt * 4u + i;
+        if (tok >= b_cnt) break;
+        float inv = lr[qt * 4u + i];
+        __global float* o = out + tok * out_stride + hq * HD + kt * (HD / 8);
+        for (uint j = 0; j < HD / 32; ++j) vstore4(acc[i][j] * inv, j, o);
+    }
+    if (hq == 0u && lid < NQ && tok0 + lid < b_cnt) {
+        for (uint z = q_dim; z < out_stride; ++z) out[(tok0 + lid) * out_stride + z] = 0.0f;
+    }
+}
+"#;
+
+/// Formats of `DOT_SRC`: place in `GPU_FORMATS`, name, scales in a sub-block of 32 values, 1 if it has minimums, and the
+/// functions `wq` (values `4 * w ..` of sub-blocks `2 * p` and `2 * p + 1` as signed bytes), `sq` (whole-number scale) and
+/// `wv` (half `h`, 16 values, of both sub-blocks).
+const DOT_FORMATS: [(usize, &str, &str, &str, &str); 4] = [
+    (0, "q4", "1u", "1", r#"
+inline uint2 wq_q4(const __global uchar* t, uint r, uint p, uint w) {
+    uint v = ((const __global uint*)(t + 80u + p * 128u + r * 32u))[w];
+    return (uint2)(v, v >> 4) & 0x0F0F0F0Fu;
+}
+inline int sq_q4(const __global uchar* t, uint r, uint s, uint h) { return t[16u + s * 4u + r]; }
+inline uint8 wv_q4(const __global uchar* t, uint r, uint p, uint h) {
+    uint4 v = ((const __global uint4*)(t + 80u + p * 128u + r * 32u))[h];
+    return (uint8)(v, v >> 4) & 0x0F0F0F0Fu;
+}"#),
+    (4, "q5k", "1u", "1", r#"
+inline uint2 wq_q5k(const __global uchar* t, uint r, uint p, uint w) {
+    uint v = ((const __global uint*)(t + 80u + p * 128u + r * 32u))[w];
+    uint h = ((const __global uint*)(t + 592u + r * 32u))[w] >> (2u * p);
+    return ((uint2)(v, v >> 4) & 0x0F0F0F0Fu) | (((uint2)(h, h >> 1) & 0x01010101u) << 4);
+}
+inline int sq_q5k(const __global uchar* t, uint r, uint s, uint h) { return t[16u + s * 4u + r]; }
+inline uint8 wv_q5k(const __global uchar* t, uint r, uint p, uint h) {
+    uint4 v = ((const __global uint4*)(t + 80u + p * 128u + r * 32u))[h];
+    uint4 b = ((const __global uint4*)(t + 592u + r * 32u))[h] >> (2u * p);
+    return ((uint8)(v, v >> 4) & 0x0F0F0F0Fu) | (((uint8)(b, b >> 1) & 0x01010101u) << 4);
+}"#),
+    (6, "q6", "2u", "0", r#"
+inline uint2 wq_q6(const __global uchar* t, uint r, uint p, uint w) {
+    uint v = ((const __global uint*)(t + 72u + p * 128u + r * 32u))[w];
+    uint h = ((const __global uint*)(t + 584u + (p >> 1) * 128u + r * 32u))[w] >> (4u * (p & 1u));
+    uint2 q = ((uint2)(v, v >> 4) & 0x0F0F0F0Fu) | (((uint2)(h, h >> 2) & 0x03030303u) << 4);
+    // minus 32 in every byte: turn bit 5 over and copy it to bits 6 and 7
+    q ^= 0x20202020u;
+    uint2 top = q & 0x20202020u;
+    return q | (top << 1) | (top << 2);
+}
+inline int sq_q6(const __global uchar* t, uint r, uint s, uint h) { return ((const __global char*)t)[8u + (s * 2u + h) * 4u + r]; }
+inline uint8 wv_q6(const __global uchar* t, uint r, uint p, uint h) {
+    const __global uint2* a = (const __global uint2*)(t + 72u + p * 128u + r * 32u) + h * 2u;
+    const __global uint2* c = (const __global uint2*)(t + 584u + (p >> 1) * 128u + r * 32u) + h * 2u;
+    uint4 v = (uint4)(a[0], a[1]), b = (uint4)(c[0], c[1]) >> (4u * (p & 1u));
+    uint8 q = ((uint8)(v, v >> 4) & 0x0F0F0F0Fu) | (((uint8)(b, b >> 2) & 0x03030303u) << 4);
+    q ^= 0x20202020u;
+    uint8 top = q & 0x20202020u;
+    return q | (top << 1) | (top << 2);
+}"#),
+    (7, "q8", "2u", "0", r#"
+inline uint2 wq_q8(const __global uchar* t, uint r, uint p, uint w) {
+    const __global uint* v = (const __global uint*)(t + 72u + p * 256u + r * 32u);
+    return (uint2)(v[w], v[w + 32u]);
+}
+inline int sq_q8(const __global uchar* t, uint r, uint s, uint h) { return ((const __global char*)t)[8u + (s * 2u + h) * 4u + r]; }
+inline uint8 wv_q8(const __global uchar* t, uint r, uint p, uint h) {
+    const __global uint2* v = (const __global uint2*)(t + 72u + p * 256u + r * 32u) + h * 2u;
+    return (uint8)(v[0], v[1], v[16], v[17]);
+}"#),
+];
+
+const DOT_HELPERS: &str = r#"
+// c + the sum of four products of signed bytes
+inline int dp(uint a, uint b, int c) {
+    int d;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+}
+inline int8 dp8(uint a, uint8 b, int8 c) {
+    return (int8)(dp(a, b.s0, c.s0), dp(a, b.s1, c.s1), dp(a, b.s2, c.s2), dp(a, b.s3, c.s3),
+                  dp(a, b.s4, c.s4), dp(a, b.s5, c.s5), dp(a, b.s6, c.s6), dp(a, b.s7, c.s7));
+}
+// one group: 256 values of one token
+__kernel void quant8(const __global float* x, __global char* xq, __global float* xs, __global int* sums, uint bpr) {
+    uint lid = get_local_id(0), at = get_global_id(1) * bpr + get_group_id(0);
+    __local float lm[32];
+    __local int li[32];
+    float8 v = vload8(lid, x + at * 256u);
+    float8 a = fabs(v);
+    float4 m = fmax(a.lo, a.hi);
+    lm[lid] = fmax(fmax(m.s0, m.s1), fmax(m.s2, m.s3));
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float top = 0.0f;
+    for (uint i = 0; i < 32u; ++i) top = fmax(top, lm[i]);
+    int8 q = convert_int8_rte(v * (top > 0.0f ? 127.0f / top : 0.0f));
+    vstore8(convert_char8_sat(q), lid, xq + at * 256u);
+    int4 h = q.lo + q.hi;
+    li[lid] = h.s0 + h.s1 + h.s2 + h.s3;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 8u) sums[at * 8u + lid] = li[lid * 4u] + li[lid * 4u + 1u] + li[lid * 4u + 2u] + li[lid * 4u + 3u];
+    if (lid == 0u) xs[at] = top / 127.0f;
+}
+"#;
+
+/// `GEMM_SRC` in whole numbers, as the CPU does it: inputs in 8 bits, four products in one instruction. 64 columns at a
+/// time are opened into local memory; the float scales are applied once for 256 columns.
+const DOT_SRC: &str = r#"$BODY
+// One token. 8 threads share a row, each takes 32 of every 256 columns.
+__kernel void dotv_$NAME(
+    const __global uchar* tiles,
+    const __global uint4* xq,
+    const __global float* xs,
+    const __global int* sums,
+    __global float* out,
+    uint bpr,
+    uint rows,
+    uint stride,
+    uint b_cnt,
+    uint add_res,
+    uint out_stride
+) {
+    uint lid = get_local_id(0), rg = get_group_id(0);
+    uint r = lid >> 3, s = lid & 7u, p = s >> 1, h = s & 1u, row = rg * 4u + r;
+    __local float red[32];
+    float acc = 0.0f;
+    if (row < rows) {
+        const __global uchar* t = tiles + (ulong)(rg * bpr) * (ulong)stride;
+        const __global uint4* x = xq + p * 4u + h;
+        for (uint b = 0; b < bpr; ++b, t += stride, x += 16) {
+            uint8 w = wv_$NAME(t, r, p, h);
+            uint4 e = x[0], o = x[2];
+            int a = dp(w.s0, e.s0, dp(w.s1, e.s1, dp(w.s2, e.s2, dp(w.s3, e.s3, 0))));
+            int c = dp(w.s4, o.s0, dp(w.s5, o.s1, dp(w.s6, o.s2, dp(w.s7, o.s3, 0))));
+            float f = vload_half(r, (const __global half*)t) * (float)(sq_$NAME(t, r, p * 2u, h) * a + sq_$NAME(t, r, p * 2u + 1u, h) * c);
+#if $MIN
+            f -= vload_half(r, (const __global half*)(t + 8u)) * (float)((int)t[48u + lid] * sums[b * 8u + s]);
+#endif
+            acc = fma(f, xs[b], acc);
+        }
+    }
+    red[lid] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (s == 0u && row < rows) {
+        float v = 0.0f;
+        for (uint i = 0; i < 8u; ++i) v += red[lid + i];
+        out[row] = (add_res != 0u) ? out[row] + v : v;
+    }
+}
+__kernel void dot_$NAME(
+    const __global uchar* tiles,
+    const __global uint* xq,
+    const __global float* xs,
+    const __global int* sums,
+    __global float* out,
+    uint bpr,
+    uint rows,
+    uint stride,
+    uint b_cnt,
+    uint add_res,
+    uint out_stride
+) {
+    uint lid = get_local_id(0), threads = get_local_size(0);
+    uint row0 = get_group_id(0) * 64u, tok0 = get_group_id(1) * 64u;
+    uint rt = lid & 15u, ct = lid >> 4, toks = (threads >> 4) * 8u;
+    __local uint4 la[16 * 16];
+    __local uint8 lb[16 * 8];
+    __local int4 lsc[4 * 16];
+    __local int4 lmn[2 * 16];
+    __local int8 lsum[2 * 8];
+    __local float ld[64];
+    __local float lm[64];
+    __local float lx[64];
+    float8 c0 = (float8)0.0f, c1 = (float8)0.0f, c2 = (float8)0.0f, c3 = (float8)0.0f;
+
+    for (uint b = 0; b < bpr; ++b) {
+        int8 p0 = (int8)0, p1 = (int8)0, p2 = (int8)0, p3 = (int8)0;
+        int8 m0 = (int8)0, m1 = (int8)0, m2 = (int8)0, m3 = (int8)0;
+        for (uint pr = 0; pr < 4u; ++pr) {
+            for (uint id = lid; id < 512u; id += threads) {
+                uint i = id >> 3, w = id & 7u, row = row0 + i;
+                uint2 v = (uint2)0u;
+                if (row < rows) v = wq_$NAME(tiles + (ulong)((row >> 2) * bpr + b) * (ulong)stride, row & 3u, pr, w);
+                ((__local uint*)la)[w * 64u + i] = v.s0;
+                ((__local uint*)la)[(w + 8u) * 64u + i] = v.s1;
+            }
+            for (uint id = lid; id < 128u * $G; id += threads) {
+                uint i = id / (2u * $G), g = id % (2u * $G), row = row0 + i;
+                int v = 0;
+                if (row < rows) v = sq_$NAME(tiles + (ulong)((row >> 2) * bpr + b) * (ulong)stride, row & 3u, pr * 2u + g / $G, g % $G);
+                ((__local int*)lsc)[g * 64u + i] = v;
+            }
+            for (uint id = lid; id < toks * 4u; id += threads) {
+                uint i = id >> 2, w = id & 3u;
+                uint4 v = (uint4)0u;
+                if (tok0 + i < b_cnt) v = vload4(w, xq + ((tok0 + i) * bpr + b) * 64u + pr * 16u);
+                __local uint* o = (__local uint*)lb + w * 256u + i;
+                o[0] = v.s0;
+                o[64] = v.s1;
+                o[128] = v.s2;
+                o[192] = v.s3;
+            }
+#if $MIN
+            for (uint id = lid; id < 128u; id += threads) {
+                uint i = id >> 1, s = id & 1u, row = row0 + i;
+                int v = 0;
+                if (row < rows) v = tiles[(ulong)((row >> 2) * bpr + b) * (ulong)stride + 48u + (row & 3u) * 8u + pr * 2u + s];
+                ((__local int*)lmn)[s * 64u + i] = v;
+            }
+            for (uint id = lid; id < toks * 2u; id += threads) {
+                uint i = id >> 1, s = id & 1u;
+                ((__local int*)lsum)[s * 64u + i] = (tok0 + i < b_cnt) ? sums[((tok0 + i) * bpr + b) * 8u + pr * 2u + s] : 0;
+            }
+#endif
+            if (pr == 0u) {
+                for (uint i = lid; i < 64u; i += threads) {
+                    uint row = row0 + i;
+                    const __global uchar* t = tiles + (ulong)((row >> 2) * bpr + b) * (ulong)stride;
+                    ld[i] = (row < rows) ? vload_half(row & 3u, (const __global half*)t) : 0.0f;
+#if $MIN
+                    lm[i] = (row < rows) ? vload_half(row & 3u, (const __global half*)(t + 8u)) : 0.0f;
+#endif
+                }
+                for (uint i = lid; i < toks; i += threads) lx[i] = (tok0 + i < b_cnt) ? xs[(tok0 + i) * bpr + b] : 0.0f;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (uint g = 0; g < 2u * $G; ++g) {
+                int8 q0 = (int8)0, q1 = (int8)0, q2 = (int8)0, q3 = (int8)0;
+                for (uint k = g * (8u / $G); k < (g + 1u) * (8u / $G); ++k) {
+                    uint4 a = la[k * 16u + rt];
+                    uint8 v = lb[k * 8u + ct];
+                    q0 = dp8(a.s0, v, q0);
+                    q1 = dp8(a.s1, v, q1);
+                    q2 = dp8(a.s2, v, q2);
+                    q3 = dp8(a.s3, v, q3);
+                }
+                int4 sc = lsc[g * 16u + rt];
+                p0 += sc.s0 * q0;
+                p1 += sc.s1 * q1;
+                p2 += sc.s2 * q2;
+                p3 += sc.s3 * q3;
+            }
+#if $MIN
+            for (uint s = 0; s < 2u; ++s) {
+                int4 mn = lmn[s * 16u + rt];
+                int8 u = lsum[s * 8u + ct];
+                m0 += mn.s0 * u;
+                m1 += mn.s1 * u;
+                m2 += mn.s2 * u;
+                m3 += mn.s3 * u;
+            }
+#endif
+            if (pr == 3u) {
+                float4 d = vload4(rt, ld);
+                float8 f = vload8(ct, lx);
+                c0 += f * (d.s0 * convert_float8(p0));
+                c1 += f * (d.s1 * convert_float8(p1));
+                c2 += f * (d.s2 * convert_float8(p2));
+                c3 += f * (d.s3 * convert_float8(p3));
+#if $MIN
+                float4 e = vload4(rt, lm);
+                c0 -= f * (e.s0 * convert_float8(m0));
+                c1 -= f * (e.s1 * convert_float8(m1));
+                c2 -= f * (e.s2 * convert_float8(m2));
+                c3 -= f * (e.s3 * convert_float8(m3));
+#endif
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+    float c[4][8];
+    vstore8(c0, 0, c[0]);
+    vstore8(c1, 0, c[1]);
+    vstore8(c2, 0, c[2]);
+    vstore8(c3, 0, c[3]);
+    for (uint j = 0; j < 8u; ++j) for (uint i = 0; i < 4u; ++i) {
+        uint row = row0 + rt * 4u + i, tok = tok0 + ct * 8u + j;
+        if (row < rows && tok < b_cnt) {
+            __global float* p = out + tok * out_stride + row;
+            *p = (add_res != 0u) ? *p + c[i][j] : c[i][j];
+        }
+    }
+}
+"#;
 
 const OPENCL_KERNEL_SRC: &str = r#"
 __kernel void rmsnorm_batch(
@@ -2246,87 +2996,6 @@ __kernel void gemv_tile4_q4(
     }
 }
 
-__kernel void gemm4_tile4_q4(
-    const __global uchar* tiles,
-    const __global float* x,
-    __global float* out,
-    uint bpr,
-    uint rows,
-    uint tile_stride,
-    uint b_cnt,
-    uint add_res,
-    uint out_stride
-) {
-    uint lid    = get_local_id(0);
-    uint warp   = lid >> 5;
-    uint lane   = lid & 31u;
-    uint r      = lane >> 3;
-    uint c4     = lane & 7u;
-    uint rg     = get_group_id(0) * 4u + warp;
-    uint row    = rg * 4u + r;
-    uint b_base = get_global_id(1) * 8u;
-    uint cols   = bpr * 256u;
-    uint n_tok  = (b_base + 8u <= b_cnt) ? 8u : (b_cnt - b_base);
-
-    __local float2 lut_q4[256];
-    __local float red[4][4][8][8];
-    lut_q4[lid]        = (float2)((float)(lid & 0x0Fu), (float)(lid >> 4));
-    lut_q4[lid + 128u] = (float2)((float)((lid + 128u) & 0x0Fu), (float)((lid + 128u) >> 4));
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    float acc[8];
-    for (int k = 0; k < 8; ++k) acc[k] = 0.0f;
-
-    if (row < rows && b_base < b_cnt) {
-        const __global uchar* row_base = tiles + (ulong)(rg * bpr) * (ulong)tile_stride;
-        for (uint b = 0; b < bpr; ++b) {
-            const __global uchar* t = row_base + (ulong)b * (ulong)tile_stride;
-            float d = vload_half(r, (const __global half*)t);
-            float m = vload_half(r, (const __global half*)(t + 8u));
-            const __global uint* mnp = (const __global uint*)(t + 48u + r * 8u);
-            uint mn0 = mnp[0];
-            uint mn1 = mnp[1];
-
-            for (uint pair = 0; pair < 4u; ++pair) {
-                uint s0 = pair * 2u;
-                uint s1 = s0 + 1u;
-                float ds0 = d * (float)t[16u + s0 * 4u + r];
-                float ds1 = d * (float)t[16u + s1 * 4u + r];
-                uint mw = (pair < 2u) ? mn0 : mn1;
-                uint ms = (pair & 1u) * 16u;
-                float dm0 = m * (float)((mw >> ms) & 0xFFu);
-                float dm1 = m * (float)((mw >> (ms + 8u)) & 0xFFu);
-
-                uint q4 = ((const __global uint*)(t + 80u + pair * 128u))[lane];
-                float2 q0 = lut_q4[q4 & 0xFFu];
-                float2 q1 = lut_q4[(q4 >> 8) & 0xFFu];
-                float2 q2 = lut_q4[(q4 >> 16) & 0xFFu];
-                float2 q3 = lut_q4[q4 >> 24];
-                float4 w0 = fma((float4)(q0.x, q1.x, q2.x, q3.x), (float4)ds0, (float4)(-dm0));
-                float4 w1 = fma((float4)(q0.y, q1.y, q2.y, q3.y), (float4)ds1, (float4)(-dm1));
-
-                uint off0 = b * 256u + s0 * 32u;
-                uint off1 = b * 256u + s1 * 32u;
-                const __global float* xp = x + b_base * cols;
-                for (uint tk = 0; tk < n_tok; ++tk) {
-                    const __global float* xt = xp + tk * cols;
-                    acc[tk] += dot(w0, ((const __global float4*)(xt + off0))[c4])
-                             + dot(w1, ((const __global float4*)(xt + off1))[c4]);
-                }
-            }
-        }
-    }
-    for (uint tk = 0; tk < 8u; ++tk) red[warp][r][tk][c4] = acc[tk];
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (c4 < n_tok && row < rows) {
-        float val = ((red[warp][r][c4][0] + red[warp][r][c4][1]) + (red[warp][r][c4][2] + red[warp][r][c4][3]))
-                  + ((red[warp][r][c4][4] + red[warp][r][c4][5]) + (red[warp][r][c4][6] + red[warp][r][c4][7]));
-        uint oidx = (b_base + c4) * out_stride + row;
-        if (add_res != 0u) out[oidx] += val;
-        else out[oidx] = val;
-    }
-}
-
 // Native Tile4x256Q4_0 (576 B = 4.50 bpw): exact GGUF FP16 scales + (q - 8) LUT.
 __kernel void gemv_tile4_q4_0(
     const __global uchar* tiles,
@@ -2386,77 +3055,6 @@ __kernel void gemv_tile4_q4_0(
                   + ((red[warp][r][4] + red[warp][r][5]) + (red[warp][r][6] + red[warp][r][7]));
         if (add_res != 0u) out[row] += val;
         else out[row] = val;
-    }
-}
-
-__kernel void gemm4_tile4_q4_0(
-    const __global uchar* tiles,
-    const __global float* x,
-    __global float* out,
-    uint bpr,
-    uint rows,
-    uint tile_stride,
-    uint b_cnt,
-    uint add_res,
-    uint out_stride
-) {
-    uint lid    = get_local_id(0);
-    uint warp   = lid >> 5;
-    uint lane   = lid & 31u;
-    uint r      = lane >> 3;
-    uint c4     = lane & 7u;
-    uint rg     = get_group_id(0) * 4u + warp;
-    uint row    = rg * 4u + r;
-    uint b_base = get_global_id(1) * 8u;
-    uint cols   = bpr * 256u;
-    uint n_tok  = (b_base + 8u <= b_cnt) ? 8u : (b_cnt - b_base);
-
-    __local float2 lut_q4_0[256];
-    __local float red[4][4][8][8];
-    lut_q4_0[lid]        = (float2)((float)(lid & 0x0Fu) - 8.0f, (float)(lid >> 4) - 8.0f);
-    lut_q4_0[lid + 128u] = (float2)((float)((lid + 128u) & 0x0Fu) - 8.0f, (float)((lid + 128u) >> 4) - 8.0f);
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    float acc[8];
-    for (int k = 0; k < 8; ++k) acc[k] = 0.0f;
-
-    if (row < rows && b_base < b_cnt) {
-        const __global uchar* row_base = tiles + (ulong)(rg * bpr) * (ulong)tile_stride;
-        for (uint b = 0; b < bpr; ++b) {
-            const __global uchar* t = row_base + (ulong)b * (ulong)tile_stride;
-            for (uint pair = 0; pair < 4u; ++pair) {
-                uint s0 = pair * 2u;
-                uint s1 = s0 + 1u;
-                float ds0 = vload_half(r, (const __global half*)(t + s0 * 8u));
-                float ds1 = vload_half(r, (const __global half*)(t + s1 * 8u));
-
-                uint q4 = ((const __global uint*)(t + 64u + pair * 128u))[lane];
-                float2 q0 = lut_q4_0[q4 & 0xFFu];
-                float2 q1 = lut_q4_0[(q4 >> 8) & 0xFFu];
-                float2 q2 = lut_q4_0[(q4 >> 16) & 0xFFu];
-                float2 q3 = lut_q4_0[q4 >> 24];
-                float4 w0 = (float4)(q0.x, q1.x, q2.x, q3.x) * ds0;
-                float4 w1 = (float4)(q0.y, q1.y, q2.y, q3.y) * ds1;
-
-                uint off0 = b * 256u + s0 * 32u;
-                uint off1 = b * 256u + s1 * 32u;
-                const __global float* xp = x + b_base * cols;
-                for (uint tk = 0; tk < n_tok; ++tk) {
-                    const __global float* xt = xp + tk * cols;
-                    acc[tk] += dot(w0, ((const __global float4*)(xt + off0))[c4])
-                             + dot(w1, ((const __global float4*)(xt + off1))[c4]);
-                }
-            }
-        }
-    }
-    for (uint tk = 0; tk < 8u; ++tk) red[warp][r][tk][c4] = acc[tk];
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (c4 < n_tok && row < rows) {
-        float val = ((red[warp][r][c4][0] + red[warp][r][c4][1]) + (red[warp][r][c4][2] + red[warp][r][c4][3]))
-                  + ((red[warp][r][c4][4] + red[warp][r][c4][5]) + (red[warp][r][c4][6] + red[warp][r][c4][7]));
-        uint oidx = (b_base + c4) * out_stride + row;
-        if (add_res != 0u) out[oidx] += val;
-        else out[oidx] = val;
     }
 }
 
@@ -2525,79 +3123,6 @@ __kernel void gemv_tile4_q4_1(
     }
 }
 
-__kernel void gemm4_tile4_q4_1(
-    const __global uchar* tiles,
-    const __global float* x,
-    __global float* out,
-    uint bpr,
-    uint rows,
-    uint tile_stride,
-    uint b_cnt,
-    uint add_res,
-    uint out_stride
-) {
-    uint lid    = get_local_id(0);
-    uint warp   = lid >> 5;
-    uint lane   = lid & 31u;
-    uint r      = lane >> 3;
-    uint c4     = lane & 7u;
-    uint rg     = get_group_id(0) * 4u + warp;
-    uint row    = rg * 4u + r;
-    uint b_base = get_global_id(1) * 8u;
-    uint cols   = bpr * 256u;
-    uint n_tok  = (b_base + 8u <= b_cnt) ? 8u : (b_cnt - b_base);
-
-    __local float2 lut_q4[256];
-    __local float red[4][4][8][8];
-    lut_q4[lid]        = (float2)((float)(lid & 0x0Fu), (float)(lid >> 4));
-    lut_q4[lid + 128u] = (float2)((float)((lid + 128u) & 0x0Fu), (float)((lid + 128u) >> 4));
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    float acc[8];
-    for (int k = 0; k < 8; ++k) acc[k] = 0.0f;
-
-    if (row < rows && b_base < b_cnt) {
-        const __global uchar* row_base = tiles + (ulong)(rg * bpr) * (ulong)tile_stride;
-        for (uint b = 0; b < bpr; ++b) {
-            const __global uchar* t = row_base + (ulong)b * (ulong)tile_stride;
-            for (uint pair = 0; pair < 4u; ++pair) {
-                uint s0 = pair * 2u;
-                uint s1 = s0 + 1u;
-                float ds0 = vload_half(r, (const __global half*)(t + s0 * 8u));
-                float ds1 = vload_half(r, (const __global half*)(t + s1 * 8u));
-                float ms0 = vload_half(r, (const __global half*)(t + 64u + s0 * 8u));
-                float ms1 = vload_half(r, (const __global half*)(t + 64u + s1 * 8u));
-
-                uint q4 = ((const __global uint*)(t + 128u + pair * 128u))[lane];
-                float2 q0 = lut_q4[q4 & 0xFFu];
-                float2 q1 = lut_q4[(q4 >> 8) & 0xFFu];
-                float2 q2 = lut_q4[(q4 >> 16) & 0xFFu];
-                float2 q3 = lut_q4[q4 >> 24];
-                float4 w0 = (float4)(q0.x, q1.x, q2.x, q3.x) * ds0 + (float4)(ms0);
-                float4 w1 = (float4)(q0.y, q1.y, q2.y, q3.y) * ds1 + (float4)(ms1);
-
-                uint off0 = b * 256u + s0 * 32u;
-                uint off1 = b * 256u + s1 * 32u;
-                const __global float* xp = x + b_base * cols;
-                for (uint tk = 0; tk < n_tok; ++tk) {
-                    const __global float* xt = xp + tk * cols;
-                    acc[tk] += dot(w0, ((const __global float4*)(xt + off0))[c4])
-                             + dot(w1, ((const __global float4*)(xt + off1))[c4]);
-                }
-            }
-        }
-    }
-    for (uint tk = 0; tk < 8u; ++tk) red[warp][r][tk][c4] = acc[tk];
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (c4 < n_tok && row < rows) {
-        float val = ((red[warp][r][c4][0] + red[warp][r][c4][1]) + (red[warp][r][c4][2] + red[warp][r][c4][3]))
-                  + ((red[warp][r][c4][4] + red[warp][r][c4][5]) + (red[warp][r][c4][6] + red[warp][r][c4][7]));
-        uint oidx = (b_base + c4) * out_stride + row;
-        if (add_res != 0u) out[oidx] += val;
-        else out[oidx] = val;
-    }
-}
-
 // Native Tile4x256Q5_0 (704 B) and Tile4x256Q5K (720 B) kernels.
 __kernel void gemv_tile4_q5_0(
     const __global uchar* tiles,
@@ -2657,77 +3182,6 @@ __kernel void gemv_tile4_q5_0(
                   + ((red[warp][r][4] + red[warp][r][5]) + (red[warp][r][6] + red[warp][r][7]));
         if (add_res != 0u) out[row] += val;
         else out[row] = val;
-    }
-}
-
-__kernel void gemm4_tile4_q5_0(
-    const __global uchar* tiles,
-    const __global float* x,
-    __global float* out,
-    uint bpr,
-    uint rows,
-    uint tile_stride,
-    uint b_cnt,
-    uint add_res,
-    uint out_stride
-) {
-    uint lid    = get_local_id(0);
-    uint warp   = lid >> 5;
-    uint lane   = lid & 31u;
-    uint r      = lane >> 3;
-    uint c4     = lane & 7u;
-    uint rg     = get_group_id(0) * 4u + warp;
-    uint row    = rg * 4u + r;
-    uint b_base = get_global_id(1) * 8u;
-    uint cols   = bpr * 256u;
-    uint n_tok  = (b_base + 8u <= b_cnt) ? 8u : (b_cnt - b_base);
-
-    __local float red[4][4][8][8];
-    float acc[8];
-    for (int k = 0; k < 8; ++k) acc[k] = 0.0f;
-
-    if (row < rows && b_base < b_cnt) {
-        const __global uchar* row_base = tiles + (ulong)(rg * bpr) * (ulong)tile_stride;
-        for (uint b = 0; b < bpr; ++b) {
-            const __global uchar* t = row_base + (ulong)b * (ulong)tile_stride;
-            uint qh4 = ((const __global uint*)(t + 576u))[lane];
-            for (uint pair = 0; pair < 4u; ++pair) {
-                uint s0 = pair * 2u;
-                uint s1 = s0 + 1u;
-                float ds0 = vload_half(r, (const __global half*)(t + s0 * 8u));
-                float ds1 = vload_half(r, (const __global half*)(t + s1 * 8u));
-                uint q4 = ((const __global uint*)(t + 64u + pair * 128u))[lane];
-                float4 w0 = (float4)(
-                    (float)((int)(((q4       ) & 0x0Fu) | (((qh4        >> s0) & 1u) << 4)) - 16),
-                    (float)((int)(((q4 >>  8u) & 0x0Fu) | ((((qh4 >>  8u) >> s0) & 1u) << 4)) - 16),
-                    (float)((int)(((q4 >> 16u) & 0x0Fu) | ((((qh4 >> 16u) >> s0) & 1u) << 4)) - 16),
-                    (float)((int)(((q4 >> 24u) & 0x0Fu) | ((((qh4 >> 24u) >> s0) & 1u) << 4)) - 16)
-                ) * ds0;
-                float4 w1 = (float4)(
-                    (float)((int)(((q4 >>  4u) & 0x0Fu) | (((qh4        >> s1) & 1u) << 4)) - 16),
-                    (float)((int)(((q4 >> 12u) & 0x0Fu) | ((((qh4 >>  8u) >> s1) & 1u) << 4)) - 16),
-                    (float)((int)(((q4 >> 20u) & 0x0Fu) | ((((qh4 >> 16u) >> s1) & 1u) << 4)) - 16),
-                    (float)((int)(((q4 >> 28u) & 0x0Fu) | ((((qh4 >> 24u) >> s1) & 1u) << 4)) - 16)
-                ) * ds1;
-                uint off0 = b * 256u + s0 * 32u;
-                uint off1 = b * 256u + s1 * 32u;
-                const __global float* xp = x + b_base * cols;
-                for (uint tk = 0; tk < n_tok; ++tk) {
-                    const __global float* xt = xp + tk * cols;
-                    acc[tk] += dot(w0, ((const __global float4*)(xt + off0))[c4])
-                             + dot(w1, ((const __global float4*)(xt + off1))[c4]);
-                }
-            }
-        }
-    }
-    for (uint tk = 0; tk < 8u; ++tk) red[warp][r][tk][c4] = acc[tk];
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (c4 < n_tok && row < rows) {
-        float val = ((red[warp][r][c4][0] + red[warp][r][c4][1]) + (red[warp][r][c4][2] + red[warp][r][c4][3]))
-                  + ((red[warp][r][c4][4] + red[warp][r][c4][5]) + (red[warp][r][c4][6] + red[warp][r][c4][7]));
-        uint oidx = (b_base + c4) * out_stride + row;
-        if (add_res != 0u) out[oidx] += val;
-        else out[oidx] = val;
     }
 }
 
@@ -2803,89 +3257,6 @@ __kernel void gemv_tile4_q5k(
     }
 }
 
-__kernel void gemm4_tile4_q5k(
-    const __global uchar* tiles,
-    const __global float* x,
-    __global float* out,
-    uint bpr,
-    uint rows,
-    uint tile_stride,
-    uint b_cnt,
-    uint add_res,
-    uint out_stride
-) {
-    uint lid    = get_local_id(0);
-    uint warp   = lid >> 5;
-    uint lane   = lid & 31u;
-    uint r      = lane >> 3;
-    uint c4     = lane & 7u;
-    uint rg     = get_group_id(0) * 4u + warp;
-    uint row    = rg * 4u + r;
-    uint b_base = get_global_id(1) * 8u;
-    uint cols   = bpr * 256u;
-    uint n_tok  = (b_base + 8u <= b_cnt) ? 8u : (b_cnt - b_base);
-
-    __local float red[4][4][8][8];
-    float acc[8];
-    for (int k = 0; k < 8; ++k) acc[k] = 0.0f;
-
-    if (row < rows && b_base < b_cnt) {
-        const __global uchar* row_base = tiles + (ulong)(rg * bpr) * (ulong)tile_stride;
-        for (uint b = 0; b < bpr; ++b) {
-            const __global uchar* t = row_base + (ulong)b * (ulong)tile_stride;
-            float d = vload_half(r, (const __global half*)t);
-            float m = vload_half(r, (const __global half*)(t + 8u));
-            const __global uint* mnp = (const __global uint*)(t + 48u + r * 8u);
-            uint mn0 = mnp[0];
-            uint mn1 = mnp[1];
-            uint qh4 = ((const __global uint*)(t + 592u))[lane];
-
-            for (uint pair = 0; pair < 4u; ++pair) {
-                uint s0 = pair * 2u;
-                uint s1 = s0 + 1u;
-                float ds0 = d * (float)t[16u + s0 * 4u + r];
-                float ds1 = d * (float)t[16u + s1 * 4u + r];
-                uint mw = (pair < 2u) ? mn0 : mn1;
-                uint ms = (pair & 1u) * 16u;
-                float dm0 = m * (float)((mw >> ms) & 0xFFu);
-                float dm1 = m * (float)((mw >> (ms + 8u)) & 0xFFu);
-
-                uint q4 = ((const __global uint*)(t + 80u + pair * 128u))[lane];
-                float4 w0 = fma((float4)(
-                    (float)(((q4       ) & 0x0Fu) | (((qh4        >> s0) & 1u) << 4)),
-                    (float)(((q4 >>  8u) & 0x0Fu) | ((((qh4 >>  8u) >> s0) & 1u) << 4)),
-                    (float)(((q4 >> 16u) & 0x0Fu) | ((((qh4 >> 16u) >> s0) & 1u) << 4)),
-                    (float)(((q4 >> 24u) & 0x0Fu) | ((((qh4 >> 24u) >> s0) & 1u) << 4))
-                ), (float4)ds0, (float4)(-dm0));
-                float4 w1 = fma((float4)(
-                    (float)(((q4 >>  4u) & 0x0Fu) | (((qh4        >> s1) & 1u) << 4)),
-                    (float)(((q4 >> 12u) & 0x0Fu) | ((((qh4 >>  8u) >> s1) & 1u) << 4)),
-                    (float)(((q4 >> 20u) & 0x0Fu) | ((((qh4 >> 16u) >> s1) & 1u) << 4)),
-                    (float)(((q4 >> 28u) & 0x0Fu) | ((((qh4 >> 24u) >> s1) & 1u) << 4))
-                ), (float4)ds1, (float4)(-dm1));
-
-                uint off0 = b * 256u + s0 * 32u;
-                uint off1 = b * 256u + s1 * 32u;
-                const __global float* xp = x + b_base * cols;
-                for (uint tk = 0; tk < n_tok; ++tk) {
-                    const __global float* xt = xp + tk * cols;
-                    acc[tk] += dot(w0, ((const __global float4*)(xt + off0))[c4])
-                             + dot(w1, ((const __global float4*)(xt + off1))[c4]);
-                }
-            }
-        }
-    }
-    for (uint tk = 0; tk < 8u; ++tk) red[warp][r][tk][c4] = acc[tk];
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (c4 < n_tok && row < rows) {
-        float val = ((red[warp][r][c4][0] + red[warp][r][c4][1]) + (red[warp][r][c4][2] + red[warp][r][c4][3]))
-                  + ((red[warp][r][c4][4] + red[warp][r][c4][5]) + (red[warp][r][c4][6] + red[warp][r][c4][7]));
-        uint oidx = (b_base + c4) * out_stride + row;
-        if (add_res != 0u) out[oidx] += val;
-        else out[oidx] = val;
-    }
-}
-
 // Native Microsoft BitNet b1.58 I2_S (2.0 bpw) — GPU T-MAC 4KB LUT + 128B LDG.U32 + 1-barrier!
 __kernel void gemv_tile4_i2s(
     const __global uchar* tiles,
@@ -2943,76 +3314,6 @@ __kernel void gemv_tile4_i2s(
                   +  ((red[warp][r][4] + red[warp][r][5]) + (red[warp][r][6] + red[warp][r][7]))) * scale;
         if (add_res != 0u) out[row] += val;
         else out[row] = val;
-    }
-}
-
-__kernel void gemm4_tile4_i2s(
-    const __global uchar* tiles,
-    const __global float* x,
-    __global float* out,
-    uint bpr,
-    uint rows,
-    float scale,
-    uint b_cnt,
-    uint add_res,
-    uint out_stride
-) {
-    uint lid    = get_local_id(0);
-    uint warp   = lid >> 5;
-    uint lane   = lid & 31u;
-    uint r      = lane >> 3;
-    uint c4     = lane & 7u;
-    uint rg     = get_group_id(0) * 4u + warp;
-    uint row    = rg * 4u + r;
-    uint b_base = get_global_id(1) * 8u;
-    uint cols   = bpr * 256u;
-    uint n_tok  = (b_base + 8u <= b_cnt) ? 8u : (b_cnt - b_base);
-
-    __local float4 lut_i2s[256];
-    __local float red[4][4][8][8];
-    uint i0 = lid, i1 = lid + 128u;
-    lut_i2s[i0] = (float4)((float)((i0 >> 6) & 3u) - 1.0f, (float)((i0 >> 4) & 3u) - 1.0f, (float)((i0 >> 2) & 3u) - 1.0f, (float)(i0 & 3u) - 1.0f);
-    lut_i2s[i1] = (float4)((float)((i1 >> 6) & 3u) - 1.0f, (float)((i1 >> 4) & 3u) - 1.0f, (float)((i1 >> 2) & 3u) - 1.0f, (float)(i1 & 3u) - 1.0f);
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    float acc[8];
-    for (int k = 0; k < 8; ++k) acc[k] = 0.0f;
-
-    if (row < rows && b_base < b_cnt) {
-        const __global uchar* row_base = tiles + (ulong)(rg * bpr) * 256ul;
-        for (uint b = 0; b < bpr; ++b) {
-            const __global uchar* t = row_base + (ulong)b * 256ul;
-            for (uint half_i = 0; half_i < 2u; ++half_i) {
-                uint p = ((const __global uint*)(t + half_i * 128u))[lane];
-                float4 w0 = lut_i2s[p & 0xFFu];
-                float4 w1 = lut_i2s[(p >> 8) & 0xFFu];
-                float4 w2 = lut_i2s[(p >> 16) & 0xFFu];
-                float4 w3 = lut_i2s[p >> 24];
-
-                uint base_c = b * 256u + half_i * 128u;
-                const __global float* xp = x + b_base * cols + base_c;
-                for (uint tk = 0; tk < n_tok; ++tk) {
-                    const __global float* xt = xp + tk * cols;
-                    float4 x0 = ((const __global float4*)(xt +  0u))[c4];
-                    float4 x1 = ((const __global float4*)(xt + 32u))[c4];
-                    float4 x2 = ((const __global float4*)(xt + 64u))[c4];
-                    float4 x3 = ((const __global float4*)(xt + 96u))[c4];
-                    acc[tk] += dot(w0, (float4)(x0.x, x1.x, x2.x, x3.x))
-                             + dot(w1, (float4)(x0.y, x1.y, x2.y, x3.y))
-                             + dot(w2, (float4)(x0.z, x1.z, x2.z, x3.z))
-                             + dot(w3, (float4)(x0.w, x1.w, x2.w, x3.w));
-                }
-            }
-        }
-    }
-    for (uint tk = 0; tk < 8u; ++tk) red[warp][r][tk][c4] = acc[tk];
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (c4 < n_tok && row < rows) {
-        float val = (((red[warp][r][c4][0] + red[warp][r][c4][1]) + (red[warp][r][c4][2] + red[warp][r][c4][3]))
-                  +  ((red[warp][r][c4][4] + red[warp][r][c4][5]) + (red[warp][r][c4][6] + red[warp][r][c4][7]))) * scale;
-        uint oidx = (b_base + c4) * out_stride + row;
-        if (add_res != 0u) out[oidx] += val;
-        else out[oidx] = val;
     }
 }
 
@@ -3078,76 +3379,6 @@ __kernel void gemv_tile4_q6(
     }
 }
 
-__kernel void gemm4_tile4_q6(
-    const __global uchar* tiles,
-    const __global float* x,
-    __global float* out,
-    uint bpr,
-    uint rows,
-    uint tile_stride,
-    uint b_cnt,
-    uint add_res,
-    uint out_stride
-) {
-    uint warp   = get_local_id(0) >> 5;
-    uint lane   = get_local_id(0) & 31u;
-    uint r      = lane >> 3;
-    uint c4     = lane & 7u;
-    uint hsub   = c4 >> 2;
-    uint rg     = get_group_id(0) * 4u + warp;
-    uint row    = rg * 4u + r;
-    uint b_base = get_global_id(1) * 8u;
-    uint cols   = bpr * 256u;
-    uint n_tok  = (b_base + 8u <= b_cnt) ? 8u : (b_cnt - b_base);
-
-    __local float red[4][4][8][8];
-    float acc[8];
-    for (int k = 0; k < 8; ++k) acc[k] = 0.0f;
-
-    if (row < rows && b_base < b_cnt) {
-        const __global uchar* row_base = tiles + (ulong)(rg * bpr) * (ulong)tile_stride;
-        for (uint b = 0; b < bpr; ++b) {
-            const __global uchar* t = row_base + (ulong)b * (ulong)tile_stride;
-            float d = vload_half(r, (const __global half*)t);
-            const __global char* sc = (const __global char*)(t + 8u);
-
-            for (uint grp = 0; grp < 2u; ++grp) {
-                uint qh4 = ((const __global uint*)(t + 584u + grp * 128u))[lane];
-                for (uint p_in = 0; p_in < 2u; ++p_in) {
-                    uint pair = grp * 2u + p_in;
-                    uint ql4 = ((const __global uint*)(t + 72u + pair * 128u))[lane];
-                    for (uint hl = 0; hl < 2u; ++hl) {
-                        uint c = pair * 2u + hl;
-                        uint sh_lo = hl * 4u;
-                        uint sh_hi = (p_in * 2u + hl) * 2u;
-                        float sd = d * (float)sc[(c * 2u + hsub) * 4u + r];
-                        float4 wv = sd * (float4)(
-                            (float)((int)(((ql4        >> sh_lo) & 0x0Fu) | (((qh4        >> sh_hi) & 3u) << 4)) - 32),
-                            (float)((int)((((ql4 >> 8) >> sh_lo) & 0x0Fu) | ((((qh4 >> 8) >> sh_hi) & 3u) << 4)) - 32),
-                            (float)((int)((((ql4 >> 16)>> sh_lo) & 0x0Fu) | ((((qh4 >> 16)>> sh_hi) & 3u) << 4)) - 32),
-                            (float)((int)((((ql4 >> 24)>> sh_lo) & 0x0Fu) | ((((qh4 >> 24)>> sh_hi) & 3u) << 4)) - 32)
-                        );
-                        uint off = b * 256u + c * 32u;
-                        const __global float* xp = x + b_base * cols + off;
-                        for (uint tk = 0; tk < n_tok; ++tk) {
-                            acc[tk] += dot(wv, ((const __global float4*)(xp + tk * cols))[c4]);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for (uint tk = 0; tk < 8u; ++tk) red[warp][r][tk][c4] = acc[tk];
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (c4 < n_tok && row < rows) {
-        float val = ((red[warp][r][c4][0] + red[warp][r][c4][1]) + (red[warp][r][c4][2] + red[warp][r][c4][3]))
-                  + ((red[warp][r][c4][4] + red[warp][r][c4][5]) + (red[warp][r][c4][6] + red[warp][r][c4][7]));
-        uint oidx = (b_base + c4) * out_stride + row;
-        if (add_res != 0u) out[oidx] += val;
-        else out[oidx] = val;
-    }
-}
-
 __kernel void gemv_tile4_q8(
     const __global uchar* tiles,
     const __global float* x,
@@ -3192,62 +3423,6 @@ __kernel void gemv_tile4_q8(
                   + ((red[warp][r][4] + red[warp][r][5]) + (red[warp][r][6] + red[warp][r][7]));
         if (add_res != 0u) out[row] += val;
         else out[row] = val;
-    }
-}
-
-__kernel void gemm4_tile4_q8(
-    const __global uchar* tiles,
-    const __global float* x,
-    __global float* out,
-    uint bpr,
-    uint rows,
-    uint tile_stride,
-    uint b_cnt,
-    uint add_res,
-    uint out_stride
-) {
-    uint warp   = get_local_id(0) >> 5;
-    uint lane   = get_local_id(0) & 31u;
-    uint r      = lane >> 3;
-    uint c4     = lane & 7u;
-    uint hsub   = c4 >> 2;
-    uint rg     = get_group_id(0) * 4u + warp;
-    uint row    = rg * 4u + r;
-    uint b_base = get_global_id(1) * 8u;
-    uint cols   = bpr * 256u;
-    uint n_tok  = (b_base + 8u <= b_cnt) ? 8u : (b_cnt - b_base);
-
-    __local float red[4][4][8][8];
-    float acc[8];
-    for (int k = 0; k < 8; ++k) acc[k] = 0.0f;
-
-    if (row < rows && b_base < b_cnt) {
-        const __global uchar* row_base = tiles + (ulong)(rg * bpr) * (ulong)tile_stride;
-        for (uint b = 0; b < bpr; ++b) {
-            const __global uchar* t = row_base + (ulong)b * (ulong)tile_stride;
-            float d = vload_half(r, (const __global half*)t);
-            const __global char* sc = (const __global char*)(t + 8u);
-
-            for (uint c = 0; c < 8u; ++c) {
-                uint q4 = ((const __global uint*)(t + 72u + c * 128u))[lane];
-                float sd = d * (float)sc[(c * 2u + hsub) * 4u + r];
-                float4 wv = sd * (float4)((float)(char)(q4 & 0xFFu), (float)(char)((q4 >> 8) & 0xFFu), (float)(char)((q4 >> 16) & 0xFFu), (float)(char)(q4 >> 24));
-                uint off = b * 256u + c * 32u;
-                const __global float* xp = x + b_base * cols + off;
-                for (uint tk = 0; tk < n_tok; ++tk) {
-                    acc[tk] += dot(wv, ((const __global float4*)(xp + tk * cols))[c4]);
-                }
-            }
-        }
-    }
-    for (uint tk = 0; tk < 8u; ++tk) red[warp][r][tk][c4] = acc[tk];
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (c4 < n_tok && row < rows) {
-        float val = ((red[warp][r][c4][0] + red[warp][r][c4][1]) + (red[warp][r][c4][2] + red[warp][r][c4][3]))
-                  + ((red[warp][r][c4][4] + red[warp][r][c4][5]) + (red[warp][r][c4][6] + red[warp][r][c4][7]));
-        uint oidx = (b_base + c4) * out_stride + row;
-        if (add_res != 0u) out[oidx] += val;
-        else out[oidx] = val;
     }
 }
 
@@ -3469,41 +3644,53 @@ __kernel void embed_lookup_q8_0(
     out[idx] = scale * (float)q;
 }
 
-__kernel void embed_lookup_q6_k(
-    const __global uchar* rows,
+__kernel void embed_lookup_q6(
+    const __global uchar* tiles,
     const __global uint* tok_ids,
     __global float* out,
     uint d,
-    uint row_bytes,
+    uint bpr,
     uint b_cnt
 ) {
     uint idx = get_global_id(0);
     if (idx >= b_cnt * d) return;
     uint bi = idx / d;
     uint col = idx - bi * d;
-    uint tok = tok_ids[bi];
-    uint blk = col >> 8;
-    uint e   = col & 255u;
-    const __global uchar* bp = rows + (ulong)tok * (ulong)row_bytes + blk * 210u;
-    uint half_i = e >> 7;
-    uint rem    = e & 127u;
-    uint k      = rem >> 5;
-    uint l      = rem & 31u;
-    uint ql_idx = half_i * 64u + ((k & 1u) * 32u) + l;
-    uchar lo = (k < 2u) ? (bp[ql_idx] & 0x0Fu) : (bp[ql_idx] >> 4);
-    uchar hi = (bp[128u + half_i * 32u + l] >> (2u * k)) & 0x03u;
-    int q = (int)(lo | (hi << 4)) - 32;
-    char sc = (char)bp[192u + (e >> 4)];
-    float scale = vload_half(0, (const __global half*)(bp + 208u));
-    out[idx] = scale * (float)sc * (float)q;
+    uint tok = tok_ids[bi], r = tok & 3u;
+    uint e = col & 255u, s = e >> 5, l = e & 31u;
+    const __global uchar* t = tiles + (ulong)((tok >> 2) * bpr + (col >> 8)) * 840ul;
+    uint lo = (t[72u + (s >> 1) * 128u + r * 32u + l] >> (4u * (s & 1u))) & 15u;
+    uint hi = (t[584u + (s >> 2) * 128u + r * 32u + l] >> (2u * (s & 3u))) & 3u;
+    float sc = (float)(char)t[8u + (e >> 4) * 4u + r];
+    out[idx] = vload_half(r, (const __global half*)t) * sc * (float)((int)(lo | (hi << 4)) - 32);
 }
 
-// High-bandwidth exact full-vocab GPU argmax (16 rows/WG, 8 lanes/row, dynamic __local x_smem + LUT!)
-__kernel void argmax_lm_head_q8_0(
+// Best of every group's share of the vocabulary; the processor picks the best of the groups.
+__kernel void argmax(const __global float* v, __global uint* ids, __global float* vals, uint n) {
+    uint lid = get_local_id(0), step = (uint)get_global_size(0);
+    __local float lv[32];
+    __local uint li[32];
+    float best = -3.4e38f;
+    uint id = 0u;
+    for (uint i = (uint)get_global_id(0); i < n; i += step) {
+        float x = v[i];
+        if (x > best) { best = x; id = i; }
+    }
+    lv[lid] = best;
+    li[lid] = id;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid == 0u) {
+        for (uint i = 1u; i < 32u; ++i) if (lv[i] > best) { best = lv[i]; id = li[i]; }
+        vals[get_group_id(0)] = best;
+        ids[get_group_id(0)] = id;
+    }
+}
+
+// Scores of the vocabulary, Q8_0 rows: 16 rows in a group, 8 threads for a row.
+__kernel void logits_q8_0(
     const __global uchar* rows,
     const __global float* x,
-    __global uint* partial_ids,
-    __global float* partial_vals,
+    __global float* logits,
     uint vocab_size,
     uint d,
     uint row_bytes,
@@ -3518,8 +3705,6 @@ __kernel void argmax_lm_head_q8_0(
 
     __local float lut_i8[256];
     __local float red[16][8];
-    __local float best_v_smem[16];
-    __local uint  best_i_smem[16];
 
     lut_i8[lid]        = (float)(char)lid;
     lut_i8[lid + 128u] = (float)(char)(lid + 128u);
@@ -3527,9 +3712,6 @@ __kernel void argmax_lm_head_q8_0(
         for (uint i = lid; i < d; i += 128u) x_smem[i] = x[i];
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-
-    float best_val = -3.402823466e+38f;
-    uint  best_id  = 0u;
 
     uint stride_rows = n_groups * 16u;
     uint start_row = gid * 16u + sub;
@@ -3558,161 +3740,150 @@ __kernel void argmax_lm_head_q8_0(
         if (l8 == 0u && v < vocab_size) {
             float dot_v = ((red[sub][0] + red[sub][1]) + (red[sub][2] + red[sub][3]))
                         + ((red[sub][4] + red[sub][5]) + (red[sub][6] + red[sub][7]));
-            if (dot_v > best_val) {
-                best_val = dot_v;
-                best_id = v;
-            }
+            logits[v] = dot_v;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
-    }
-    if (l8 == 0u) {
-        best_v_smem[sub] = best_val;
-        best_i_smem[sub] = best_id;
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (lid == 0u) {
-        float bv = best_v_smem[0];
-        uint  bi = best_i_smem[0];
-        for (uint k = 1u; k < 16u; ++k) {
-            if (best_v_smem[k] > bv) {
-                bv = best_v_smem[k];
-                bi = best_i_smem[k];
-            }
-        }
-        partial_vals[gid] = bv;
-        partial_ids[gid]  = bi;
-    }
-}
-
-__kernel void argmax_lm_head_q6_k(
-    const __global uchar* rows,
-    const __global float* x,
-    __global uint* partial_ids,
-    __global float* partial_vals,
-    uint vocab_size,
-    uint d,
-    uint row_bytes,
-    __local float* x_smem
-) {
-    uint lid = get_local_id(0);
-    uint sub = lid >> 3;
-    uint l8  = lid & 7u;
-    uint hsub = l8 >> 2;
-    uint gid = get_group_id(0);
-    uint n_groups = get_num_groups(0);
-    uint n_blocks = d >> 8;
-
-    __local float lut_q6[64];
-    __local float red[16][8];
-    __local float best_v_smem[16];
-    __local uint  best_i_smem[16];
-
-    if (lid < 64u) lut_q6[lid] = (float)((int)lid - 32);
-    if (d <= 4096u) {
-        for (uint i = lid; i < d; i += 128u) x_smem[i] = x[i];
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    float best_val = -3.402823466e+38f;
-    uint  best_id  = 0u;
-
-    uint stride_rows = n_groups * 16u;
-    uint start_row = gid * 16u + sub;
-    uint n_iters = (vocab_size + stride_rows - 1u) / stride_rows;
-    for (uint it = 0u; it < n_iters; ++it) {
-        uint v = it * stride_rows + start_row;
-        float acc = 0.0f;
-        if (v < vocab_size) {
-            const __global uchar* rp = rows + (ulong)v * (ulong)row_bytes;
-            for (uint blk = 0; blk < n_blocks; ++blk) {
-                const __global uchar* bp = rp + blk * 210u;
-                float scale = vload_half(0, (const __global half*)(bp + 208u));
-                const __global char* sc = (const __global char*)(bp + 192u);
-                uint xbase_blk = blk * 256u;
-
-                for (uint half_i = 0; half_i < 2u; ++half_i) {
-                    const __global ushort* ql0p = (const __global ushort*)(bp + half_i * 64u + l8 * 4u);
-                    const __global ushort* ql1p = (const __global ushort*)(bp + half_i * 64u + 32u + l8 * 4u);
-                    const __global ushort* qhp  = (const __global ushort*)(bp + 128u + half_i * 32u + l8 * 4u);
-                    uint ql0 = (uint)ql0p[0] | ((uint)ql0p[1] << 16);
-                    uint ql1 = (uint)ql1p[0] | ((uint)ql1p[1] << 16);
-                    uint qh  = (uint)qhp[0]  | ((uint)qhp[1]  << 16);
-
-                    uint c0 = half_i * 4u;
-                    float s0 = scale * (float)sc[(c0 + 0u) * 2u + hsub];
-                    float s1 = scale * (float)sc[(c0 + 1u) * 2u + hsub];
-                    float s2 = scale * (float)sc[(c0 + 2u) * 2u + hsub];
-                    float s3 = scale * (float)sc[(c0 + 3u) * 2u + hsub];
-
-                    float4 q0 = (float4)(
-                        lut_q6[( ql0        & 0x0Fu) | (( qh        & 3u) << 4)],
-                        lut_q6[((ql0 >>  8) & 0x0Fu) | (((qh >>  8) & 3u) << 4)],
-                        lut_q6[((ql0 >> 16) & 0x0Fu) | (((qh >> 16) & 3u) << 4)],
-                        lut_q6[((ql0 >> 24) & 0x0Fu) | (((qh >> 24) & 3u) << 4)]);
-                    float4 q1 = (float4)(
-                        lut_q6[( ql1        & 0x0Fu) | (((qh >>  2) & 3u) << 4)],
-                        lut_q6[((ql1 >>  8) & 0x0Fu) | (((qh >> 10) & 3u) << 4)],
-                        lut_q6[((ql1 >> 16) & 0x0Fu) | (((qh >> 18) & 3u) << 4)],
-                        lut_q6[((ql1 >> 24) & 0x0Fu) | (((qh >> 26) & 3u) << 4)]);
-                    float4 q2 = (float4)(
-                        lut_q6[((ql0 >>  4) & 0x0Fu) | (((qh >>  4) & 3u) << 4)],
-                        lut_q6[((ql0 >> 12) & 0x0Fu) | (((qh >> 12) & 3u) << 4)],
-                        lut_q6[((ql0 >> 20) & 0x0Fu) | (((qh >> 20) & 3u) << 4)],
-                        lut_q6[((ql0 >> 28) & 0x0Fu) | (((qh >> 28) & 3u) << 4)]);
-                    float4 q3 = (float4)(
-                        lut_q6[((ql1 >>  4) & 0x0Fu) | (((qh >>  6) & 3u) << 4)],
-                        lut_q6[((ql1 >> 12) & 0x0Fu) | (((qh >> 14) & 3u) << 4)],
-                        lut_q6[((ql1 >> 20) & 0x0Fu) | (((qh >> 22) & 3u) << 4)],
-                        lut_q6[((ql1 >> 28) & 0x0Fu) | (((qh >> 30) & 3u) << 4)]);
-
-                    uint x0i = xbase_blk + (c0 + 0u) * 32u + l8 * 4u;
-                    uint x1i = xbase_blk + (c0 + 1u) * 32u + l8 * 4u;
-                    uint x2i = xbase_blk + (c0 + 2u) * 32u + l8 * 4u;
-                    uint x3i = xbase_blk + (c0 + 3u) * 32u + l8 * 4u;
-                    float4 xv0, xv1, xv2, xv3;
-                    if (d <= 4096u) {
-                        xv0 = (float4)(x_smem[x0i], x_smem[x0i+1u], x_smem[x0i+2u], x_smem[x0i+3u]);
-                        xv1 = (float4)(x_smem[x1i], x_smem[x1i+1u], x_smem[x1i+2u], x_smem[x1i+3u]);
-                        xv2 = (float4)(x_smem[x2i], x_smem[x2i+1u], x_smem[x2i+2u], x_smem[x2i+3u]);
-                        xv3 = (float4)(x_smem[x3i], x_smem[x3i+1u], x_smem[x3i+2u], x_smem[x3i+3u]);
-                    } else {
-                        xv0 = ((const __global float4*)(x + xbase_blk + (c0 + 0u) * 32u))[l8];
-                        xv1 = ((const __global float4*)(x + xbase_blk + (c0 + 1u) * 32u))[l8];
-                        xv2 = ((const __global float4*)(x + xbase_blk + (c0 + 2u) * 32u))[l8];
-                        xv3 = ((const __global float4*)(x + xbase_blk + (c0 + 3u) * 32u))[l8];
-                    }
-                    acc = fma(s0, dot(q0, xv0), fma(s1, dot(q1, xv1), fma(s2, dot(q2, xv2), fma(s3, dot(q3, xv3), acc))));
-                }
-            }
-        }
-        red[sub][l8] = acc;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (l8 == 0u && v < vocab_size) {
-            float dot_v = ((red[sub][0] + red[sub][1]) + (red[sub][2] + red[sub][3]))
-                        + ((red[sub][4] + red[sub][5]) + (red[sub][6] + red[sub][7]));
-            if (dot_v > best_val) {
-                best_val = dot_v;
-                best_id = v;
-            }
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
-    if (l8 == 0u) {
-        best_v_smem[sub] = best_val;
-        best_i_smem[sub] = best_id;
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (lid == 0u) {
-        float bv = best_v_smem[0];
-        uint  bi = best_i_smem[0];
-        for (uint k = 1u; k < 16u; ++k) {
-            if (best_v_smem[k] > bv) {
-                bv = best_v_smem[k];
-                bi = best_i_smem[k];
-            }
-        }
-        partial_vals[gid] = bv;
-        partial_ids[gid]  = bi;
     }
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u32);
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0
+        }
+        fn float(&mut self) -> f32 {
+            (self.next() % 20001) as f32 / 10000.0 - 1.0
+        }
+        /// A half between 2^-10 and 2^-8.
+        fn half(&mut self) -> [u8; 2] {
+            (0x1400u16 + (self.next() % 0x800) as u16).to_le_bytes()
+        }
+    }
+
+    unsafe fn read(api: &OpenClApi, q: ClCommandQueue, buf: &GpuBuf, n: usize) -> Vec<f32> {
+        let mut v = vec![0f32; n];
+        let e = (api.clEnqueueReadBuffer)(q, buf.mem, CL_TRUE, 0, n * 4, v.as_mut_ptr() as *mut c_void, 0, ptr::null(), ptr::null_mut());
+        assert_eq!(e, CL_SUCCESS);
+        v
+    }
+
+    fn assert_near(a: &[f32], b: &[f32], what: &str) {
+        let top = a.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let off = a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(top > 0.0 && off <= top * 2e-5, "{what}: off by {off}, largest value {top}");
+    }
+
+    /// On every card of this computer, many tokens at once must give what one token at a time gives.
+    #[test]
+    fn many_tokens_equal_one_by_one() {
+        let Some(api) = OpenClApi::load() else { return };
+        for dev in list_gpu_devices_with_api(&api) {
+            // SAFETY: every buffer is as large as the kernels need, and all are released with the context at exit.
+            unsafe { matmul_and_attention(&api, dev.device_id, &dev.name) }
+        }
+    }
+
+    unsafe fn matmul_and_attention(api: &OpenClApi, dev: ClDeviceId, name: &str) {
+        let hd = 64usize;
+        let (ctx, q, _, kernels) = init_opencl_context(api, dev, hd, 2).unwrap();
+        println!("{name}: whole-number kernels {}", if kernels.dot.is_some() { "on" } else { "off" });
+        let (mut rng, mut used) = (Rng(7), 0usize);
+        let (rows, bpr) = (150usize, 2usize);
+        // Whole numbers with 127 in every block of 256: turning them into 8 bits loses nothing.
+        let x: Vec<f32> = (0..70 * bpr * 256).map(|i| if i % 256 == 9 { 127.0 } else { (rng.float() * 127.0).round() }).collect();
+        // Kind, bytes of a tile, bytes of scales at its start.
+        for (kind, stride, scales) in [
+            (GpuMatKind::Q4, 592, 16),
+            (GpuMatKind::Q4_0, 576, 64),
+            (GpuMatKind::Q4_1, 640, 128),
+            (GpuMatKind::Q5_0, 704, 64),
+            (GpuMatKind::Q5K, 720, 16),
+            (GpuMatKind::I2S { scale: 0.7 }, 256, 0),
+            (GpuMatKind::Q6, 840, 8),
+            (GpuMatKind::Q8, 1096, 8),
+        ] {
+            let mut tiles = Vec::new();
+            for _ in 0..rows.div_ceil(4) * bpr {
+                (0..scales / 2).for_each(|_| tiles.extend(rng.half()));
+                (scales..stride).for_each(|_| tiles.push((rng.next() >> 9) as u8));
+            }
+            let mat = GpuMatrix { kind, rows, bpr, tile_stride: stride, buf: alloc_copy_bytes(api, ctx, &tiles, &mut used).unwrap() };
+            let out = alloc_rw(api, ctx, 70 * 160 * 4, &mut used).unwrap();
+            let one = alloc_rw(api, ctx, 160 * 4, &mut used).unwrap();
+            let mut want = Vec::new();
+            for tok in x.chunks(bpr * 256) {
+                let xb = alloc_copy_f32(api, ctx, tok, &mut used).unwrap();
+                enqueue_matmul(api, q, &kernels, &mat, &xb, &one, 1, 0, rows);
+                want.extend(read(api, q, &one, rows));
+            }
+            let xb = alloc_copy_f32(api, ctx, &x, &mut used).unwrap();
+            let dot = kernels.dot.as_ref().filter(|d| !d.gemm[kind.index()].is_null());
+            for (b, whole) in [1usize, 2, 9, 64, 70].into_iter().flat_map(|b| [(b, false), (b, true)]) {
+                match dot {
+                    Some(d) if whole => {
+                        let quant = alloc_quant(api, ctx, 70, bpr * 256, &mut used).unwrap();
+                        enqueue_quant(api, q, d, &xb, &quant, bpr, b);
+                        enqueue_dot(api, q, d, &mat, &quant, &out, b, 0, 160);
+                        enqueue_dot(api, q, d, &mat, &quant, &out, b, 1, 160);
+                    }
+                    _ => {
+                        enqueue_matmul(api, q, &kernels, &mat, &xb, &out, b, 0, 160);
+                        enqueue_matmul(api, q, &kernels, &mat, &xb, &out, b, 1, 160);
+                    }
+                }
+                let got = read(api, q, &out, b * 160);
+                for (tok, w) in want.chunks(rows).take(b).enumerate() {
+                    let w: Vec<f32> = w.iter().map(|v| v * 2.0).collect();
+                    assert_near(&w, &got[tok * 160..tok * 160 + rows], &format!("{name}, {}, {b} tokens, token {tok}, whole {whole}", GPU_FORMATS[kind.index()].0));
+                }
+            }
+        }
+
+        let (heads, kv_heads, start) = (4usize, 2usize, 300usize);
+        let (q_dim, kv_dim, stride) = (heads * hd, kv_heads * hd, heads * hd + 32);
+        let queries: Vec<f32> = (0..70 * q_dim).map(|_| rng.float() * 3.0).collect();
+        let halves = |rng: &mut Rng| -> Vec<u8> {
+            (0..(start + 70) * kv_dim).flat_map(|_| ((0x3800u16 + (rng.next() % 0x800) as u16) | ((rng.next() & 1) << 15) as u16).to_le_bytes()).collect()
+        };
+        let qb = alloc_copy_f32(api, ctx, &queries, &mut used).unwrap();
+        let kb = alloc_copy_bytes(api, ctx, &halves(&mut rng), &mut used).unwrap();
+        let vb = alloc_copy_bytes(api, ctx, &halves(&mut rng), &mut used).unwrap();
+        assert!(!kernels.attn_batch.is_null());
+        for b in [1usize, 2, 33, 70] {
+            let run = |k: ClKernel| {
+                let mut n = 0;
+                let out = alloc_rw(api, ctx, b * stride * 4, &mut n).unwrap();
+                if k == kernels.attn_one {
+                    let parts = alloc_rw(api, ctx, ATTN_SEGS * (q_dim + 2 * heads) * 4, &mut n).unwrap();
+                    enqueue_attn_one(api, q, &kernels, [&qb, &kb, &vb, &parts, &out], heads, kv_dim, hd, start + 1, stride);
+                    return read(api, q, &out, stride);
+                }
+                for (i, m) in [&qb, &kb, &vb, &out].into_iter().enumerate() {
+                    set_arg(api, k, i as u32, &m.mem);
+                }
+                for (i, v) in [heads, kv_dim, hd, heads / kv_heads, start].into_iter().enumerate() {
+                    set_arg(api, k, 4 + i as u32, &(v as u32));
+                }
+                set_arg(api, k, 9, &(1.0f32 / (hd as f32).sqrt()));
+                set_arg(api, k, 10, &(stride as u32));
+                if k == kernels.attn_batch {
+                    set_arg(api, k, 11, &(b as u32));
+                    enqueue_2d(api, q, k, heads * 2 * kernels.attn_nq, b.div_ceil(kernels.attn_nq), 2 * kernels.attn_nq, 1);
+                } else {
+                    enqueue_2d(api, q, k, heads * hd, b, hd, 1);
+                }
+                read(api, q, &out, b * stride)
+            };
+            let new = if b == 1 { kernels.attn_one } else { kernels.attn_batch };
+            assert_near(&run(kernels.gqa_attn), &run(new), &format!("{name}, attention, {b} tokens"));
+        }
+    }
+}

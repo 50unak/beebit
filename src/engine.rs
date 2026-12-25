@@ -2398,6 +2398,16 @@ impl Engine {
             logits.resize(self.cfg.vocab_size, 0.0);
             return;
         }
+        if self.is_full_gpu() {
+            if let Some(ref g) = self.gpu {
+                let mut g = g.lock().unwrap_or_else(|e| e.into_inner());
+                self.token_embd_q8.dequantize_row(token_id as usize, &mut scratch.x);
+                g.forward_layers_batch(&mut scratch.x, 1, pos, false);
+                g.read_logits_at(0, logits);
+                logits.iter_mut().for_each(|z| *z = self.softcap(*z));
+                return;
+            }
+        }
         self.forward_hidden(token_id, pos, kv, scratch, pool, mode);
         self.compute_logits_from_hidden(scratch, pool, logits);
     }
@@ -2665,7 +2675,7 @@ impl Engine {
         if sampler.params.is_greedy() {
             return self.forward_token_greedy(token_id, pos, kv, scratch, pool, mode, head_strategy);
         }
-        if pos >= self.cfg.max_seq_len {
+        if pos >= self.cfg.max_seq_len || self.is_full_gpu() {
             self.forward_token_logits(token_id, pos, kv, scratch, pool, mode, logits_buf);
             return sampler.sample(logits_buf, history);
         }
@@ -2790,7 +2800,7 @@ impl Engine {
         if self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head && self.lm_head_q8.is_none() {
             if let Some(ref g_mtx) = self.gpu {
                 let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
-                let batch_cap = 64usize;
+                let batch_cap = g.batch_tokens();
                 let mut offset = 0usize;
                 while offset < tokens.len() {
                     let b = (tokens.len() - offset).min(batch_cap);
@@ -2802,7 +2812,7 @@ impl Engine {
         }
         if let LayerBackend::InMemory(ref layers) = self.layers {
             if tokens.len() >= 2 {
-                let batch_cap = if self.gpu_layers > 0 { 64usize } else { 128usize };
+                let batch_cap = self.gpu.as_ref().map_or(128, |g| g.lock().unwrap_or_else(|e| e.into_inner()).batch_tokens());
                 let mut offset = 0usize;
                 while offset < tokens.len() {
                     let b = (tokens.len() - offset).min(batch_cap);
@@ -2845,7 +2855,7 @@ impl Engine {
         if self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head {
             if let Some(ref g_mtx) = self.gpu {
                 let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
-                let batch_cap = 64usize;
+                let batch_cap = g.batch_tokens();
                 let mut offset = 0usize;
                 if self.lm_head_q8.is_none() {
                     while offset + batch_cap < tokens.len() {
@@ -2884,7 +2894,7 @@ impl Engine {
         // For in-memory layers (pure CPU or GPU+CPU hybrid) and multiple tokens, run micro-batched sweeps!
         if let LayerBackend::InMemory(ref layers) = self.layers {
             if tokens.len() >= 2 {
-                let batch_cap = if self.gpu_layers > 0 { 64usize } else { 128usize };
+                let batch_cap = self.gpu.as_ref().map_or(128, |g| g.lock().unwrap_or_else(|e| e.into_inner()).batch_tokens());
                 let mut offset = 0usize;
                 while offset < tokens.len() {
                     let b = (tokens.len() - offset).min(batch_cap);
@@ -2980,7 +2990,7 @@ impl Engine {
             &seq_vec
         };
 
-        // Full-GPU batched speculative verification (all `K+1` tokens in ONE GPU gemm4 sweep!)
+        // Full-GPU batched speculative verification (all `K+1` tokens in one GPU batch!)
         if self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head {
             if let Some(ref g_mtx) = self.gpu {
                 let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
