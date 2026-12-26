@@ -18,7 +18,11 @@ use crate::tmac::Tile4x256I2S;
 #[cfg(all(unix, not(target_env = "musl")))]
 use std::ffi::c_int;
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ptr;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
 
 // ============================================================================
 // OPENCL 1.2 C ABI CONSTANTS & DYNAMIC FUNCTION TABLE
@@ -35,6 +39,7 @@ type ClCommandQueue = *mut c_void;
 type ClProgram = *mut c_void;
 type ClKernel = *mut c_void;
 type ClMem = *mut c_void;
+type ClEvent = *mut c_void;
 
 const CL_SUCCESS: ClInt = 0;
 const CL_DEVICE_TYPE_GPU: ClUlong = 1 << 2;
@@ -53,6 +58,8 @@ const CL_PROGRAM_BUILD_LOG: ClUint = 0x1183;
 const CL_MEM_READ_WRITE: ClUlong = 1 << 0;
 const CL_MEM_READ_ONLY: ClUlong = 1 << 2;
 const CL_MEM_COPY_HOST_PTR: ClUlong = 1 << 5;
+
+const CL_EVENT_COMMAND_EXECUTION_STATUS: ClUint = 0x11D3;
 
 const CL_TRUE: ClBool = 1;
 const CL_FALSE: ClBool = 0;
@@ -154,6 +161,14 @@ struct OpenClApi {
         *mut c_void,
     ) -> ClInt,
     clReleaseMemObject: unsafe extern "system" fn(ClMem) -> ClInt,
+    clFlush: unsafe extern "system" fn(ClCommandQueue) -> ClInt,
+    clGetEventInfo: unsafe extern "system" fn(ClEvent, ClUint, usize, *mut c_void, *mut usize) -> ClInt,
+    clReleaseEvent: unsafe extern "system" fn(ClEvent) -> ClInt,
+    clEnqueueMarkerWithWaitList:
+        unsafe extern "system" fn(ClCommandQueue, ClUint, *const ClEvent, *mut ClEvent) -> ClInt,
+    clCreateUserEvent: unsafe extern "system" fn(ClContext, *mut ClInt) -> ClEvent,
+    /// The first error of a running card, 0 while it works.
+    fault: AtomicI32,
 }
 
 unsafe impl Send for OpenClApi {}
@@ -193,8 +208,33 @@ impl OpenClApi {
                 clEnqueueWriteBuffer: sym!("clEnqueueWriteBuffer"),
                 clEnqueueReadBuffer: sym!("clEnqueueReadBuffer"),
                 clReleaseMemObject: sym!("clReleaseMemObject"),
+                clFlush: sym!("clFlush"),
+                clGetEventInfo: sym!("clGetEventInfo"),
+                clReleaseEvent: sym!("clReleaseEvent"),
+                clEnqueueMarkerWithWaitList: sym!("clEnqueueMarkerWithWaitList"),
+                clCreateUserEvent: sym!("clCreateUserEvent"),
+                fault: AtomicI32::new(0),
             })
         }
+    }
+}
+
+/// `OpenClApi::fault` when the card gave no error but no answer either.
+const NO_ANSWER: i32 = i32::MIN;
+/// A card that does not finish one layer (or one token) in this time has stopped.
+const NO_ANSWER_AFTER: Duration = Duration::from_secs(20);
+
+impl OpenClApi {
+    fn stopped(&self) -> bool {
+        self.fault.load(Ordering::Relaxed) != 0
+    }
+
+    /// Keeps the first error; `true` when there was none.
+    fn check(&self, err: ClInt) -> bool {
+        if err != CL_SUCCESS {
+            let _ = self.fault.compare_exchange(0, err, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        err == CL_SUCCESS
     }
 }
 
@@ -594,6 +634,15 @@ pub struct GpuEngine {
     /// Inputs in 8 bits for `DotKernels`: values, one scale for 256 values, sums of 32 values.
     buf_quant: [GpuBuf; 3],
     pub vram_used_bytes: usize,
+    /// Commands the card has not finished, oldest first, with the bytes a write takes from us.
+    pending: RefCell<VecDeque<(ClEvent, Vec<u8>)>>,
+    /// Where the card writes its answers. It is ours, so a card that wakes up late cannot write into
+    /// memory that serves something else by then.
+    answers: RefCell<Vec<u8>>,
+    /// Tokens whose keys and values are only on the card, and the position of the first one.
+    rows: (usize, Vec<u32>),
+    /// `BEEBIT_GPU_TEST_STOP=N`: the card stops for real before batch `N` (for tests).
+    test_stop: usize,
 }
 
 unsafe impl Send for GpuEngine {}
@@ -601,8 +650,14 @@ unsafe impl Sync for GpuEngine {}
 
 impl Drop for GpuEngine {
     fn drop(&mut self) {
+        if !self.wait_until_left(0) {
+            // Every call into the driver of a stopped card may hang: leave all to the end of the process.
+            std::mem::forget(self.pending.take());
+            std::mem::forget(self.answers.take());
+            return;
+        }
+        // SAFETY: the card has finished, and nothing uses its objects after this.
         unsafe {
-            let _ = (self.api.clFinish)(self.queue);
             let rel = |m: ClMem| {
                 if !m.is_null() {
                     let _ = (self.api.clReleaseMemObject)(m);
@@ -789,7 +844,171 @@ impl GpuEngine {
             buf_parts,
             buf_quant,
             vram_used_bytes: vram_used,
+            pending: RefCell::default(),
+            answers: RefCell::default(),
+            rows: (0, Vec::new()),
+            test_stop: std::env::var("BEEBIT_GPU_TEST_STOP").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
         }))
+    }
+
+    /// Why the card stopped, if it did. Nothing it gave since then may be used.
+    pub fn stop_reason(&self) -> Option<String> {
+        match self.api.fault.load(Ordering::Relaxed) {
+            0 => None,
+            NO_ANSWER => Some("no answer".to_string()),
+            e => Some(format!("OpenCL error {e}")),
+        }
+    }
+
+    /// Remembers tokens that go to the card at `start_pos`: if it stops, the processor reads them again.
+    pub fn note_tokens(&mut self, tokens: &[u32], start_pos: usize) {
+        let (first, rows) = &mut self.rows;
+        if start_pos < *first {
+            *first = start_pos;
+        }
+        rows.resize(start_pos - *first, 0);
+        rows.extend_from_slice(tokens);
+    }
+
+    /// The tokens before `pos` whose keys and values are only on the card, and the position of the first.
+    pub fn rows_only_here(&self, pos: usize) -> (usize, &[u32]) {
+        let (first, ref rows) = self.rows;
+        (first.min(pos), &rows[..pos.saturating_sub(first).min(rows.len())])
+    }
+
+    /// Waits until at most `left` commands are unfinished. The waiting is done here and not inside the
+    /// driver, which may never come back when the card is reset. `false`: the card has stopped.
+    fn wait_until_left(&self, left: usize) -> bool {
+        let mut pending = self.pending.borrow_mut();
+        if self.api.stopped() {
+            return false;
+        }
+        if pending.len() <= left {
+            return true;
+        }
+        // SAFETY: the queue and the events are alive; an event is released once.
+        unsafe {
+            if !self.api.check((self.api.clFlush)(self.queue)) {
+                return false;
+            }
+            let limit = if self.test_stop > 0 { Duration::from_secs(2) } else { NO_ANSWER_AFTER };
+            while pending.len() > left {
+                let ev = pending[0].0;
+                let (mut waited, mut last) = (Duration::ZERO, Instant::now());
+                loop {
+                    let mut state: ClInt = 0;
+                    let p = &mut state as *mut ClInt as *mut c_void;
+                    let err = (self.api.clGetEventInfo)(ev, CL_EVENT_COMMAND_EXECUTION_STATUS, 4, p, ptr::null_mut());
+                    // A finished command is 0, a waiting one more, a failed one less.
+                    if !self.api.check(err) || !self.api.check(state.min(0)) {
+                        return false;
+                    }
+                    if state == 0 {
+                        break;
+                    }
+                    if waited < Duration::from_millis(50) {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    // A computer that slept in between must not look like a card that did.
+                    waited += last.elapsed().min(Duration::from_millis(100));
+                    last = Instant::now();
+                    if waited > limit {
+                        return self.api.check(NO_ANSWER);
+                    }
+                }
+                let _ = (self.api.clReleaseEvent)(ev);
+                pending.pop_front();
+            }
+        }
+        true
+    }
+
+    /// Sends `data` to the card without waiting.
+    fn write<T: Copy>(&self, mem: ClMem, data: &[T]) {
+        if self.api.stopped() {
+            return;
+        }
+        let mut ev: ClEvent = ptr::null_mut();
+        // SAFETY: `T` is a plain number; the copy lives in `pending` until the card has taken it.
+        unsafe {
+            let bytes = std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data)).to_vec();
+            let src = bytes.as_ptr() as *const c_void;
+            let err = (self.api.clEnqueueWriteBuffer)(
+                self.queue, mem, CL_FALSE, 0, bytes.len(), src, 0, ptr::null(), &mut ev as *mut ClEvent as *mut c_void,
+            );
+            if self.api.check(err) {
+                self.pending.borrow_mut().push_back((ev, bytes));
+            }
+        }
+    }
+
+    /// Waits for the card and copies `out.len()` numbers from the start of each part (buffer, first byte).
+    fn read<T: Copy, const N: usize>(&self, parts: [(ClMem, usize); N], out: [&mut [T]; N]) -> bool {
+        if self.api.stopped() {
+            return false;
+        }
+        let mut answers = self.answers.borrow_mut();
+        let need = out.iter().map(|o| std::mem::size_of_val(&**o)).sum::<usize>();
+        if answers.len() < need {
+            answers.resize(need, 0);
+        }
+        let mut at = 0;
+        for ((mem, off), o) in parts.into_iter().zip(&out) {
+            let n = std::mem::size_of_val(&**o);
+            let mut ev: ClEvent = ptr::null_mut();
+            // SAFETY: `answers` holds `need` bytes and does not move before the wait below.
+            unsafe {
+                let dst = answers.as_mut_ptr().add(at) as *mut c_void;
+                let err = (self.api.clEnqueueReadBuffer)(
+                    self.queue, mem, CL_FALSE, off, n, dst, 0, ptr::null(), &mut ev as *mut ClEvent as *mut c_void,
+                );
+                if !self.api.check(err) {
+                    return false;
+                }
+            }
+            self.pending.borrow_mut().push_back((ev, Vec::new()));
+            at += n;
+        }
+        if !self.wait_until_left(0) {
+            return false;
+        }
+        at = 0;
+        for o in out {
+            let n = std::mem::size_of_val(&*o);
+            // SAFETY: the card has filled these bytes; both sides are plain numbers.
+            unsafe { ptr::copy_nonoverlapping(answers.as_ptr().add(at), o.as_mut_ptr() as *mut u8, n) };
+            at += n;
+        }
+        true
+    }
+
+    /// Before a new batch: no more than two of them wait in the queue.
+    fn begin_batch(&mut self, b: usize) {
+        self.ensure_batch_cap(b);
+        self.wait_until_left(2 * (self.layers.len() + 1));
+        if self.test_stop > 1 {
+            self.test_stop -= 1;
+        } else if self.test_stop == 1 {
+            // SAFETY: a command that waits for an event nobody sets holds up all that follow it.
+            unsafe {
+                let never = (self.api.clCreateUserEvent)(self.ctx, ptr::null_mut());
+                let _ = (self.api.clEnqueueMarkerWithWaitList)(self.queue, 1, &never, ptr::null_mut());
+            }
+        }
+    }
+
+    /// Lets `wait_until_left` see that a long batch goes forward.
+    fn mark_layer(&self) {
+        if self.api.stopped() {
+            return;
+        }
+        let mut ev: ClEvent = ptr::null_mut();
+        // SAFETY: the queue is alive.
+        if self.api.check(unsafe { (self.api.clEnqueueMarkerWithWaitList)(self.queue, 0, ptr::null(), &mut ev) }) {
+            self.pending.borrow_mut().push_back((ev, Vec::new()));
+        }
     }
 
     /// Tokens of a prompt that are read at once.
@@ -1002,11 +1221,10 @@ impl GpuEngine {
     }
 
     fn ensure_batch_cap(&mut self, b: usize) {
-        if b <= self.batch_cap {
+        if b <= self.batch_cap || !self.wait_until_left(0) {
             return;
         }
         unsafe {
-            let _ = (self.api.clFinish)(self.queue);
             let rel = |m: ClMem| {
                 let _ = (self.api.clReleaseMemObject)(m);
             };
@@ -1052,87 +1270,44 @@ impl GpuEngine {
 
     /// Synchronizes cached KV prefix `[0 .. matched_tokens]` from CPU `KvCache` -> GPU VRAM
     /// (enables SSD Radix KV-Cache hits on GPU with 1 async burst!).
-    pub fn upload_kv_prefix(&self, kv: &KvCache, matched_tokens: usize) {
+    pub fn upload_kv_prefix(&mut self, kv: &KvCache, matched_tokens: usize) {
         if matched_tokens == 0 {
             return;
         }
-        let copy_elems = matched_tokens * self.cfg.kv_dim;
-        let copy_bytes = copy_elems * 2;
-        let (mut k_rows, mut v_rows) = (vec![0u16; copy_elems], vec![0u16; copy_elems]);
+        let n = matched_tokens * self.cfg.kv_dim;
+        let (mut k_rows, mut v_rows) = (vec![0u16; n], vec![0u16; n]);
         for (l, gl) in self.layers.iter().enumerate() {
-            // The GPU keeps `[pos][kv_dim]` rows. Blocking writes: the staging rows are reused.
+            // The GPU keeps `[pos][kv_dim]` rows.
             kv.read_rows_f16(l, 0, &mut k_rows, &mut v_rows);
-            unsafe {
-                let _ = (self.api.clEnqueueWriteBuffer)(
-                    self.queue,
-                    gl.kv_k.mem,
-                    CL_TRUE,
-                    0,
-                    copy_bytes,
-                    k_rows.as_ptr() as *const c_void,
-                    0,
-                    ptr::null(),
-                    ptr::null_mut(),
-                );
-                let _ = (self.api.clEnqueueWriteBuffer)(
-                    self.queue,
-                    gl.kv_v.mem,
-                    CL_TRUE,
-                    0,
-                    copy_bytes,
-                    v_rows.as_ptr() as *const c_void,
-                    0,
-                    ptr::null(),
-                    ptr::null_mut(),
-                );
-            }
+            self.write(gl.kv_k.mem, &k_rows);
+            self.write(gl.kv_v.mem, &v_rows);
+            self.wait_until_left(0);
         }
-        unsafe {
-            let _ = (self.api.clFinish)(self.queue);
-        }
+        self.rows = (matched_tokens, Vec::new());
     }
 
     /// Downloads newly computed KV prefix `[start_pos .. end_pos]` from GPU VRAM -> CPU `KvCache`
     /// so `RadixKvCache::store_prefix` can persist GPU-prefilled blocks to the single-file SSD arena!
-    pub fn download_kv_range(&self, kv: &mut KvCache, start_pos: usize, end_pos: usize) {
+    /// `false`: the card has stopped and `kv` did not get them.
+    pub fn download_kv_range(&mut self, kv: &mut KvCache, start_pos: usize, end_pos: usize) -> bool {
         if end_pos <= start_pos {
-            return;
+            return !self.api.stopped();
         }
-        let off_elems = start_pos * self.cfg.kv_dim;
-        let cnt_elems = (end_pos - start_pos) * self.cfg.kv_dim;
-        let off_bytes = off_elems * 2;
-        let cnt_bytes = cnt_elems * 2;
-        let (mut k_rows, mut v_rows) = (vec![0u16; cnt_elems], vec![0u16; cnt_elems]);
+        let off = start_pos * self.cfg.kv_dim * 2;
+        let n = (end_pos - start_pos) * self.cfg.kv_dim;
+        let (mut k_rows, mut v_rows) = (vec![0u16; n], vec![0u16; n]);
         for (l, gl) in self.layers.iter().enumerate() {
-            unsafe {
-                let _ = (self.api.clEnqueueReadBuffer)(
-                    self.queue,
-                    gl.kv_k.mem,
-                    CL_TRUE,
-                    off_bytes,
-                    cnt_bytes,
-                    k_rows.as_mut_ptr() as *mut c_void,
-                    0,
-                    ptr::null(),
-                    ptr::null_mut(),
-                );
-                let _ = (self.api.clEnqueueReadBuffer)(
-                    self.queue,
-                    gl.kv_v.mem,
-                    CL_TRUE,
-                    off_bytes,
-                    cnt_bytes,
-                    v_rows.as_mut_ptr() as *mut c_void,
-                    0,
-                    ptr::null(),
-                    ptr::null_mut(),
-                );
+            if !self.read([(gl.kv_k.mem, off), (gl.kv_v.mem, off)], [&mut k_rows, &mut v_rows]) {
+                return false;
             }
             kv.write_rows_f16(l, start_pos, &k_rows, &v_rows);
         }
-        unsafe {
-            let _ = (self.api.clFinish)(self.queue);
+        let (first, rows) = &mut self.rows;
+        if start_pos <= *first && end_pos > *first {
+            rows.drain(..(end_pos - *first).min(rows.len()));
+            *first = end_pos;
         }
+        true
     }
 
     /// Runs `B` tokens (`xs_host`: length `B * d`) through ALL GPU-offloaded layers `0..self.layers.len()`.
@@ -1144,57 +1319,20 @@ impl GpuEngine {
         start_pos: usize,
         readback_x: bool,
     ) {
-        self.ensure_batch_cap(b);
-        let d = self.cfg.hidden_size;
-        let bytes = b * d * 4;
-        unsafe {
-            let _ = (self.api.clEnqueueWriteBuffer)(
-                self.queue,
-                self.buf_x.mem,
-                CL_FALSE,
-                0,
-                bytes,
-                xs_host.as_ptr() as *const c_void,
-                0,
-                ptr::null(),
-                ptr::null_mut(),
-            );
-        }
+        self.begin_batch(b);
+        let xs = &mut xs_host[..b * self.cfg.hidden_size];
+        self.write(self.buf_x.mem, xs);
         self.enqueue_all_layers(b, start_pos);
         if readback_x {
-            unsafe {
-                let _ = (self.api.clEnqueueReadBuffer)(
-                    self.queue,
-                    self.buf_x.mem,
-                    CL_TRUE,
-                    0,
-                    bytes,
-                    xs_host.as_mut_ptr() as *mut c_void,
-                    0,
-                    ptr::null(),
-                    ptr::null_mut(),
-                );
-            }
+            self.read([(self.buf_x.mem, 0)], [xs]);
         }
     }
 
     /// Zero-PCIe-upload hidden-only prefill (populates GPU KV-cache without evaluating `lm_head`).
     pub fn forward_tied_gpu_hidden_only(&mut self, tokens: &[u32], start_pos: usize) {
         let b = tokens.len();
-        self.ensure_batch_cap(b);
-        unsafe {
-            let _ = (self.api.clEnqueueWriteBuffer)(
-                self.queue,
-                self.buf_tok_ids.mem,
-                CL_FALSE,
-                0,
-                b * 4,
-                tokens.as_ptr() as *const c_void,
-                0,
-                ptr::null(),
-                ptr::null_mut(),
-            );
-        }
+        self.begin_batch(b);
+        self.write(self.buf_tok_ids.mem, tokens);
         self.enqueue_embed_lookup(b);
         self.enqueue_all_layers(b, start_pos);
     }
@@ -1209,20 +1347,8 @@ impl GpuEngine {
         eval_idx: usize,
     ) -> (u32, f32) {
         let b = tokens.len();
-        self.ensure_batch_cap(b);
-        unsafe {
-            let _ = (self.api.clEnqueueWriteBuffer)(
-                self.queue,
-                self.buf_tok_ids.mem,
-                CL_FALSE,
-                0,
-                b * 4,
-                tokens.as_ptr() as *const c_void,
-                0,
-                ptr::null(),
-                ptr::null_mut(),
-            );
-        }
+        self.begin_batch(b);
+        self.write(self.buf_tok_ids.mem, tokens);
         self.enqueue_embed_lookup(b);
         self.enqueue_all_layers(b, start_pos);
         self.gpu_argmax_at(eval_idx)
@@ -1237,20 +1363,8 @@ impl GpuEngine {
         drafts: &[u32],
     ) -> Vec<u32> {
         let b = tokens.len();
-        self.ensure_batch_cap(b);
-        unsafe {
-            let _ = (self.api.clEnqueueWriteBuffer)(
-                self.queue,
-                self.buf_tok_ids.mem,
-                CL_FALSE,
-                0,
-                b * 4,
-                tokens.as_ptr() as *const c_void,
-                0,
-                ptr::null(),
-                ptr::null_mut(),
-            );
-        }
+        self.begin_batch(b);
+        self.write(self.buf_tok_ids.mem, tokens);
         self.enqueue_embed_lookup(b);
         self.enqueue_all_layers(b, start_pos);
 
@@ -1270,20 +1384,7 @@ impl GpuEngine {
         self.enqueue_logits(tok_idx);
         let head = self.lm_head.as_ref().expect("GPU lm_head not uploaded");
         logits.resize(head.vocab_size, 0.0);
-        // SAFETY: the buffer holds one float for each word and the call blocks.
-        unsafe {
-            let _ = (self.api.clEnqueueReadBuffer)(
-                self.queue,
-                head.logits.mem,
-                CL_TRUE,
-                0,
-                head.vocab_size * 4,
-                logits.as_mut_ptr() as *mut c_void,
-                0,
-                ptr::null(),
-                ptr::null_mut(),
-            );
-        }
+        self.read([(head.logits.mem, 0)], [&mut logits[..]]);
     }
 
     /// `output_norm` and the head for one token of `buf_x`, into `head.logits`.
@@ -1344,37 +1445,18 @@ impl GpuEngine {
             let t0 = if prof { Some(std::time::Instant::now()) } else { None };
             // 3. Read back ONLY partial winners (`2-4 KB`)!
             let mut ids = [0u32; 512];
-            let mut vals = [f32::NEG_INFINITY; 512];
-            let _ = (self.api.clEnqueueReadBuffer)(
-                self.queue,
-                head.partial_ids.mem,
-                CL_FALSE,
-                0,
-                head.n_groups * 4,
-                ids.as_mut_ptr() as *mut c_void,
-                0,
-                ptr::null(),
-                ptr::null_mut(),
-            );
-            let _ = (self.api.clEnqueueReadBuffer)(
-                self.queue,
-                head.partial_vals.mem,
-                CL_TRUE,
-                0,
-                head.n_groups * 4,
-                vals.as_mut_ptr() as *mut c_void,
-                0,
-                ptr::null(),
-                ptr::null_mut(),
-            );
+            let n = head.n_groups;
+            // Words and scores have the same size.
+            let mut bits = [0u32; 512];
+            self.read([(head.partial_ids.mem, 0), (head.partial_vals.mem, 0)], [&mut ids[..n], &mut bits[..n]]);
             if let Some(t0) = t0 {
                 eprintln!("[GPU PROF] lm_head_argmax (vocab={}, d={}): {:.2} ms", head.vocab_size, d, t0.elapsed().as_secs_f64() * 1000.0);
             }
             let mut best_id = 0u32;
             let mut best_val = f32::NEG_INFINITY;
-            for i in 0..head.n_groups {
-                if vals[i] > best_val {
-                    best_val = vals[i];
+            for i in 0..n {
+                if f32::from_bits(bits[i]) > best_val {
+                    best_val = f32::from_bits(bits[i]);
                     best_id = ids[i];
                 }
             }
@@ -1542,6 +1624,9 @@ impl GpuEngine {
                 self.enqueue_mats(&self.buf_gate, b, &[(&layer.w_down, &self.buf_x, 1, d)]);
                 sync_t(self.queue, &self.api);
                 if prof { t_dn += ts.elapsed().as_secs_f64() * 1000.0; }
+            }
+            if b >= 16 {
+                self.mark_layer();
             }
         }
         if prof {
@@ -1878,6 +1963,9 @@ unsafe fn enqueue_dot(
 
 #[inline]
 unsafe fn enqueue_1d(api: &OpenClApi, q: ClCommandQueue, k: ClKernel, global: usize, local: usize) {
+    if api.stopped() {
+        return;
+    }
     let err = (api.clEnqueueNDRangeKernel)(
         q,
         k,
@@ -1889,7 +1977,7 @@ unsafe fn enqueue_1d(api: &OpenClApi, q: ClCommandQueue, k: ClKernel, global: us
         ptr::null(),
         ptr::null_mut(),
     );
-    debug_assert_eq!(err, CL_SUCCESS, "clEnqueueNDRangeKernel 1D failed: {err}");
+    api.check(err);
 }
 
 #[inline]
@@ -1902,6 +1990,9 @@ unsafe fn enqueue_2d(
     lx: usize,
     ly: usize,
 ) {
+    if api.stopped() {
+        return;
+    }
     let g = [gx, gy];
     let l = [lx, ly];
     let err = (api.clEnqueueNDRangeKernel)(
@@ -1915,7 +2006,7 @@ unsafe fn enqueue_2d(
         ptr::null(),
         ptr::null_mut(),
     );
-    debug_assert_eq!(err, CL_SUCCESS, "clEnqueueNDRangeKernel 2D failed: {err}");
+    api.check(err);
 }
 
 fn alloc_rw(api: &OpenClApi, ctx: ClContext, bytes: usize, used: &mut usize) -> Result<GpuBuf, String> {

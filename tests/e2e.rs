@@ -610,6 +610,41 @@ fn http_server_end_to_end() {
 // C API (the beebit.dll / libbeebit.so surface), called directly
 // ---------------------------------------------------------------------------------------------
 
+/// A graphics card that stops answering (a driver reset) must not freeze the program: the processor
+/// loads the model and goes on. `BEEBIT_GPU_TEST_STOP=N` really blocks the card before batch `N`.
+#[test]
+fn stopped_card_hands_over_to_the_processor() {
+    let Some(model) = test_model() else { return };
+    if beebit::gpu::list_gpu_devices().iter().all(|d| d.safe_vram_budget() < 1 << 30) {
+        eprintln!("SKIPPED: no graphics card");
+        return;
+    }
+    let reply = |layers: &str, stop: &str, temp: &str| {
+        let out = Command::new(BIN)
+            .args(["run", &model, "-p", "The capital of France is", "-n", "24", "--seed", "7"])
+            .args(["--temp", temp, "--gpu-layers", layers])
+            .env("BEEBIT_GPU_TEST_STOP", stop)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run beebit");
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "layers {layers}, stop {stop}: {log}");
+        (String::from_utf8_lossy(&out.stdout).into_owned(), log.contains("The processor goes on"))
+    };
+    let (cpu, _) = reply("0", "0", "0");
+    // Stopped before the first token: all of the reply is the processor's. Whole model, then a part.
+    for layers in ["all", "10"] {
+        let (text, stopped) = reply(layers, "1", "0");
+        assert!(stopped, "layers {layers}: the card was not stopped");
+        assert_eq!(text, cpu, "layers {layers}");
+    }
+    // Stopped in the middle of the reply.
+    for temp in ["0", "0.7"] {
+        let (text, stopped) = reply("all", "9", temp);
+        assert!(stopped && text.contains("Paris"), "temp {temp}: {text}");
+    }
+}
+
 #[test]
 fn c_api_end_to_end() {
     use beebit::c_api::*;

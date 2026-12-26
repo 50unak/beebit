@@ -120,24 +120,21 @@ pub fn recommended_threads(profile: ThermalProfile) -> usize {
 /// `exit_burst()` is called even on early return or panic unwind (F6).
 pub struct BurstGuard<'a> {
     pool: &'a SubCorePool,
-    active: bool,
 }
 
 impl<'a> BurstGuard<'a> {
     pub fn enter(pool: &'a SubCorePool, enable: bool) -> Self {
-        let active = enable && pool.thermal_profile() != ThermalProfile::Cool;
-        if active {
+        if enable && pool.thermal_profile() != ThermalProfile::Cool {
             pool.enter_burst();
         }
-        Self { pool, active }
+        Self { pool }
     }
 }
 
 impl Drop for BurstGuard<'_> {
     fn drop(&mut self) {
-        if self.active {
-            self.pool.exit_burst();
-        }
+        // Also when this guard did not wake the pool: work that a graphics card left undone may have.
+        self.pool.exit_burst();
     }
 }
 

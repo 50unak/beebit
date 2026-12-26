@@ -1123,8 +1123,9 @@ fn run_generation_turn(
     let pp_secs = t_pp.elapsed().as_secs_f64();
 
     if let Some(ref mut rkv) = radix_kv {
-        engine.sync_kv_range_from_gpu(kv, cached_tokens, prompt_tokens.len());
-        rkv.store_prefix(prompt_tokens, cached_tokens, kv);
+        if engine.sync_kv_range_from_gpu(kv, cached_tokens, prompt_tokens.len()) {
+            rkv.store_prefix(prompt_tokens, cached_tokens, kv);
+        }
     }
     let opted_in = matches!(engine_mode, EngineMode::Speculative) || draft_runner.is_some();
     let is_spec = can_speculate(engine, is_greedy, opted_in);

@@ -260,6 +260,7 @@ impl ServerInfo {
 impl ServerState {
     fn info(&self) -> ServerInfo {
         let dynamic = self.dynamic_models.as_ref();
+        let engine = self.engine.active();
         ServerInfo {
             security: self.security.clone(),
             model_name: self.model_name.clone(),
@@ -267,10 +268,10 @@ impl ServerState {
             mode_name: self.mode_name.clone(),
             thermal: self.pool.thermal_profile().as_str(),
             cool_ms: self.cool_ms,
-            backend: format_backend_short(&self.engine),
-            layer_bytes: self.engine.resident_layer_bytes as usize,
-            gpu_layers: self.engine.gpu_layers,
-            gpu_vram_bytes: self.engine.gpu_vram_bytes as usize,
+            backend: format_backend_short(engine),
+            layer_bytes: engine.resident_layer_bytes as usize,
+            gpu_layers: engine.gpu_layers,
+            gpu_vram_bytes: engine.gpu_vram_bytes as usize,
             ctx_len: self.engine.cfg.max_seq_len,
             ctx_max: self.engine.cfg.train_ctx,
             kv_bytes_per_token: self.engine.cfg.kv_bytes_per_token() as usize,
@@ -2278,9 +2279,11 @@ where
     let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
     // Persist newly computed prefix blocks to RAM + SSD `.beekv`!
-    st.engine
-        .sync_kv_range_from_gpu(&mut st.kv, cached, prompt_ids.len());
-    st.radix_kv.store_prefix(prompt_ids, cached, &st.kv);
+    let mut stored = cached;
+    if st.engine.sync_kv_range_from_gpu(&mut st.kv, cached, prompt_ids.len()) {
+        st.radix_kv.store_prefix(prompt_ids, cached, &st.kv);
+        stored = prompt_ids.len();
+    }
 
     let can_spec = can_speculate(&st.engine, is_greedy, st.use_speculative || st.draft_runner.is_some());
     if can_spec {
@@ -2479,8 +2482,9 @@ where
     if same_again && !full_text.contains("</think>") {
         // `pos` tokens were fed to the model; the last sampled one was not.
         let fed = pos.min(history.len());
-        st.engine.sync_kv_range_from_gpu(&mut st.kv, prompt_ids.len(), fed);
-        st.radix_kv.store_prefix(&history[..fed], prompt_ids.len(), &st.kv);
+        if st.engine.sync_kv_range_from_gpu(&mut st.kv, stored, fed) {
+            st.radix_kv.store_prefix(&history[..fed], stored, &st.kv);
+        }
         if recurrent && fed == pos {
             st.kv.save_recurrent(&history[..fed]);
         }

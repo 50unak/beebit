@@ -178,6 +178,7 @@ fn guess_len(cost: &StepCost, odds: &CopyOdds, matched: usize, avail: usize) -> 
 /// `--mode speculative` or a draft model. Recurrent models cannot take back a wrong guess, streamed
 /// layers have no batched path, and sampled replies on the GPU decode token by token.
 pub fn can_speculate(engine: &Engine, is_greedy: bool, opted_in: bool) -> bool {
+    let engine = engine.active();
     if engine.cfg.gdn.is_some() {
         return false;
     }

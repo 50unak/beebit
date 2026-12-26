@@ -27,8 +27,8 @@ use crate::tmac::{ActI8, ColumnMajorI2S, RowMatrixI2S, I2S_DOWN_RANGE};
 use std::cell::UnsafeCell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const BEESTREAM_MAGIC: &[u8; 8] = b"BEESTRM2";
 const BEESTREAM_VERSION: u32 = 3;
@@ -965,6 +965,7 @@ enum LayerBackend {
     },
 }
 
+#[derive(Clone)]
 pub struct RopeTables {
     pub half_dim: usize,
     pub is_norm_rope: bool,
@@ -1608,6 +1609,10 @@ pub struct Engine {
     pub rope_swa: Option<RopeTables>,
     layers: LayerBackend,
     gpu: Option<Mutex<GpuEngine>>,
+    /// The same model on the processor, loaded when the graphics card stops answering.
+    on_cpu: OnceLock<Box<Engine>>,
+    /// What `on_cpu` is loaded with: file, mode, RAM limit.
+    source: (PathBuf, EngineMode, Option<usize>),
     pub gpu_layers: usize,
     pub gpu_has_lm_head: bool,
     pub gpu_vram_bytes: usize,
@@ -1677,6 +1682,7 @@ impl Engine {
     pub(crate) fn release(&mut self) {
         self.layers = LayerBackend::InMemory(Vec::new());
         self.gpu = None;
+        self.on_cpu = OnceLock::new();
         self.moe_store = None;
         self.lm_head_q8 = None;
         self.ple = None;
@@ -2135,6 +2141,8 @@ impl Engine {
                 rope_swa,
                 layers: LayerBackend::InMemory(layers),
                 gpu: gpu_opt.map(Mutex::new),
+                on_cpu: OnceLock::new(),
+                source: (gguf.path.clone(), mode, ram_budget_mb),
                 gpu_layers,
                 gpu_has_lm_head,
                 gpu_vram_bytes,
@@ -2260,6 +2268,8 @@ impl Engine {
                 layout,
             },
             gpu: None,
+            on_cpu: OnceLock::new(),
+            source: (gguf.path.clone(), EngineMode::Exact, None),
             gpu_layers: 0,
             gpu_has_lm_head: false,
             gpu_vram_bytes: 0,
@@ -2302,24 +2312,50 @@ impl Engine {
 
     #[inline]
     pub fn is_full_gpu(&self) -> bool {
-        self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head
+        self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head && self.on_cpu.get().is_none()
+    }
+
+    /// The engine that does the work: this one, or its copy on the processor after the card stopped.
+    pub fn active(&self) -> &Engine {
+        self.on_cpu.get().map_or(self, |e| e)
+    }
+
+    /// `Some` when the graphics card has stopped (a driver reset, an error, no answer): the same model
+    /// on the processor, with `kv` complete up to `pos`. What the card gave last must be thrown away.
+    fn after_stop(&self, pos: usize, kv: &mut KvCache, scratch: &mut DecodeScratch, pool: &SubCorePool) -> Option<&Engine> {
+        let g = self.gpu.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+        let why = g.stop_reason()?;
+        let (first, tokens) = g.rows_only_here(pos);
+        Some(self.on_cpu.get_or_init(|| {
+            eprintln!("[BeeBit] The graphics card stopped ({why}). Loading the model for the processor to go on...");
+            let (path, mode, ram_mb) = &self.source;
+            let mut e = GgufFile::open(path)
+                .and_then(|f| Engine::load(&f, pool, *mode, self.cfg.max_seq_len, *ram_mb))
+                .unwrap_or_else(|e| panic!("the graphics card stopped ({why}) and the model could not be loaded again: {e}"));
+            // `kv` was made for this engine, whatever is free now.
+            e.cfg.kv_q8 = self.cfg.kv_q8;
+            e.cfg.max_seq_len = self.cfg.max_seq_len;
+            e.rope = self.rope.clone();
+            e.prefill_hidden_only(tokens, first, kv, scratch, pool, *mode);
+            eprintln!("[BeeBit] The processor goes on.");
+            Box::new(e)
+        }))
     }
 
     /// Uploads Radix-restored KV prefix `[0..matched_tokens]` to GPU VRAM (no-op on pure CPU).
     pub fn sync_kv_prefix_to_gpu(&self, kv: &KvCache, matched_tokens: usize) {
-        if let Some(ref g) = self.gpu {
-            g.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .upload_kv_prefix(kv, matched_tokens);
+        if let (Some(g), None) = (&self.gpu, self.on_cpu.get()) {
+            g.lock().unwrap_or_else(|e| e.into_inner()).upload_kv_prefix(kv, matched_tokens);
         }
     }
 
     /// Downloads newly computed GPU KV blocks `[start_pos..end_pos]` into `kv` for SSD `.beekv` persistence.
-    pub fn sync_kv_range_from_gpu(&self, kv: &mut KvCache, start_pos: usize, end_pos: usize) {
-        if let Some(ref g) = self.gpu {
-            g.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .download_kv_range(kv, start_pos, end_pos);
+    /// `false`: the card has stopped and `kv` does not have them, so they must not be saved.
+    #[must_use]
+    pub fn sync_kv_range_from_gpu(&self, kv: &mut KvCache, start_pos: usize, end_pos: usize) -> bool {
+        match (&self.gpu, self.on_cpu.get()) {
+            (Some(g), None) => g.lock().unwrap_or_else(|e| e.into_inner()).download_kv_range(kv, start_pos, end_pos),
+            _ => true,
         }
     }
 
@@ -2342,6 +2378,9 @@ impl Engine {
         mode: EngineMode,
         head_strategy: LmHeadStrategy,
     ) -> (u32, f32) {
+        if let Some(cpu) = self.on_cpu.get() {
+            return cpu.forward_token_greedy(token_id, pos, kv, scratch, pool, mode, head_strategy);
+        }
         if pos >= self.cfg.max_seq_len {
             return (0, 0.0);
         }
@@ -2349,14 +2388,19 @@ impl Engine {
         if self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head {
             if let Some(ref g_mtx) = self.gpu {
                 let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
-                if self.lm_head_q8.is_none() {
-                    return g.forward_tied_gpu_argmax(&[token_id], pos, 0);
+                g.note_tokens(&[token_id], pos);
+                let best = if self.lm_head_q8.is_none() {
+                    g.forward_tied_gpu_argmax(&[token_id], pos, 0)
                 } else {
-                    self.token_embd_q8
-                        .dequantize_row(token_id as usize, &mut scratch.x);
+                    self.token_embd_q8.dequantize_row(token_id as usize, &mut scratch.x);
                     g.forward_layers_batch(&mut scratch.x, 1, pos, false);
-                    return g.gpu_argmax_at(0);
-                }
+                    g.gpu_argmax_at(0)
+                };
+                drop(g);
+                return match self.after_stop(pos, kv, scratch, pool) {
+                    Some(cpu) => cpu.forward_token_greedy(token_id, pos, kv, scratch, pool, mode, head_strategy),
+                    None => best,
+                };
             }
         }
 
@@ -2393,6 +2437,9 @@ impl Engine {
         mode: EngineMode,
         logits: &mut Vec<f32>,
     ) {
+        if let Some(cpu) = self.on_cpu.get() {
+            return cpu.forward_token_logits(token_id, pos, kv, scratch, pool, mode, logits);
+        }
         if pos >= self.cfg.max_seq_len {
             logits.clear();
             logits.resize(self.cfg.vocab_size, 0.0);
@@ -2401,9 +2448,14 @@ impl Engine {
         if self.is_full_gpu() {
             if let Some(ref g) = self.gpu {
                 let mut g = g.lock().unwrap_or_else(|e| e.into_inner());
+                g.note_tokens(&[token_id], pos);
                 self.token_embd_q8.dequantize_row(token_id as usize, &mut scratch.x);
                 g.forward_layers_batch(&mut scratch.x, 1, pos, false);
                 g.read_logits_at(0, logits);
+                drop(g);
+                if let Some(cpu) = self.after_stop(pos, kv, scratch, pool) {
+                    return cpu.forward_token_logits(token_id, pos, kv, scratch, pool, mode, logits);
+                }
                 logits.iter_mut().for_each(|z| *z = self.softcap(*z));
                 return;
             }
@@ -2520,6 +2572,9 @@ impl Engine {
         mode: EngineMode,
         logits: &mut Vec<f32>,
     ) {
+        if let Some(cpu) = self.on_cpu.get() {
+            return cpu.prefill_tokens_logits(tokens, start_pos, kv, scratch, pool, mode, logits);
+        }
         if tokens.is_empty() || start_pos >= self.cfg.max_seq_len {
             logits.clear();
             logits.resize(self.cfg.vocab_size, 0.0);
@@ -2550,6 +2605,9 @@ impl Engine {
         logits: &mut Vec<f32>,
         nlls: &mut Vec<f64>,
     ) {
+        if let Some(cpu) = self.on_cpu.get() {
+            return cpu.eval_chunk_nlls(chunk, bos_override, score_from, kv, scratch, pool, mode, logits, nlls);
+        }
         if chunk.len() < 2 {
             return;
         }
@@ -2635,6 +2693,9 @@ impl Engine {
         history: &[u32],
         logits_buf: &mut Vec<f32>,
     ) -> (u32, f32) {
+        if let Some(cpu) = self.on_cpu.get() {
+            return cpu.prefill_tokens_sampled(tokens, start_pos, kv, scratch, pool, mode, head_strategy, sampler, history, logits_buf);
+        }
         if sampler.params.is_greedy() {
             return self.prefill_tokens_greedy(tokens, start_pos, kv, scratch, pool, mode, head_strategy);
         }
@@ -2672,6 +2733,9 @@ impl Engine {
         history: &[u32],
         logits_buf: &mut Vec<f32>,
     ) -> (u32, f32) {
+        if let Some(cpu) = self.on_cpu.get() {
+            return cpu.forward_token_sampled(token_id, pos, kv, scratch, pool, mode, head_strategy, sampler, history, logits_buf);
+        }
         if sampler.params.is_greedy() {
             return self.forward_token_greedy(token_id, pos, kv, scratch, pool, mode, head_strategy);
         }
@@ -2719,6 +2783,9 @@ impl Engine {
         sampler: &mut crate::sampler::Sampler,
         history: &[u32],
     ) -> Vec<u32> {
+        if let Some(cpu) = self.on_cpu.get() {
+            return cpu.speculative_verify_sampled(cur_token, drafts, pos, kv, scratch, pool, head_strategy, sampler, history);
+        }
         let mut logits = Vec::new();
         let layers = match self.layers {
             LayerBackend::InMemory(ref layers) if !drafts.is_empty() && self.gpu_layers == 0 => layers,
@@ -2793,6 +2860,9 @@ impl Engine {
         pool: &SubCorePool,
         mode: EngineMode,
     ) {
+        if let Some(cpu) = self.on_cpu.get() {
+            return cpu.prefill_hidden_only(tokens, start_pos, kv, scratch, pool, mode);
+        }
         if tokens.is_empty() || start_pos >= self.cfg.max_seq_len {
             return;
         }
@@ -2800,6 +2870,7 @@ impl Engine {
         if self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head && self.lm_head_q8.is_none() {
             if let Some(ref g_mtx) = self.gpu {
                 let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                g.note_tokens(tokens, start_pos);
                 let batch_cap = g.batch_tokens();
                 let mut offset = 0usize;
                 while offset < tokens.len() {
@@ -2846,6 +2917,9 @@ impl Engine {
         mode: EngineMode,
         head_strategy: LmHeadStrategy,
     ) -> (u32, f32) {
+        if let Some(cpu) = self.on_cpu.get() {
+            return cpu.prefill_tokens_greedy(tokens, start_pos, kv, scratch, pool, mode, head_strategy);
+        }
         if tokens.is_empty() || start_pos >= self.cfg.max_seq_len {
             return (0, 0.0);
         }
@@ -2855,8 +2929,10 @@ impl Engine {
         if self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head {
             if let Some(ref g_mtx) = self.gpu {
                 let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                g.note_tokens(tokens, start_pos);
                 let batch_cap = g.batch_tokens();
                 let mut offset = 0usize;
+                let mut best = (0, 0.0);
                 if self.lm_head_q8.is_none() {
                     while offset + batch_cap < tokens.len() {
                         g.forward_tied_gpu_hidden_only(
@@ -2866,7 +2942,7 @@ impl Engine {
                         offset += batch_cap;
                     }
                     let rem = &tokens[offset..];
-                    return g.forward_tied_gpu_argmax(rem, start_pos + offset, rem.len() - 1);
+                    best = g.forward_tied_gpu_argmax(rem, start_pos + offset, rem.len() - 1);
                 } else {
                     let d = self.cfg.hidden_size;
                     scratch.batch.ensure_capacity(&self.cfg, batch_cap.min(tokens.len()), false, false);
@@ -2881,11 +2957,16 @@ impl Engine {
                         }
                         g.forward_layers_batch(xs_mut, b, start_pos + offset, false);
                         if offset + b == tokens.len() {
-                            return g.gpu_argmax_at(b - 1);
+                            best = g.gpu_argmax_at(b - 1);
                         }
                         offset += b;
                     }
                 }
+                drop(g);
+                return match self.after_stop(start_pos, kv, scratch, pool) {
+                    Some(cpu) => cpu.prefill_tokens_greedy(tokens, start_pos, kv, scratch, pool, mode, head_strategy),
+                    None => best,
+                };
             }
         }
 
@@ -2959,6 +3040,9 @@ impl Engine {
         pool: &SubCorePool,
         head_strategy: LmHeadStrategy,
     ) -> Vec<u32> {
+        if let Some(cpu) = self.on_cpu.get() {
+            return cpu.speculative_verify_greedy(cur_token, drafts, pos, kv, scratch, pool, head_strategy);
+        }
         let LayerBackend::InMemory(ref layers) = self.layers else {
             let (next, _) =
                 self.forward_token_greedy(cur_token, pos, kv, scratch, pool, EngineMode::Exact, head_strategy);
@@ -2994,8 +3078,9 @@ impl Engine {
         if self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head {
             if let Some(ref g_mtx) = self.gpu {
                 let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
-                if self.lm_head_q8.is_none() {
-                    return g.forward_tied_gpu_verify_batch(seq, pos, drafts);
+                g.note_tokens(seq, pos);
+                let accepted = if self.lm_head_q8.is_none() {
+                    g.forward_tied_gpu_verify_batch(seq, pos, drafts)
                 } else {
                     let b = seq.len();
                     let d = self.cfg.hidden_size;
@@ -3016,8 +3101,13 @@ impl Engine {
                             break;
                         }
                     }
-                    return accepted;
-                }
+                    accepted
+                };
+                drop(g);
+                return match self.after_stop(pos, kv, scratch, pool) {
+                    Some(cpu) => cpu.speculative_verify_greedy(cur_token, drafts, pos, kv, scratch, pool, head_strategy),
+                    None => accepted,
+                };
             }
         }
 
@@ -3083,6 +3173,9 @@ impl Engine {
         pool: &SubCorePool,
         _mode: EngineMode,
     ) {
+        if let Some(cpu) = self.on_cpu.get() {
+            return cpu.forward_hidden(token_id, pos, kv, scratch, pool, _mode);
+        }
         if pos >= self.cfg.max_seq_len {
             return;
         }
@@ -3102,10 +3195,13 @@ impl Engine {
 
         // GPU layers `0..self.gpu_layers` (followed seamlessly by CPU layers `self.gpu_layers..num_layers`!)
         if let Some(ref g_mtx) = self.gpu {
-            g_mtx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .forward_layers_batch(&mut scratch.x, 1, pos, true);
+            let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
+            g.note_tokens(&[token_id], pos);
+            g.forward_layers_batch(&mut scratch.x, 1, pos, true);
+            drop(g);
+            if let Some(cpu) = self.after_stop(pos, kv, scratch, pool) {
+                return cpu.forward_hidden(token_id, pos, kv, scratch, pool, _mode);
+            }
         }
 
         match &self.layers {
@@ -3801,6 +3897,20 @@ impl Engine {
         }
     }
 
+    /// The last hidden state of every token in `scratch.batch.xs`, from an engine without a card.
+    fn hidden_batch(&self, tokens: &[u32], start_pos: usize, kv: &mut KvCache, scratch: &mut DecodeScratch, pool: &SubCorePool) {
+        if let LayerBackend::InMemory(layers) = &self.layers {
+            return self.forward_hidden_batch_into_scratch(layers, tokens, start_pos, kv, scratch, pool);
+        }
+        let d = self.cfg.hidden_size;
+        scratch.batch.ensure_capacity(&self.cfg, tokens.len(), false, false);
+        for (i, &tok) in tokens.iter().enumerate() {
+            self.forward_hidden(tok, start_pos + i, kv, scratch, pool, EngineMode::Exact);
+            // SAFETY: `ensure_capacity` made room for a row of `d` floats per token.
+            unsafe { std::ptr::copy_nonoverlapping(scratch.x.as_ptr(), scratch.batch.xs.as_mut_ptr().add(i * d), d) };
+        }
+    }
+
     fn forward_hidden_batch_inmem(
         &self,
         layers: &[InMemoryLayer],
@@ -3851,6 +3961,9 @@ impl Engine {
         scratch: &mut DecodeScratch,
         pool: &SubCorePool,
     ) {
+        if let Some(cpu) = self.on_cpu.get() {
+            return cpu.hidden_batch(tokens, start_pos, kv, scratch, pool);
+        }
         pool.step(tokens.len(), self.moe_store.is_some(), || self.batch_pass(layers, tokens, start_pos, kv, scratch, pool));
     }
 
@@ -3919,10 +4032,17 @@ impl Engine {
         // 0b. Hybrid GPU+CPU split: run GPU layers `0..self.gpu_layers` first in ONE batched burst!
         if let Some(ref g_mtx) = self.gpu {
             let xs_mut = unsafe { std::slice::from_raw_parts_mut(xs.as_mut_ptr(), b * d) };
-            g_mtx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .forward_layers_batch(xs_mut, b, start_pos, true);
+            let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
+            g.note_tokens(tokens, start_pos);
+            g.forward_layers_batch(xs_mut, b, start_pos, true);
+            let stopped = g.stop_reason().is_some();
+            drop(g);
+            if stopped {
+                if let Some(cpu) = self.after_stop(start_pos, kv, scratch, pool) {
+                    cpu.hidden_batch(tokens, start_pos, kv, scratch, pool);
+                }
+                return;
+            }
             if layers.is_empty() {
                 return;
             }
