@@ -416,6 +416,20 @@ fn http_server_end_to_end() {
     assert_eq!(as_str(last, &["done_reason"]), "length");
     check("/api/chat stream + done_reason=length");
 
+    // --- the next question does not read the last reply again, also when the prompt fills its last block of 16 tokens ---
+    let ask = |msgs: &str, n: u32| srv.post_ok("/api/chat", &format!(r#"{{"stream":false,"messages":[{msgs}],"options":{{"temperature":0,"num_predict":{n}}}}}"#));
+    let question = (0..16)
+        .map(|k| format!(r#"{{"role":"user","content":"Name some animals.{}"}}"#, " a".repeat(k)))
+        .find(|q| as_num(&ask(q, 1), &["prompt_eval_count"]) % 16.0 == 0.0)
+        .expect("one of 16 lengths fits");
+    let r = ask(&question, 40);
+    let before = as_num(&r, &["prompt_eval_count"]) + as_num(&r, &["eval_count"]);
+    let reply = as_str(&r, &["message", "content"]).replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+    let r = ask(&format!(r#"{question},{{"role":"assistant","content":"{reply}"}},{{"role":"user","content":"More."}}"#), 1);
+    let again = before - as_num(&r, &["beebit_cached_tokens"]);
+    assert!(again <= 17.0, "{again} of {before} tokens read again");
+    check("the next question continues from the cache");
+
     // --- OpenAI chat: non-stream, stream, finish reasons ---
     let r = srv.post_ok(
         "/v1/chat/completions",

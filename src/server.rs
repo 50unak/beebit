@@ -2314,7 +2314,8 @@ where
     let mut stored = cached;
     if st.engine.sync_kv_range_from_gpu(&mut st.kv, cached, prompt_ids.len()) {
         st.radix_kv.store_prefix(prompt_ids, cached, &st.kv);
-        stored = prompt_ids.len();
+        // The block that ends with the prompt is only saved with the reply.
+        stored = prompt_ids.len() - 1;
     }
 
     let can_spec = can_speculate(&st.engine, is_greedy, st.use_speculative || st.draft_runner.is_some());
