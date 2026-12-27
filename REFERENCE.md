@@ -85,6 +85,9 @@ length the model was trained for. It can also be set in the app's Settings, or p
 When a chat no longer fits, the oldest messages are dropped. The system prompt and the latest message stay. A reply that
 meets the end of the context is cut; the app says so, and the API returns `length` as the end reason.
 
+A file in the app that is too long for the context stays attached, and the model gets the parts whose words match the question
+best, up to about 3000 tokens. Later questions bring their own parts. A chat holds up to 4 MB of text files.
+
 Text that was already read is kept on the disk (`.beekv` next to the models), at most 4 GiB per model.
 
 ## Speed

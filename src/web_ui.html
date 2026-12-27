@@ -2103,7 +2103,8 @@ const elFiles = document.getElementById('files');
 const elNote = document.getElementById('composer-note');
 const elComposer = document.getElementById('composer');
 const elInFile = document.getElementById('in-file');
-const MAX_FILE_BYTES = 256 * 1024;
+// All files of a chat go to the disk in one piece; a phone keeps them in the small store of its browser.
+const maxFileBytes = () => (chatsOnDisk ? 4 * 1024 * 1024 : 256 * 1024);
 const MAX_FILES = 10;
 
 function showNote(text) {
@@ -2137,17 +2138,17 @@ function syncFiles() {
     state.files = state.files.filter(x => x !== f);
     syncFiles();
   }).children);
-  // Rough size: about 3 characters per token in code. The server refuses what does not fit.
-  const tokens = Math.round(state.files.reduce((n, f) => n + f.text.length, 0) / 3);
   const ctx = state.status && state.status.ctx_len;
-  showNote(ctx && tokens > ctx * 0.6
-    ? `The files are about ${tokens} tokens and the model remembers ${ctx}. Pick a longer ctx or attach less.` : '');
+  showNote(filesFit(state.files, ctx) ? ''
+    : `About ${filesTokens(state.files)} tokens, the model remembers ${ctx}. It gets only the parts that match your question, so ask about something in the text.`);
 }
 async function addFiles(list) {
   const bad = [];
   for (const file of list) {
     if (state.files.length >= MAX_FILES) { bad.push(`${file.name}: at most ${MAX_FILES} files`); continue; }
-    if (file.size > MAX_FILE_BYTES) { bad.push(`${file.name}: larger than ${MAX_FILE_BYTES / 1024} KB`); continue; }
+    const chat = activeChat();
+    const held = [...(chat ? chat.messages : []), { files: state.files }].flatMap(m => m.files || []).reduce((n, f) => n + new Blob([f.text]).size, 0);
+    if (file.size + (chatsOnDisk ? held : 0) > maxFileBytes()) { bad.push(`${file.name}: too large, ${chatsOnDisk ? 'a chat holds 4 MB' : 'at most 256 KB'} of files`); continue; }
     try {
       const text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
       if (text.includes('\0')) throw new Error('binary');
@@ -2177,16 +2178,158 @@ document.addEventListener('drop', (e) => {
   addFiles([...e.dataTransfer.files]);
 });
 
-// What the model gets for a question: its files, each in a fence longer than any inside, then the text.
-function questionText(m) {
-  const parts = (m.files || []).map(f => {
-    const longest = Math.max(2, ...(f.text.match(/`+/g) || []).map(s => s.length));
-    const fence = '`'.repeat(longest + 1);
-    return `File: ${f.name}\n${fence}\n${f.text.replace(/\s+$/, '')}\n${fence}`;
-  });
-  if (m.content) parts.push(m.content);
-  return parts.join('\n\n');
+// ---- Files longer than the context: the model gets the parts that match the question. ----
+// Rough on purpose: letters outside ASCII cost more tokens each.
+function roughTokens(text) {
+  const other = (text.match(/[^\x00-\x7f]/g) || []).length;
+  return Math.ceil((text.length - other) / 3.3 + other * 0.8);
 }
+// Words without case and accents. Languages that write no spaces give pairs of letters.
+function searchWords(text) {
+  const plain = text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/ı/g, 'i');
+  const words = [];
+  for (const w of plain.match(/[\p{L}\p{N}]+/gu) || []) {
+    if (/[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}]/u.test(w)) {
+      const c = [...w];
+      for (let i = 0; i < Math.max(1, c.length - 1); i++) words.push(c.slice(i, i + 2).join(''));
+    } else {
+      words.push(w);
+      // The start of a longer word finds its other endings, at a lower weight.
+      if (w.length > 5) words.push('~' + w.slice(0, 5));
+      else if (w.length === 5) words.push('~' + w);
+    }
+  }
+  return words;
+}
+const PART_CHARS = 1000;
+const partsOfFile = new WeakMap();
+// Parts of about PART_CHARS that end at a line end, at an empty line when one is near, with their words counted.
+function fileParts(f) {
+  const known = partsOfFile.get(f);
+  if (known) return known;
+  const lines = [];
+  f.text.replace(/\r\n?/g, '\n').split('\n').forEach((line, i) => {
+    // A paragraph on one very long line is cut between sentences or words.
+    while (line.length > PART_CHARS * 1.5) {
+      const head = line.slice(0, PART_CHARS);
+      const ends = [Math.max(head.lastIndexOf('. '), head.lastIndexOf('。')) + 1, head.lastIndexOf(' ')];
+      let at = ends.find(i => i > PART_CHARS / 2) || PART_CHARS;
+      if (/[\ud800-\udbff]/.test(line[at - 1])) at--; // not through the middle of a letter
+      lines.push([i + 1, line.slice(0, at)]);
+      line = line.slice(at);
+    }
+    lines.push([i + 1, line]);
+  });
+  const parts = [];
+  let cur = [], size = 0, heading = '';
+  const close = () => {
+    const text = cur.map(l => l[1]).join('\n');
+    if (text.trim()) {
+      const words = new Map();
+      const all = searchWords(text + '\n' + heading);
+      for (const w of all) words.set(w, (words.get(w) || 0) + 1);
+      parts.push({ file: f, at: parts.length, from: cur[0][0], to: cur[cur.length - 1][0], text, words, count: all.length, tokens: roughTokens(text) });
+    }
+    for (const l of cur) if (/^#{1,6} \S/.test(l[1])) heading = l[1];
+    cur = []; size = 0;
+  };
+  for (const l of lines) {
+    const newTopic = /^#{1,6} \S/.test(l[1]) && size > PART_CHARS / 4;
+    if (cur.length && (newTopic || size + l[1].length > PART_CHARS || (!l[1].trim() && size > PART_CHARS * 0.6))) close();
+    cur.push(l);
+    size += l[1].length + 1;
+  }
+  if (cur.length) close();
+  partsOfFile.set(f, parts);
+  return parts;
+}
+// The parts that match `query` best (BM25), at most `room` tokens of them, without those in `skip`.
+function matchingParts(files, query, room, skip) {
+  const parts = files.flatMap(fileParts);
+  const avg = parts.reduce((n, p) => n + p.count, 0) / (parts.length || 1);
+  const score = new Map();
+  for (const w of new Set(searchWords(query))) {
+    const hits = parts.filter(p => p.words.has(w));
+    const rare = Math.log(1 + (parts.length - hits.length + 0.5) / (hits.length + 0.5)) * (w[0] === '~' ? 0.5 : 1);
+    for (const p of hits) {
+      const n = p.words.get(w);
+      score.set(p, (score.get(p) || 0) + rare * n * 2.2 / (n + 1.2 * (0.25 + 0.75 * p.count / avg)));
+    }
+  }
+  const ranked = [...score].sort((a, b) => b[1] - a[1]);
+  const best = [];
+  for (const [p, points] of ranked) {
+    if (points < ranked[0][1] * 0.3) break;
+    if (skip.has(p) || p.tokens > room) continue;
+    best.push(p);
+    room -= p.tokens;
+  }
+  return best;
+}
+// `parts` in the order of the file, neighbours joined.
+function partsText(files, parts) {
+  return files.map(f => {
+    const own = parts.filter(p => p.file === f).sort((a, b) => a.at - b.at);
+    if (!own.length) return '';
+    const runs = [];
+    for (const p of own) {
+      const last = runs[runs.length - 1];
+      if (last && last.at + 1 === p.at) { last.text += '\n' + p.text; last.to = p.to; last.at = p.at; } else runs.push({ ...p });
+    }
+    return `File: ${f.name} (long, only the parts that match the question)\n` + runs.map(r => `[lines ${r.from}-${r.to}]\n${fenced(r.text)}`).join('\n');
+  }).filter(Boolean);
+}
+// A fence longer than any inside.
+function fenced(text) {
+  const longest = Math.max(2, ...(text.match(/`+/g) || []).map(s => s.length));
+  const fence = '`'.repeat(longest + 1);
+  return `${fence}\n${text.replace(/\s+$/, '')}\n${fence}`;
+}
+const filesTokens = (files) => files.reduce((n, f) => n + roughTokens(f.text), 0);
+const filesFit = (files, ctx) => !ctx || filesTokens(files) <= ctx * 0.6;
+
+// What the model gets for every question of a chat: its files, or their matching parts, then the text. A later question
+// also brings the parts that match it and were not shown yet. A question always gives the same text, whatever comes after
+// it, so what the model has read stays valid.
+function questionTexts(messages, ctx) {
+  const texts = new Map();
+  const long = [];
+  const shown = new Map(); // part -> where in the chat, in tokens
+  let at = 0;
+  for (const m of messages) {
+    if (m.role !== 'user') { at += roughTokens(m.content || ''); continue; }
+    const files = m.files || [];
+    const out = [];
+    if (files.length && filesFit(files, ctx)) {
+      for (const f of files) out.push(`File: ${f.name}\n${fenced(f.text)}`);
+    } else if (files.length) {
+      long.push(...files);
+    }
+    if (long.length) {
+      const isNew = files.some(f => long.includes(f));
+      const skip = new Set([...shown].filter(([, pos]) => at - pos < ctx * 0.5).map(([p]) => p));
+      let room = Math.min(isNew ? 3000 : 1500, ctx * (isNew ? 0.45 : 0.2));
+      const picked = [];
+      const take = (p) => { if (p && !skip.has(p) && p.tokens <= room) { picked.push(p); skip.add(p); room -= p.tokens; } };
+      if (isNew) files.forEach(f => take(fileParts(f)[0])); // how the file begins
+      matchingParts(long, m.content || '', room, skip).forEach(take);
+      if (isNew && picked.length <= files.length) {
+        // Nothing matches ("what is this about?"): parts from all over the files.
+        const all = files.flatMap(fileParts);
+        const n = Math.floor(room / (PART_CHARS / 3));
+        for (let i = 1; i <= n; i++) take(all[Math.floor(i * all.length / (n + 1))]);
+      }
+      picked.forEach(p => shown.set(p, at));
+      out.push(...partsText(long, picked));
+    }
+    if (m.content) out.push(m.content);
+    const text = out.join('\n\n');
+    texts.set(m, text);
+    at += roughTokens(text);
+  }
+  return texts;
+}
+// ---- end of the search in files ----
 function setTitle(chat, text, files) {
   const s = text || (files && files.length ? files[0].name : 'New chat');
   chat.title = s.length > 36 ? s.slice(0, 36).trim() + '…' : s;
@@ -2264,10 +2407,11 @@ async function runReply(chat, old) {
   const payloadMsgs = [];
   const sysPrompt = elInSys.value.trim();
   if (sysPrompt) payloadMsgs.push({ role: 'system', content: sysPrompt });
+  const questions = questionTexts(chat.messages, state.status && state.status.ctx_len);
   for (const m of chat.messages.slice(0, -1)) {
     if (m.role === 'assistant' && !m.content) continue;
     // Earlier reasoning is not sent back (the models' own templates drop it too).
-    const content = m.role === 'assistant' ? stripThink(m.content) : questionText(m);
+    const content = m.role === 'assistant' ? stripThink(m.content) : questions.get(m);
     if (m.role === 'assistant' && !content.trim()) continue;
     payloadMsgs.push({ role: m.role, content });
   }
