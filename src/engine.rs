@@ -14,7 +14,7 @@ use crate::fast_head::{FastLmHead, LmHeadStrategy};
 use crate::gguf::{f16_to_f32, f32_to_f16, GgufFile, MetadataValue};
 use crate::gpu::{GpuEngine, GpuLayersMode};
 use crate::memory::{ChunkDescriptor, MiniChunkRing};
-use crate::moe::{ExpertStore, MoeFfn, MoeParams, MoeScratch};
+use crate::moe::{ExpertSource, ExpertStore, MoeFfn, MoeParams, MoeScratch};
 use crate::simd::{
     attn_multi8_f16, attn_multi8_q8, ATTN_MAX_SETS,
     f32_slice_to_f16, gemv_raw_q4_bytes, quantize_kv_q8, KV_Q8_GROUP,
@@ -1824,12 +1824,11 @@ impl Engine {
         }
 
         let prefer_q4 = matches!(mode, EngineMode::TurboQ4);
-        // Mixture-of-experts models run on the CPU with all layers in RAM (no GPU or streaming yet).
         let moe_params = MoeParams::from_gguf(gguf, &cfg.arch, num_layers)?;
-        let gpu_mode = if moe_params.is_some() || cfg.needs_cpu_layers() { GpuLayersMode::CpuOnly } else { gpu_mode };
+        let gpu_mode = if cfg.needs_cpu_layers() { GpuLayersMode::CpuOnly } else { gpu_mode };
 
         // Initialize universal OpenCL GPU backend if requested & available
-        let mut gpu_opt = match GpuEngine::try_init(&cfg, &rope, gpu_mode, gpu_device, pool) {
+        let mut gpu_opt = match GpuEngine::try_init(&cfg, &rope, moe_params.as_ref(), gpu_mode, gpu_device, pool) {
             Ok(g) => g,
             Err(err) => {
                 eprintln!("[BeeBit GPU] Warning: GPU init failed ({err}), falling back to CPU.");
@@ -1851,8 +1850,15 @@ impl Engine {
             && moe_params.is_none()
             && !cfg.needs_cpu_layers()
             && ram_budget_mb.is_some_and(|mb| mb < est_layer_mb + 64);
+        let on_card = match (&moe_params, &gpu_opt) {
+            (Some(p), Some(g)) => {
+                let head = if max_gpu_layers == num_layers { lm_head_q8.as_ref().unwrap_or(&token_embd_q8).data.len() } else { 0 };
+                CardPlan::new(gguf, p, &cfg, max_gpu_layers, prefer_q4, g.remaining_vram_budget().saturating_sub(head) as u64)
+            }
+            _ => CardPlan::default(),
+        };
         let moe_store = match moe_params {
-            Some(ref p) => moe_expert_store(gguf, p, num_layers, ram_budget_mb, (max_seq_len * cfg.kv_bytes_per_token()) as u64)?,
+            Some(ref p) => moe_expert_store(gguf, p, num_layers, &on_card, ram_budget_mb, (max_seq_len * cfg.kv_bytes_per_token()) as u64)?,
             None => None,
         };
 
@@ -1943,25 +1949,13 @@ impl Engine {
                 let up_name = format!("blk.{l}.ffn_up.weight");
                 let down_name = format!("blk.{l}.ffn_down.weight");
 
-                let moe = match moe_params {
-                    Some(ref p) if MoeFfn::layer_is_moe(gguf, l) => {
-                        Some(MoeFfn::load(
-                            gguf,
-                            &mut file,
-                            l,
-                            cfg.hidden_size,
-                            cfg.rms_eps,
-                            p,
-                            prefer_q4,
-                            moe_store.as_ref(),
-                            pool,
-                        )?)
-                    }
-                    _ => None,
+                let moe_here = moe_params.as_ref().filter(|_| MoeFfn::layer_is_moe(gguf, l));
+                let load_moe = |file: &mut File, p: &MoeParams| {
+                    MoeFfn::load(gguf, file, l, cfg.hidden_size, cfg.rms_eps, p, prefer_q4, moe_store.as_ref(), pool)
                 };
                 // Fused gate|up rows in ffn_up (Phi-3/4): no ffn_gate tensor.
-                let fused_up = moe.is_none() && !gguf.tensors.contains_key(&gate_name);
-                let mut w_gate = if moe.is_some() {
+                let fused_up = moe_here.is_none() && !gguf.tensors.contains_key(&gate_name);
+                let mut w_gate = if moe_here.is_some() {
                     TiledMatrix::empty()
                 } else if fused_up {
                     load_tiled_rows(gguf, &mut file, &up_name, 0, ld.ffn, prefer_q4)?
@@ -1972,8 +1966,13 @@ impl Engine {
                 // Try GPU offload first: if it fits in VRAM, upload directly and keep 0 bytes in CPU RAM!
                 if !gpu_full && l < max_gpu_layers {
                     if let Some(ref mut g) = gpu_opt {
-                        let w_up_gpu = load_tiled(gguf, &mut file, &up_name, prefer_q4)?;
-                        let w_down_gpu = load_tiled(gguf, &mut file, &down_name, prefer_q4)?;
+                        let up_down = match moe_here {
+                            Some(_) => None,
+                            None => Some([
+                                load_tiled(gguf, &mut file, &up_name, prefer_q4)?,
+                                load_tiled(gguf, &mut file, &down_name, prefer_q4)?,
+                            ]),
+                        };
                         match g.try_push_layer(
                             &norms.attn_norm,
                             norms.q_norm.as_deref(),
@@ -1988,11 +1987,22 @@ impl Engine {
                             &wk,
                             &wv,
                             &wo,
-                            &w_gate,
-                            &w_up_gpu,
-                            &w_down_gpu,
+                            up_down.as_ref().map(|[up, down]| [&w_gate, up, down]),
                         ) {
                             Ok(true) => {
+                                if let Some(p) = moe_here {
+                                    let sent = on_card.experts.get(l) == Some(&true)
+                                        && ExpertSource::open(gguf, l, hidden_size, p, prefer_q4)
+                                            .map_err(|e| e.to_string())
+                                            .and_then(|src| g.upload_experts(&src, pool))
+                                            .map_err(|e| eprintln!("[BeeBit GPU] Experts of layer {l} stay on the CPU ({e})."))
+                                            .is_ok();
+                                    if !sent {
+                                        let moe = load_moe(&mut file, p)?;
+                                        resident_layer_bytes += moe.byte_len();
+                                        g.host_experts(moe);
+                                    }
+                                }
                                 // Layer `l` resides entirely in GPU VRAM; drop CPU copies immediately.
                                 continue;
                             }
@@ -2006,6 +2016,11 @@ impl Engine {
                         }
                     }
                 }
+
+                let moe = match moe_here {
+                    Some(p) => Some(load_moe(&mut file, p)?),
+                    None => None,
+                };
 
                 // For CPU-resident native BitNet `ReLU^2` I2_S layers, build ONLY the exact
                 // zero-skipping `RowMatrixI2S` (w_up) and `ColumnMajorI2S` (w_down) tables.
@@ -2355,6 +2370,17 @@ impl Engine {
         self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head && self.on_cpu.get().is_none()
     }
 
+    /// Layers with experts on the graphics card: those with the experts there too, and all.
+    pub fn expert_layers_on_card(&self) -> (usize, usize) {
+        self.gpu.as_ref().map_or((0, 0), |g| g.lock().unwrap_or_else(|e| e.into_inner()).expert_layers())
+    }
+
+    /// The processor computes a part of every token, so its threads should stay awake during a reply.
+    pub fn processor_works(&self) -> bool {
+        let (card, all) = self.expert_layers_on_card();
+        !self.is_full_gpu() || card < all
+    }
+
     /// The engine that does the work: this one, or its copy on the processor after the card stopped.
     pub fn active(&self) -> &Engine {
         self.on_cpu.get().map_or(self, |e| e)
@@ -2430,10 +2456,10 @@ impl Engine {
                 let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
                 g.note_tokens(&[token_id], pos);
                 let best = if self.lm_head_q8.is_none() {
-                    g.forward_tied_gpu_argmax(&[token_id], pos, 0)
+                    g.forward_tied_gpu_argmax(&[token_id], pos, 0, pool)
                 } else {
                     self.token_embd_q8.dequantize_row(token_id as usize, &mut scratch.x);
-                    g.forward_layers_batch(&mut scratch.x, 1, pos, false);
+                    g.forward_layers_batch(&mut scratch.x, 1, pos, false, pool);
                     g.gpu_argmax_at(0)
                 };
                 drop(g);
@@ -2490,7 +2516,7 @@ impl Engine {
                 let mut g = g.lock().unwrap_or_else(|e| e.into_inner());
                 g.note_tokens(&[token_id], pos);
                 self.token_embd_q8.dequantize_row(token_id as usize, &mut scratch.x);
-                g.forward_layers_batch(&mut scratch.x, 1, pos, false);
+                g.forward_layers_batch(&mut scratch.x, 1, pos, false, pool);
                 g.read_logits_at(0, logits);
                 drop(g);
                 if let Some(cpu) = self.after_stop(pos, kv, scratch, pool) {
@@ -2916,7 +2942,7 @@ impl Engine {
                 let mut offset = 0usize;
                 while offset < tokens.len() {
                     let b = (tokens.len() - offset).min(batch_cap);
-                    g.forward_tied_gpu_hidden_only(&tokens[offset..offset + b], start_pos + offset);
+                    g.forward_tied_gpu_hidden_only(&tokens[offset..offset + b], start_pos + offset, pool);
                     offset += b;
                 }
                 return;
@@ -2979,11 +3005,12 @@ impl Engine {
                         g.forward_tied_gpu_hidden_only(
                             &tokens[offset..offset + batch_cap],
                             start_pos + offset,
+                            pool,
                         );
                         offset += batch_cap;
                     }
                     let rem = &tokens[offset..];
-                    best = g.forward_tied_gpu_argmax(rem, start_pos + offset, rem.len() - 1);
+                    best = g.forward_tied_gpu_argmax(rem, start_pos + offset, rem.len() - 1, pool);
                 } else {
                     let d = self.cfg.hidden_size;
                     scratch.batch.ensure_capacity(&self.cfg, batch_cap.min(tokens.len()), false, false);
@@ -2996,7 +3023,7 @@ impl Engine {
                             self.token_embd_q8
                                 .dequantize_row(tok as usize, &mut xs_mut[bi * d..(bi + 1) * d]);
                         }
-                        g.forward_layers_batch(xs_mut, b, start_pos + offset, false);
+                        g.forward_layers_batch(xs_mut, b, start_pos + offset, false, pool);
                         if offset + b == tokens.len() {
                             best = g.gpu_argmax_at(b - 1);
                         }
@@ -3121,7 +3148,7 @@ impl Engine {
                 let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
                 g.note_tokens(seq, pos);
                 let accepted = if self.lm_head_q8.is_none() {
-                    g.forward_tied_gpu_verify_batch(seq, pos, drafts)
+                    g.forward_tied_gpu_verify_batch(seq, pos, drafts, pool)
                 } else {
                     let b = seq.len();
                     let d = self.cfg.hidden_size;
@@ -3133,7 +3160,7 @@ impl Engine {
                         self.token_embd_q8
                             .dequantize_row(tok as usize, &mut xs_mut[bi * d..(bi + 1) * d]);
                     }
-                    g.forward_layers_batch(xs_mut, b, pos, false);
+                    g.forward_layers_batch(xs_mut, b, pos, false, pool);
                     let mut accepted = Vec::with_capacity(b);
                     for idx in 0..b {
                         let (pred, _) = g.gpu_argmax_at(idx);
@@ -3238,7 +3265,7 @@ impl Engine {
         if let Some(ref g_mtx) = self.gpu {
             let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
             g.note_tokens(&[token_id], pos);
-            g.forward_layers_batch(&mut scratch.x, 1, pos, true);
+            g.forward_layers_batch(&mut scratch.x, 1, pos, true, pool);
             drop(g);
             if let Some(cpu) = self.after_stop(pos, kv, scratch, pool) {
                 return cpu.forward_hidden(token_id, pos, kv, scratch, pool, _mode);
@@ -3246,6 +3273,7 @@ impl Engine {
         }
 
         match &self.layers {
+            LayerBackend::InMemory(layers) if layers.is_empty() => {}
             LayerBackend::InMemory(layers) => pool.step(1, self.moe_store.is_some(), || {
                 for (l_local, layer) in layers.iter().enumerate() {
                     self.run_layer_inmem(self.gpu_layers + l_local, layer, pos, kv, scratch, pool);
@@ -4075,7 +4103,7 @@ impl Engine {
             let xs_mut = unsafe { std::slice::from_raw_parts_mut(xs.as_mut_ptr(), b * d) };
             let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
             g.note_tokens(tokens, start_pos);
-            g.forward_layers_batch(xs_mut, b, start_pos, true);
+            g.forward_layers_batch(xs_mut, b, start_pos, true, pool);
             let stopped = g.stop_reason().is_some();
             drop(g);
             if stopped {
@@ -5339,6 +5367,53 @@ fn verify_beestream_cache(
     &on_disk == expected_header
 }
 
+/// What a graphics card takes of a mixture-of-experts model.
+#[derive(Default)]
+struct CardPlan {
+    /// Layers whose experts go to the card.
+    experts: Vec<bool>,
+    /// Bytes in the file of the other matrices that go there.
+    rest: u64,
+}
+
+impl CardPlan {
+    /// `room`: bytes free on the card without the output head. Attention, its past and the head come first: they are
+    /// small and work on every token. The experts of the first layers fill what is left.
+    fn new(gguf: &GgufFile, p: &MoeParams, cfg: &ModelConfig, layers: usize, prefer_q4: bool, room: u64) -> Self {
+        let mut rest = vec![(0u64, 0u64); layers];
+        for t in gguf.tensors.values() {
+            let Some((l, name)) = t.name.strip_prefix("blk.").and_then(|n| n.split_once('.')) else { continue };
+            let Some(r) = l.parse::<usize>().ok().and_then(|l| rest.get_mut(l)) else { continue };
+            if name.contains("_exps") || name.starts_with("ffn_") {
+                continue;
+            }
+            let vector = t.rows() <= 1;
+            match crate::gpu::card_bytes(t.ggml_type, t.rows(), t.cols(), prefer_q4) {
+                Some(b) if !vector => r.0 += b as u64,
+                None if !vector => return Self::default(),
+                _ => {}
+            }
+            r.1 += t.byte_len as u64;
+        }
+        let past = (cfg.max_seq_len * cfg.kv_bytes_per_token()) as u64 / cfg.num_layers.max(1) as u64;
+        // Norms, biases, routers.
+        let small = 64 * cfg.hidden_size as u64 + 4 * (p.n_expert * cfg.hidden_size) as u64;
+        let Some(mut left) = room.checked_sub(rest.iter().map(|r| r.0 + past + small).sum()) else { return Self::default() };
+        // `BEEBIT_GPU_EXPERTS=N`: at most the experts of the first `N` layers (for tests and measuring).
+        let most = std::env::var("BEEBIT_GPU_EXPERTS").ok().and_then(|v| v.parse().ok()).unwrap_or(layers);
+        let experts = (0..layers.min(most))
+            .map(|l| match ExpertSource::card_bytes(gguf, l, p, prefer_q4) {
+                Some(b) if b <= left => {
+                    left -= b;
+                    true
+                }
+                _ => false,
+            })
+            .collect();
+        Self { experts, rest: rest.iter().map(|r| r.1).sum() }
+    }
+}
+
 /// Decides whether a MoE model keeps its routed experts in RAM (the default, unchanged path)
 /// or reads them from the GGUF on demand through an LRU cache.
 ///
@@ -5349,18 +5424,24 @@ fn moe_expert_store(
     gguf: &GgufFile,
     p: &MoeParams,
     num_layers: usize,
+    on_card: &CardPlan,
     ram_budget_mb: Option<usize>,
     kv_bytes: u64,
 ) -> io::Result<Option<Arc<ExpertStore>>> {
     const MB: u64 = 1024 * 1024;
     let mut expert_bytes = 0u64;
     let mut per_layer_max = 0u64;
+    let mut card_experts = 0u64;
     for l in 0..num_layers {
         let mut layer = 0u64;
         for part in ["gate", "up", "gate_up", "down"] {
             if let Some(t) = gguf.tensors.get(&format!("blk.{l}.ffn_{part}_exps.weight")) {
                 layer += t.byte_len as u64;
             }
+        }
+        if on_card.experts.get(l) == Some(&true) {
+            card_experts += layer;
+            continue;
         }
         expert_bytes += layer;
         per_layer_max = per_layer_max.max(layer);
@@ -5381,7 +5462,7 @@ fn moe_expert_store(
         }
     }
     head_extra += vocab_elems * 280 / 1024;
-    let rest = total_bytes.saturating_sub(expert_bytes) + head_extra;
+    let rest = total_bytes.saturating_sub(expert_bytes + card_experts + on_card.rest) + head_extra;
     let budget = ram_budget(ram_budget_mb).unwrap_or(u64::MAX);
     if let Some(f) = MOE_CACHE_FRACTION.with(|c| c.get()) {
         crate::memory::return_large_frees_to_os();

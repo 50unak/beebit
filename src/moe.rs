@@ -751,6 +751,52 @@ impl StreamSource {
     }
 }
 
+/// The experts of one layer in the file, for a graphics card that takes them all.
+pub struct ExpertSource {
+    file: File,
+    src: StreamSource,
+    pub d: usize,
+    pub n_expert: usize,
+    /// `[n_expert][d]`
+    pub router: Vec<f32>,
+}
+
+impl ExpertSource {
+    /// Largest number of experts, and of experts for one token, that the kernels of the card take.
+    const MAX_EXPERTS: usize = 256;
+    const MAX_USED: usize = 16;
+
+    /// Bytes that the experts of layer `l` take on the card, `None` when they must stay with the processor.
+    pub fn card_bytes(gguf: &GgufFile, l: usize, p: &MoeParams, prefer_q4: bool) -> Option<u64> {
+        let extra = ["ffn_gate_shexp.weight", "ffn_gate_up_exps.weight"].iter().any(|n| gguf.tensors.contains_key(&format!("blk.{l}.{n}")));
+        if p.gemma4 || extra || p.n_expert > Self::MAX_EXPERTS || p.n_used > Self::MAX_USED || p.n_ff == 0 || p.n_ff % 4 != 0 {
+            return None;
+        }
+        let mut sum = 0u64;
+        for part in ["gate", "up", "down"] {
+            let t = gguf.tensors.get(&format!("blk.{l}.ffn_{part}_exps.weight"))?;
+            sum += crate::gpu::card_bytes(t.ggml_type, t.rows(), t.cols(), prefer_q4)? as u64;
+        }
+        Some(sum)
+    }
+
+    pub fn open(gguf: &GgufFile, l: usize, d: usize, p: &MoeParams, prefer_q4: bool) -> io::Result<Self> {
+        let mut file = File::open(&gguf.path)?;
+        let router = gguf.read_tensor_f32(&mut file, &format!("blk.{l}.ffn_gate_inp.weight"))?;
+        let src = ExpertBank::source(gguf, l, p.n_expert, p.n_ff, prefer_q4)?;
+        let sizes = [&src.gate, &src.up, &src.down].map(|s| (s.rows, s.cols));
+        if router.len() != p.n_expert * d || sizes != [(p.n_ff, d), (p.n_ff, d), (d, p.n_ff)] {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("blk.{l}: expert shapes do not match n_ff={}, d={d}", p.n_ff)));
+        }
+        Ok(Self { file, src, d, n_expert: p.n_expert, router })
+    }
+
+    /// Gate (0), up (1) or down (2) of expert `e`.
+    pub fn matrix(&self, part: usize, e: usize) -> io::Result<TiledMatrix> {
+        [&self.src.gate, &self.src.up, &self.src.down][part].read(&self.file, e, self.src.prefer_q4)
+    }
+}
+
 /// One expert whose gate, up and down matrices are read by up to three threads. Whoever arranges the
 /// last matrix finishes the expert.
 struct Loading {
@@ -1112,6 +1158,11 @@ impl MoeFfn {
             shared_gate,
             gemma4,
         })
+    }
+
+    /// The experts are read from the disk when they are needed.
+    pub fn reads_disk(&self) -> bool {
+        matches!(self.experts.storage, Storage::Streamed { .. })
     }
 
     pub fn byte_len(&self) -> usize {

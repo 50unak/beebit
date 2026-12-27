@@ -8,8 +8,11 @@
 //! row for coalesced 32-lane warp/wavefront loads without repacking.
 
 use crate::engine::{KvCache, ModelConfig, RopeTables};
+use crate::gguf::GgmlType;
+use crate::memory::AlignedBytes;
+use crate::moe::{ExpertSource, MoeFfn, MoeGating, MoeParams, MoeScratch};
 use crate::simd::{
-    gemv_tile4_q4, quantize_f32_to_q8k, tiles_from_bytes, Q8KBlock, RowFormat, RowMatrixQ8, Tile4x256Q4,
+    gemv_tile4_q4, quantize_f32_to_q8k, tiles_from_bytes, Q8KBlock, RowFormat, RowMatrixQ8, TileFormat, Tile4x256Q4,
     Tile4x256Q4_0, Tile4x256Q4_1, Tile4x256Q5K, Tile4x256Q5_0, Tile4x256Q6, Tile4x256Q8,
     TiledMatrix,
 };
@@ -18,10 +21,12 @@ use crate::tmac::Tile4x256I2S;
 #[cfg(all(unix, not(target_env = "musl")))]
 use std::ffi::c_int;
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ptr;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 // ============================================================================
@@ -301,6 +306,9 @@ impl GpuDeviceInfo {
     /// Tokens of a prompt that are read at once. A small matrix gives too few groups for a card with many units,
     /// more tokens fill them; on a small card they would only take memory.
     fn batch_tokens(&self) -> usize {
+        if let Some(n) = std::env::var("BEEBIT_GPU_BATCH").ok().and_then(|v| v.parse().ok()) {
+            return n;
+        }
         if self.is_unified_memory || self.compute_units < 8 { 64 } else { 128 }
     }
 
@@ -310,9 +318,9 @@ impl GpuDeviceInfo {
         if total <= 384 * 1024 * 1024 {
             return 0;
         }
-        let pct = (total * 82) / 100;
-        let margin = total.saturating_sub(256 * 1024 * 1024);
-        pct.min(margin)
+        // The screen, other programs and the driver need some, but not more on a larger card.
+        let others = (total * 18 / 100).clamp(256 << 20, 1280 << 20);
+        total.saturating_sub(others)
     }
 }
 
@@ -490,6 +498,23 @@ struct GpuMatrix {
     buf: GpuBuf,
 }
 
+/// The second half of a layer.
+enum GpuFfn {
+    /// Gate, up and down matrices.
+    Dense([GpuMatrix; 3]),
+    /// All experts of the layer on the card.
+    Experts(GpuExperts),
+    /// Experts that did not fit: the processor computes them, the rest of the layer stays on the card.
+    Host(Box<MoeFfn>),
+}
+
+struct GpuExperts {
+    /// `f32` weights in tiles of 4 rows x 256, as `gemm_f32` reads them.
+    router: GpuBuf,
+    /// Gate, up and down: the experts one after another, `rows` is the number of rows of one.
+    mats: [GpuMatrix; 3],
+}
+
 struct GpuLayer {
     attn_norm: GpuBuf,
     q_norm: Option<GpuBuf>,
@@ -504,9 +529,8 @@ struct GpuLayer {
     wk: GpuMatrix,
     wv: GpuMatrix,
     wo: GpuMatrix,
-    w_gate: GpuMatrix,
-    w_up: GpuMatrix,
-    w_down: GpuMatrix,
+    /// `None` only while the layer is being loaded.
+    ffn: Option<GpuFfn>,
     kv_k: GpuBuf,
     kv_v: GpuBuf,
 }
@@ -546,13 +570,31 @@ struct DotKernels {
     gemv: [ClKernel; 8],
     /// Many tokens at once, by group size as in `DOT_TOKENS`.
     gemm: [[ClKernel; 2]; 8],
+    /// The same for tokens grouped by expert: one token, and up to `EXPERT_TOKENS` of one expert.
+    expert: [[ClKernel; 2]; 8],
 }
 
 /// Tokens in one group of `DOT_MANY_SRC`.
 const DOT_TOKENS: [usize; 2] = [64, 16];
 
+/// Tokens of one expert that a group of the kernels takes.
+const EXPERT_TOKENS: usize = 16;
+
+/// Kernels for mixture-of-experts layers, see `MOE_SRC`.
+struct MoeKernels {
+    route_one: ClKernel,
+    route_many: ClKernel,
+    select: ClKernel,
+    group: ClKernel,
+    sum: ClKernel,
+    add: ClKernel,
+    /// `GpuKernels::gemm` for tokens grouped by expert.
+    gemm: [ClKernel; 8],
+}
+
 struct GpuKernels {
     dot: Option<DotKernels>,
+    moe: Option<MoeKernels>,
     rmsnorm: ClKernel,
     /// One token, by `GpuMatKind::index`.
     gemv: [ClKernel; 8],
@@ -592,7 +634,8 @@ impl GpuKernels {
         .into_iter()
         .chain(self.gemv)
         .chain(self.gemm)
-        .chain(self.dot.iter().flat_map(|d| d.gemm.into_iter().flatten().chain(d.gemv).chain([d.quant])))
+        .chain(self.dot.iter().flat_map(|d| d.gemm.into_iter().chain(d.expert).flatten().chain(d.gemv).chain([d.quant])))
+        .chain(self.moe.iter().flat_map(|m| m.gemm.into_iter().chain([m.route_one, m.route_many, m.select, m.group, m.sum, m.add])))
         {
             if !k.is_null() {
                 let _ = (api.clReleaseKernel)(k);
@@ -602,6 +645,67 @@ impl GpuKernels {
             let _ = (api.clReleaseProgram)(d.program);
         }
     }
+}
+
+/// Buffers for the experts of a batch. A slot is one token at one of its experts; slots are sorted by expert.
+struct MoeBufs {
+    logits: GpuBuf,
+    /// Experts of every token and their weights, best first.
+    chosen: GpuBuf,
+    weights: GpuBuf,
+    /// Token of every slot.
+    token_of: GpuBuf,
+    /// Slot of every entry of `chosen`.
+    slot_of: GpuBuf,
+    /// 0, 1, 2, ...: the results of gate and up are already in the order of the slots.
+    same: GpuBuf,
+    /// Expert, first slot and number of slots, up to `EXPERT_TOKENS`.
+    tasks: GpuBuf,
+    /// Results of the slots.
+    y: GpuBuf,
+}
+
+impl MoeBufs {
+    fn new(api: &OpenClApi, ctx: ClContext, p: &MoeParams, d: usize, b: usize, used: &mut usize) -> Result<Self, String> {
+        let slots = b * p.n_used;
+        let same: Vec<u8> = (0..slots as u32).flat_map(u32::to_le_bytes).collect();
+        Ok(Self {
+            logits: alloc_rw(api, ctx, b * p.n_expert * 4, used)?,
+            chosen: alloc_rw(api, ctx, slots * 4, used)?,
+            weights: alloc_rw(api, ctx, slots * 4, used)?,
+            token_of: alloc_rw(api, ctx, slots * 4, used)?,
+            slot_of: alloc_rw(api, ctx, slots * 4, used)?,
+            same: alloc_copy_bytes(api, ctx, &same, used)?,
+            tasks: alloc_rw(api, ctx, slots * 12, used)?,
+            y: alloc_rw(api, ctx, slots * d * 4, used)?,
+        })
+    }
+
+    fn all(&self) -> [&GpuBuf; 8] {
+        [&self.logits, &self.chosen, &self.weights, &self.token_of, &self.slot_of, &self.same, &self.tasks, &self.y]
+    }
+}
+
+/// Width of the feed-forward buffers for one token: a dense layer, or all experts of a token.
+fn ffn_width(cfg: &ModelConfig, moe: Option<&MoeParams>) -> usize {
+    let dense = cfg.intermediate_size.next_multiple_of(256);
+    dense.max(moe.map_or(0, |p| p.n_used * p.n_ff.next_multiple_of(256)))
+}
+
+/// Bytes on the card of a matrix of the file, `None` for formats that the card does not take.
+pub fn card_bytes(t: GgmlType, rows: usize, cols: usize, prefer_q4: bool) -> Option<usize> {
+    let tile = match t {
+        GgmlType::Q4_0 => std::mem::size_of::<Tile4x256Q4_0>(),
+        GgmlType::Q4_1 => std::mem::size_of::<Tile4x256Q4_1>(),
+        GgmlType::Q5_0 => std::mem::size_of::<Tile4x256Q5_0>(),
+        GgmlType::Q4K => std::mem::size_of::<Tile4x256Q4>(),
+        _ if prefer_q4 => return None,
+        GgmlType::Q5K if cols % 256 == 0 => std::mem::size_of::<Tile4x256Q5K>(),
+        GgmlType::Q6K if cols % 256 == 0 => std::mem::size_of::<Tile4x256Q6>(),
+        GgmlType::F16 | GgmlType::BF16 | GgmlType::F32 => std::mem::size_of::<Tile4x256Q8>(),
+        _ => return None,
+    };
+    Some(rows.div_ceil(4) * cols.div_ceil(256) * tile)
 }
 
 /// Complete OpenCL GPU Runtime Context + Offloaded Transformer Layers + GPU KV-Cache.
@@ -633,6 +737,9 @@ pub struct GpuEngine {
     buf_parts: GpuBuf,
     /// Inputs in 8 bits for `DotKernels`: values, one scale for 256 values, sums of 32 values.
     buf_quant: [GpuBuf; 3],
+    /// Mixture-of-experts models: the sizes, the buffers, and what the processor needs for its share.
+    moe: Option<(MoeParams, MoeBufs)>,
+    host_scratch: RefCell<(MoeScratch, Vec<f32>)>,
     pub vram_used_bytes: usize,
     /// Commands the card has not finished, oldest first, with the bytes a write takes from us.
     pending: RefCell<VecDeque<(ClEvent, Vec<u8>)>>,
@@ -675,6 +782,7 @@ impl Drop for GpuEngine {
             rel(self.buf_up.mem);
             rel(self.buf_tok_ids.mem);
             self.buf_quant.iter().for_each(|b| rel(b.mem));
+            self.moe.iter().flat_map(|m| m.1.all()).for_each(|b| rel(b.mem));
             rel(self.buf_parts.mem);
             for l in &self.layers {
                 rel(l.attn_norm.mem);
@@ -690,9 +798,14 @@ impl Drop for GpuEngine {
                 rel(l.wk.buf.mem);
                 rel(l.wv.buf.mem);
                 rel(l.wo.buf.mem);
-                rel(l.w_gate.buf.mem);
-                rel(l.w_up.buf.mem);
-                rel(l.w_down.buf.mem);
+                match l.ffn {
+                    Some(GpuFfn::Dense(ref m)) => m.iter().for_each(|m| rel(m.buf.mem)),
+                    Some(GpuFfn::Experts(ref e)) => {
+                        rel(e.router.mem);
+                        e.mats.iter().for_each(|m| rel(m.buf.mem));
+                    }
+                    Some(GpuFfn::Host(_)) | None => {}
+                }
                 rel(l.kv_k.mem);
                 rel(l.kv_v.mem);
             }
@@ -724,6 +837,7 @@ impl GpuEngine {
     pub fn try_init(
         cfg: &ModelConfig,
         rope: &RopeTables,
+        moe: Option<&MoeParams>,
         mode: GpuLayersMode,
         preferred_device: Option<usize>,
         pool: &SubCorePool,
@@ -776,7 +890,7 @@ impl GpuEngine {
             return Ok(None);
         }
 
-        let (ctx, queue, program, kernels) = unsafe { init_opencl_context(&api, device.device_id, cfg.head_dim, cfg.num_heads / cfg.num_kv_heads)? };
+        let (ctx, queue, program, kernels) = unsafe { init_opencl_context(&api, device.device_id, cfg.head_dim, cfg.num_heads / cfg.num_kv_heads, moe.is_some())? };
 
         // In Auto mode, run a quick (~15 ms) 14 MiB Q4 GEMV probe comparing GPU vs CPU throughput.
         // Only engage GPU when it is measurably faster (>= 1.15x) than this machine's CPU!
@@ -805,7 +919,7 @@ impl GpuEngine {
         let init_cap = device.batch_tokens();
         let d_pad = ((cfg.hidden_size + 255) / 256) * 256;
         let q_pad = ((cfg.q_dim + 255) / 256) * 256;
-        let m_pad = ((cfg.intermediate_size + 255) / 256) * 256;
+        let m_pad = ffn_width(cfg, moe);
         let buf_x = alloc_rw(&api, ctx, init_cap * cfg.hidden_size * 4, &mut vram_used)?;
         let buf_x_norm = alloc_rw(&api, ctx, init_cap * d_pad * 4, &mut vram_used)?;
         let buf_q = alloc_rw(&api, ctx, init_cap * cfg.q_dim * 4, &mut vram_used)?;
@@ -817,6 +931,10 @@ impl GpuEngine {
         let buf_tok_ids = alloc_rw(&api, ctx, init_cap * 4, &mut vram_used)?;
         let buf_parts = alloc_rw(&api, ctx, ATTN_SEGS * (cfg.q_dim + 2 * cfg.num_heads) * 4, &mut vram_used)?;
         let buf_quant = alloc_quant(&api, ctx, init_cap, d_pad.max(q_pad).max(m_pad), &mut vram_used)?;
+        let moe = match moe {
+            Some(p) => Some((p.clone(), MoeBufs::new(&api, ctx, p, cfg.hidden_size, init_cap, &mut vram_used)?)),
+            None => None,
+        };
 
         Ok(Some(Self {
             api,
@@ -843,6 +961,8 @@ impl GpuEngine {
             buf_tok_ids,
             buf_parts,
             buf_quant,
+            moe,
+            host_scratch: RefCell::default(),
             vram_used_bytes: vram_used,
             pending: RefCell::default(),
             answers: RefCell::default(),
@@ -1026,6 +1146,7 @@ impl GpuEngine {
 
     /// Uploads one transformer layer + allocates its GPU F16 KV-cache.
     /// Returns `Ok(true)` if uploaded, or `Ok(false)` if it wouldn't fit safely in remaining VRAM.
+    /// `ffn`: gate, up and down; `None` for experts, which `upload_experts` or `host_experts` brings next.
     #[allow(clippy::too_many_arguments)]
     pub fn try_push_layer(
         &mut self,
@@ -1042,18 +1163,11 @@ impl GpuEngine {
         wk: &TiledMatrix,
         wv: &TiledMatrix,
         wo: &TiledMatrix,
-        w_gate: &TiledMatrix,
-        w_up: &TiledMatrix,
-        w_down: &TiledMatrix,
+        ffn: Option<[&TiledMatrix; 3]>,
     ) -> Result<bool, String> {
         let kv_bytes_each = self.cfg.max_seq_len * self.cfg.kv_dim * 2; // F16 u16
-        let weight_bytes = wq.byte_len()
-            + wk.byte_len()
-            + wv.byte_len()
-            + wo.byte_len()
-            + w_gate.byte_len()
-            + w_up.byte_len()
-            + w_down.byte_len();
+        let mats = || [wq, wk, wv, wo].into_iter().chain(ffn.into_iter().flatten());
+        let weight_bytes: usize = mats().map(TiledMatrix::byte_len).sum();
         let norm_bytes = (attn_norm.len()
             + ffn_norm.len()
             + q_norm.map_or(0, |s| s.len())
@@ -1069,9 +1183,7 @@ impl GpuEngine {
 
         if need_total > self.remaining_vram_budget()
             || kv_bytes_each > max_alloc
-            || [wq, wk, wv, wo, w_gate, w_up, w_down]
-                .iter()
-                .any(|m| m.byte_len() > max_alloc)
+            || mats().any(|m| m.byte_len() > max_alloc)
         {
             return Ok(false);
         }
@@ -1112,9 +1224,14 @@ impl GpuEngine {
         let g_wk = upload_tiled_matrix(&self.api, self.ctx, wk, &mut used)?;
         let g_wv = upload_tiled_matrix(&self.api, self.ctx, wv, &mut used)?;
         let g_wo = upload_tiled_matrix(&self.api, self.ctx, wo, &mut used)?;
-        let g_wgate = upload_tiled_matrix(&self.api, self.ctx, w_gate, &mut used)?;
-        let g_wup = upload_tiled_matrix(&self.api, self.ctx, w_up, &mut used)?;
-        let g_wdown = upload_tiled_matrix(&self.api, self.ctx, w_down, &mut used)?;
+        let g_ffn = match ffn {
+            Some([gate, up, down]) => Some(GpuFfn::Dense([
+                upload_tiled_matrix(&self.api, self.ctx, gate, &mut used)?,
+                upload_tiled_matrix(&self.api, self.ctx, up, &mut used)?,
+                upload_tiled_matrix(&self.api, self.ctx, down, &mut used)?,
+            ])),
+            None => None,
+        };
 
         let kv_k = alloc_rw(&self.api, self.ctx, kv_bytes_each, &mut used)?;
         let kv_v = alloc_rw(&self.api, self.ctx, kv_bytes_each, &mut used)?;
@@ -1134,13 +1251,86 @@ impl GpuEngine {
             wk: g_wk,
             wv: g_wv,
             wo: g_wo,
-            w_gate: g_wgate,
-            w_up: g_wup,
-            w_down: g_wdown,
+            ffn: g_ffn,
             kv_k,
             kv_v,
         });
         Ok(true)
+    }
+
+    /// Puts all experts of the last layer on the card.
+    pub fn upload_experts(&mut self, src: &ExpertSource, pool: &SubCorePool) -> Result<(), String> {
+        let (d, n) = (src.d, src.n_expert);
+        let bpr = d.div_ceil(256);
+        let mut router = vec![0f32; n.div_ceil(4) * bpr * 1024];
+        for (e, row) in src.router.chunks_exact(d).enumerate() {
+            for (c, part) in row.chunks(256).enumerate() {
+                let at = ((e / 4) * bpr + c) * 1024 + (e % 4) * 256;
+                router[at..at + part.len()].copy_from_slice(part);
+            }
+        }
+        let mut used = 0usize;
+        let mut bufs = vec![alloc_copy_f32(&self.api, self.ctx, &router, &mut used)?];
+        let mut mats = Vec::new();
+        for part in 0..3 {
+            let up = || -> Result<GpuMatrix, String> {
+                let (first, rows, bpr) = {
+                    let m = src.matrix(part, 0).map_err(|e| e.to_string())?;
+                    let (kind, stride, bytes) = tiles_for_gpu(&m)?;
+                    ((kind, stride, bytes.len()), m.rows(), m.cols().div_ceil(256))
+                };
+                let (kind, tile_stride, len) = first;
+                if len * n > self.device.max_alloc_bytes as usize {
+                    return Err("the experts are larger than one buffer of the card".to_string());
+                }
+                let mut all = vec![0u8; len * n];
+                let parts: Vec<Mutex<(&mut [u8], Result<(), String>)>> =
+                    all.chunks_exact_mut(len).map(|c| Mutex::new((c, Err("an expert was not read".to_string())))).collect();
+                pool.parallel_for(n, |_tid, e| {
+                    let mut g = parts[e].lock().unwrap_or_else(|p| p.into_inner());
+                    let r = src.matrix(part, e).map_err(|e| e.to_string());
+                    g.1 = r.and_then(|m| {
+                        let (_, _, bytes) = tiles_for_gpu(&m)?;
+                        if bytes.len() != len {
+                            return Err("experts of different sizes".to_string());
+                        }
+                        g.0.copy_from_slice(&bytes);
+                        Ok(())
+                    });
+                });
+                for p in parts {
+                    p.into_inner().unwrap_or_else(|p| p.into_inner()).1?;
+                }
+                let buf = alloc_copy_bytes(&self.api, self.ctx, &all, &mut used)?;
+                Ok(GpuMatrix { kind, rows, bpr, tile_stride, buf })
+            };
+            let mut up = up;
+            match up() {
+                Ok(m) => mats.push(m),
+                Err(e) => {
+                    bufs.extend(mats.into_iter().map(|m| m.buf));
+                    // SAFETY: nothing on the card uses them yet.
+                    bufs.iter().for_each(|b| unsafe { (self.api.clReleaseMemObject)(b.mem); });
+                    return Err(e);
+                }
+            }
+        }
+        let mats: [GpuMatrix; 3] = mats.try_into().unwrap_or_else(|_| unreachable!());
+        self.vram_used_bytes += used;
+        let layer = self.layers.last_mut().expect("a layer was pushed before its experts");
+        layer.ffn = Some(GpuFfn::Experts(GpuExperts { router: bufs.remove(0), mats }));
+        Ok(())
+    }
+
+    /// Leaves the experts of the last layer to the processor.
+    pub fn host_experts(&mut self, moe: MoeFfn) {
+        self.layers.last_mut().expect("a layer was pushed before its experts").ffn = Some(GpuFfn::Host(Box::new(moe)));
+    }
+
+    /// Layers with experts: those with the experts on the card, and all.
+    pub fn expert_layers(&self) -> (usize, usize) {
+        let card = self.layers.iter().filter(|l| matches!(l.ffn, Some(GpuFfn::Experts(_)))).count();
+        (card, card + self.layers.iter().filter(|l| matches!(l.ffn, Some(GpuFfn::Host(_)))).count())
     }
 
     /// Uploads `lm_head` (`RowMatrixQ8`: native `Q8_0` or `Q6_K`) + `output_norm` to GPU for exact
@@ -1237,7 +1427,8 @@ impl GpuEngine {
                 + self.buf_gate.bytes
                 + self.buf_up.bytes
                 + self.buf_tok_ids.bytes
-                + self.buf_quant.iter().map(|b| b.bytes).sum::<usize>();
+                + self.buf_quant.iter().map(|b| b.bytes).sum::<usize>()
+                + self.moe.iter().flat_map(|m| m.1.all()).map(|b| b.bytes).sum::<usize>();
             self.vram_used_bytes = self.vram_used_bytes.saturating_sub(old);
             rel(self.buf_x.mem);
             rel(self.buf_x_norm.mem);
@@ -1249,11 +1440,12 @@ impl GpuEngine {
             rel(self.buf_up.mem);
             rel(self.buf_tok_ids.mem);
             self.buf_quant.iter().for_each(|b| rel(b.mem));
+            self.moe.iter().flat_map(|m| m.1.all()).for_each(|b| rel(b.mem));
         }
         let mut used = 0usize;
         let d_pad = ((self.cfg.hidden_size + 255) / 256) * 256;
         let q_pad = ((self.cfg.q_dim + 255) / 256) * 256;
-        let m_pad = ((self.cfg.intermediate_size + 255) / 256) * 256;
+        let m_pad = ffn_width(&self.cfg, self.moe.as_ref().map(|m| &m.0));
         self.buf_x = alloc_rw(&self.api, self.ctx, b * self.cfg.hidden_size * 4, &mut used).expect("GPU buf_x alloc");
         self.buf_x_norm = alloc_rw(&self.api, self.ctx, b * d_pad * 4, &mut used).expect("GPU buf_x_norm alloc");
         self.buf_q = alloc_rw(&self.api, self.ctx, b * self.cfg.q_dim * 4, &mut used).expect("GPU buf_q alloc");
@@ -1264,6 +1456,9 @@ impl GpuEngine {
         self.buf_up = alloc_rw(&self.api, self.ctx, b * m_pad * 4, &mut used).expect("GPU buf_up alloc");
         self.buf_tok_ids = alloc_rw(&self.api, self.ctx, b * 4, &mut used).expect("GPU buf_tok_ids alloc");
         self.buf_quant = alloc_quant(&self.api, self.ctx, b, d_pad.max(q_pad).max(m_pad), &mut used).expect("GPU buf_quant alloc");
+        if let Some((ref p, ref mut bufs)) = self.moe {
+            *bufs = MoeBufs::new(&self.api, self.ctx, p, self.cfg.hidden_size, b, &mut used).expect("GPU expert buffers alloc");
+        }
         self.vram_used_bytes += used;
         self.batch_cap = b;
     }
@@ -1318,23 +1513,24 @@ impl GpuEngine {
         b: usize,
         start_pos: usize,
         readback_x: bool,
+        pool: &SubCorePool,
     ) {
         self.begin_batch(b);
         let xs = &mut xs_host[..b * self.cfg.hidden_size];
         self.write(self.buf_x.mem, xs);
-        self.enqueue_all_layers(b, start_pos);
+        self.run_all_layers(b, start_pos, pool);
         if readback_x {
             self.read([(self.buf_x.mem, 0)], [xs]);
         }
     }
 
     /// Zero-PCIe-upload hidden-only prefill (populates GPU KV-cache without evaluating `lm_head`).
-    pub fn forward_tied_gpu_hidden_only(&mut self, tokens: &[u32], start_pos: usize) {
+    pub fn forward_tied_gpu_hidden_only(&mut self, tokens: &[u32], start_pos: usize, pool: &SubCorePool) {
         let b = tokens.len();
         self.begin_batch(b);
         self.write(self.buf_tok_ids.mem, tokens);
         self.enqueue_embed_lookup(b);
-        self.enqueue_all_layers(b, start_pos);
+        self.run_all_layers(b, start_pos, pool);
     }
 
     /// Zero-PCIe-upload fast path when `token_embd` is tied to GPU `lm_head`:
@@ -1345,12 +1541,13 @@ impl GpuEngine {
         tokens: &[u32],
         start_pos: usize,
         eval_idx: usize,
+        pool: &SubCorePool,
     ) -> (u32, f32) {
         let b = tokens.len();
         self.begin_batch(b);
         self.write(self.buf_tok_ids.mem, tokens);
         self.enqueue_embed_lookup(b);
-        self.enqueue_all_layers(b, start_pos);
+        self.run_all_layers(b, start_pos, pool);
         self.gpu_argmax_at(eval_idx)
     }
 
@@ -1361,12 +1558,13 @@ impl GpuEngine {
         tokens: &[u32],
         start_pos: usize,
         drafts: &[u32],
+        pool: &SubCorePool,
     ) -> Vec<u32> {
         let b = tokens.len();
         self.begin_batch(b);
         self.write(self.buf_tok_ids.mem, tokens);
         self.enqueue_embed_lookup(b);
-        self.enqueue_all_layers(b, start_pos);
+        self.run_all_layers(b, start_pos, pool);
 
         let mut accepted = Vec::with_capacity(b);
         for idx in 0..b {
@@ -1486,7 +1684,19 @@ impl GpuEngine {
         }
     }
 
-    fn enqueue_all_layers(&self, b: usize, start_pos: usize) {
+    fn run_all_layers(&self, b: usize, start_pos: usize, pool: &SubCorePool) {
+        let mut host = self.layers.iter().filter_map(|l| match l.ffn {
+            Some(GpuFfn::Host(ref m)) => Some(m.reads_disk()),
+            _ => None,
+        });
+        match host.next() {
+            // With layers on the processor after these, the engine counts the time of both together.
+            Some(disk) if self.layers.len() == self.cfg.num_layers => pool.step(b, disk, || self.enqueue_all_layers(b, start_pos, pool)),
+            _ => self.enqueue_all_layers(b, start_pos, pool),
+        }
+    }
+
+    fn enqueue_all_layers(&self, b: usize, start_pos: usize, pool: &SubCorePool) {
         let d = self.cfg.hidden_size;
         let q_dim = self.cfg.q_dim;
         let kv_dim = self.cfg.kv_dim;
@@ -1503,6 +1713,7 @@ impl GpuEngine {
         let prof = gpu_profile_enabled();
         let (mut t_norm, mut t_qkv, mut t_rope, mut t_attn, mut t_wo, mut t_gu, mut t_act, mut t_dn) =
             (0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let (mut t_moe, mut t_host) = ([0.0f64; 4], 0.0f64);
         let sync_t = |q: ClCommandQueue, api: &OpenClApi| {
             if prof {
                 unsafe { let _ = (api.clFinish)(q); }
@@ -1596,9 +1807,29 @@ impl GpuEngine {
                 sync_t(self.queue, &self.api);
                 if prof { t_norm += ts.elapsed().as_secs_f64() * 1000.0; }
 
+                let [w_gate, w_up, w_down] = match layer.ffn {
+                    Some(GpuFfn::Dense(ref m)) => m,
+                    Some(GpuFfn::Experts(ref e)) => {
+                        self.enqueue_experts(e, b, prof.then_some(&mut t_moe));
+                        if b >= 16 {
+                            self.mark_layer();
+                        }
+                        continue;
+                    }
+                    Some(GpuFfn::Host(ref moe)) => {
+                        let ts = std::time::Instant::now();
+                        if !self.run_host_experts(moe, b, pool) {
+                            return;
+                        }
+                        t_host += ts.elapsed().as_secs_f64() * 1000.0;
+                        continue;
+                    }
+                    None => unreachable!("a layer without its second half"),
+                };
+
                 // 7. W_gate + W_up + SiLU / ReLU^2 activation (stride m_pad)
                 let ts = std::time::Instant::now();
-                self.enqueue_mats(&self.buf_x_norm, b, &[(&layer.w_gate, &self.buf_gate, 0, m_pad), (&layer.w_up, &self.buf_up, 0, m_pad)]);
+                self.enqueue_mats(&self.buf_x_norm, b, &[(w_gate, &self.buf_gate, 0, m_pad), (w_up, &self.buf_up, 0, m_pad)]);
                 sync_t(self.queue, &self.api);
                 if prof { t_gu += ts.elapsed().as_secs_f64() * 1000.0; }
 
@@ -1621,7 +1852,7 @@ impl GpuEngine {
                 if let Some(ref fsn) = layer.ffn_sub_norm {
                     self.enqueue_rmsnorm(&self.buf_gate, fsn, &self.buf_gate, m, m_pad, m_pad, eps, b, wg_norm);
                 }
-                self.enqueue_mats(&self.buf_gate, b, &[(&layer.w_down, &self.buf_x, 1, d)]);
+                self.enqueue_mats(&self.buf_gate, b, &[(w_down, &self.buf_x, 1, d)]);
                 sync_t(self.queue, &self.api);
                 if prof { t_dn += ts.elapsed().as_secs_f64() * 1000.0; }
             }
@@ -1630,9 +1861,123 @@ impl GpuEngine {
             }
         }
         if prof {
-            let tot = t_norm + t_qkv + t_rope + t_attn + t_wo + t_gu + t_act + t_dn;
-            eprintln!("[GPU PROF] b={b} layers={}: total={tot:.2}ms | norm={t_norm:.2} qkv={t_qkv:.2} rope={t_rope:.2} attn={t_attn:.2} wo={t_wo:.2} gate_up={t_gu:.2} act={t_act:.2} down={t_dn:.2}", self.layers.len());
+            let tot = t_norm + t_qkv + t_rope + t_attn + t_wo + t_gu + t_act + t_dn + t_moe.iter().sum::<f64>() + t_host;
+            eprintln!("[GPU PROF] b={b} layers={}: total={tot:.2}ms | norm={t_norm:.2} qkv={t_qkv:.2} rope={t_rope:.2} attn={t_attn:.2} wo={t_wo:.2} gate_up={t_gu:.2} act={t_act:.2} down={t_dn:.2} | route={:.2} gate_up={:.2} down={:.2} sum={:.2} processor={t_host:.2}", self.layers.len(), t_moe[0], t_moe[1], t_moe[2], t_moe[3]);
         }
+    }
+
+    /// The experts of one layer: input `buf_x_norm`, the result is added to `buf_x`.
+    unsafe fn enqueue_experts(&self, e: &GpuExperts, b: usize, mut times: Option<&mut [f64; 4]>) {
+        let api = &self.api;
+        let (Some((p, bufs)), Some(k)) = (&self.moe, &self.kernels.moe) else { unreachable!("experts without their kernels") };
+        let (d, ne, nu) = (self.cfg.hidden_size, p.n_expert, p.n_used);
+        let (slots, ff_pad) = (b * nu, p.n_ff.next_multiple_of(256));
+        // Every expert has at most one group that is not full.
+        let n_tasks = slots.min(ne + slots / EXPERT_TOKENS);
+        let mut start = Instant::now();
+        let mut lap = |i: usize| {
+            if let Some(t) = times.as_deref_mut() {
+                let _ = (api.clFinish)(self.queue);
+                t[i] += start.elapsed().as_secs_f64() * 1000.0;
+                start = Instant::now();
+            }
+        };
+        let bpr = d.div_ceil(256);
+        let r = if b < 8 { k.route_one } else { k.route_many };
+        set_arg(api, r, 0, &e.router.mem);
+        set_arg(api, r, 1, &self.buf_x_norm.mem);
+        set_arg(api, r, 2, &bufs.logits.mem);
+        if b < 8 {
+            set_arg(api, r, 3, &(bpr as u32));
+            enqueue_2d(api, self.queue, r, ne * 32, b, 32, 1);
+        } else {
+            for (i, v) in [bpr, ne, 4096, b, 0, ne].into_iter().enumerate() {
+                set_arg(api, r, 3 + i as u32, &(v as u32));
+            }
+            let local = 16 * b.min(64).div_ceil(8);
+            enqueue_2d(api, self.queue, r, ne.div_ceil(64) * local, b.div_ceil(64), local, 1);
+        }
+        for (i, m) in [&bufs.logits, &bufs.chosen, &bufs.weights, &bufs.token_of, &bufs.slot_of, &bufs.tasks].into_iter().enumerate() {
+            set_arg(api, k.select, i as u32, &m.mem);
+        }
+        for (i, v) in [ne, nu, usize::from(p.norm_topk), usize::from(p.gating == MoeGating::Sigmoid), usize::from(b == 1)].into_iter().enumerate() {
+            set_arg(api, k.select, 6 + i as u32, &(v as u32));
+        }
+        set_arg(api, k.select, 11, &p.scale);
+        enqueue_1d(api, self.queue, k.select, b * 64, 64);
+        if b > 1 {
+            for (i, m) in [&bufs.chosen, &bufs.token_of, &bufs.slot_of, &bufs.tasks].into_iter().enumerate() {
+                set_arg(api, k.group, i as u32, &m.mem);
+            }
+            for (i, v) in [ne, nu, slots, n_tasks].into_iter().enumerate() {
+                set_arg(api, k.group, 4 + i as u32, &(v as u32));
+            }
+            let _ = (api.clSetKernelArg)(k.group, 8, slots, ptr::null());
+            enqueue_1d(api, self.queue, k.group, 128, 128);
+        }
+        lap(0);
+
+        let run = |x: &GpuBuf, inputs: usize, tokens: &GpuBuf, jobs: &[(&GpuMatrix, &GpuBuf, usize)]| {
+            let size = usize::from(b > 1);
+            let whole = |m: &GpuMatrix| self.kernels.dot.as_ref().map(|d| (d, d.expert[m.kind.index()][size])).filter(|k| !k.1.is_null());
+            if let Some((dot, _)) = jobs.iter().find_map(|j| whole(j.0)) {
+                enqueue_quant(api, self.queue, dot, x, &self.buf_quant, jobs[0].0.bpr, inputs);
+            }
+            for &(mat, out, stride) in jobs {
+                match whole(mat) {
+                    Some((_, k)) => enqueue_expert_dot(api, self.queue, k, mat, &self.buf_quant, out, stride, tokens, &bufs.tasks, n_tasks, b),
+                    None => enqueue_expert_float(api, self.queue, k, mat, x, out, stride, tokens, &bufs.tasks, n_tasks, b),
+                }
+            }
+        };
+        let [gate, up, down] = &e.mats;
+        run(&self.buf_x_norm, b, &bufs.token_of, &[(gate, &self.buf_gate, ff_pad), (up, &self.buf_up, ff_pad)]);
+        let km = self.kernels.act_mul;
+        set_arg(api, km, 0, &self.buf_gate.mem);
+        set_arg(api, km, 1, &self.buf_up.mem);
+        for (i, v) in [p.n_ff, ff_pad, slots * ff_pad, 0].into_iter().enumerate() {
+            set_arg(api, km, 2 + i as u32, &(v as u32));
+        }
+        enqueue_1d(api, self.queue, km, slots * ff_pad, 128);
+        lap(1);
+        run(&self.buf_gate, slots, &bufs.same, &[(down, &bufs.y, d)]);
+        lap(2);
+        for (i, m) in [&bufs.y, &bufs.weights, &bufs.slot_of, &self.buf_x].into_iter().enumerate() {
+            set_arg(api, k.sum, i as u32, &m.mem);
+        }
+        set_arg(api, k.sum, 4, &(d as u32));
+        set_arg(api, k.sum, 5, &(nu as u32));
+        enqueue_2d(api, self.queue, k.sum, d.next_multiple_of(64), b, 64, 1);
+        lap(3);
+    }
+
+    /// The same by the processor. `false`: the card has stopped.
+    fn run_host_experts(&self, moe: &MoeFfn, b: usize, pool: &SubCorePool) -> bool {
+        let (Some((_, bufs)), Some(k)) = (&self.moe, &self.kernels.moe) else { unreachable!("experts without their kernels") };
+        let d = self.cfg.hidden_size;
+        let d_pad = d.next_multiple_of(256);
+        let mut guard = self.host_scratch.borrow_mut();
+        let (scratch, out) = &mut *guard;
+        scratch.ensure_input(b, d_pad);
+        if !self.read([(self.buf_x_norm.mem, 0)], [&mut scratch.xn[..b * d_pad]]) {
+            return false;
+        }
+        if d != d_pad {
+            (1..b).for_each(|i| scratch.xn.copy_within(i * d_pad..i * d_pad + d, i * d));
+        }
+        if out.len() < b * d {
+            out.resize(b * d, 0.0);
+        }
+        // SAFETY: `out` holds `b` rows of `d`. Only Gemma 4 reads the hidden states before the norm, and it does not run here.
+        unsafe { moe.forward(b, &[], scratch, out.as_mut_ptr(), d, pool) };
+        self.write(bufs.y.mem, &out[..b * d]);
+        // SAFETY: both buffers hold `b * d` numbers.
+        unsafe {
+            set_arg(&self.api, k.add, 0, &bufs.y.mem);
+            set_arg(&self.api, k.add, 1, &self.buf_x.mem);
+            enqueue_1d(&self.api, self.queue, k.add, b * d, 32);
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1961,6 +2306,64 @@ unsafe fn enqueue_dot(
     enqueue_2d(api, queue, k, mat.rows.div_ceil(64) * 2 * toks, b.div_ceil(toks), 2 * toks, 1);
 }
 
+/// `enqueue_dot` with a kernel of `DotKernels::expert`: every task takes the tokens of one expert.
+#[allow(clippy::too_many_arguments)]
+unsafe fn enqueue_expert_dot(
+    api: &OpenClApi,
+    queue: ClCommandQueue,
+    k: ClKernel,
+    mat: &GpuMatrix,
+    quant: &[GpuBuf; 3],
+    out: &GpuBuf,
+    out_stride: usize,
+    tokens: &GpuBuf,
+    tasks: &GpuBuf,
+    n_tasks: usize,
+    b: usize,
+) {
+    set_arg(api, k, 0, &mat.buf.mem);
+    for (i, q) in quant.iter().enumerate() {
+        set_arg(api, k, 1 + i as u32, &q.mem);
+    }
+    set_arg(api, k, 4, &out.mem);
+    for (i, v) in [mat.bpr, mat.rows, mat.tile_stride, 0, 0, out_stride].into_iter().enumerate() {
+        set_arg(api, k, 5 + i as u32, &(v as u32));
+    }
+    set_arg(api, k, 11, &tokens.mem);
+    set_arg(api, k, 12, &tasks.mem);
+    let rows = if b == 1 { mat.rows.div_ceil(4) } else { mat.rows.div_ceil(64) };
+    enqueue_2d(api, queue, k, rows * 32, n_tasks, 32, 1);
+}
+
+/// `enqueue_matmul` for tokens grouped by expert.
+#[allow(clippy::too_many_arguments)]
+unsafe fn enqueue_expert_float(
+    api: &OpenClApi,
+    queue: ClCommandQueue,
+    kernels: &MoeKernels,
+    mat: &GpuMatrix,
+    x: &GpuBuf,
+    out: &GpuBuf,
+    out_stride: usize,
+    tokens: &GpuBuf,
+    tasks: &GpuBuf,
+    n_tasks: usize,
+    b: usize,
+) {
+    let k = kernels.gemm[mat.kind.index()];
+    for (i, m) in [&mat.buf, x, out].into_iter().enumerate() {
+        set_arg(api, k, i as u32, &m.mem);
+    }
+    for (i, v) in [mat.bpr, mat.rows, mat.tile_stride, 0, 0, out_stride].into_iter().enumerate() {
+        set_arg(api, k, 3 + i as u32, &(v as u32));
+    }
+    set_arg(api, k, 9, &tokens.mem);
+    set_arg(api, k, 10, &tasks.mem);
+    // 16 threads for every 8 tokens.
+    let local = 16 * b.min(EXPERT_TOKENS).div_ceil(8);
+    enqueue_2d(api, queue, k, mat.rows.div_ceil(64) * local, n_tasks, local, 1);
+}
+
 #[inline]
 unsafe fn enqueue_1d(api: &OpenClApi, q: ClCommandQueue, k: ClKernel, global: usize, local: usize) {
     if api.stopped() {
@@ -2088,164 +2491,46 @@ fn alloc_copy_f32(
     alloc_copy_bytes(api, ctx, bytes, used)
 }
 
-fn upload_tiled_matrix(
-    api: &OpenClApi,
-    ctx: ClContext,
-    mat: &TiledMatrix,
-    used: &mut usize,
-) -> Result<GpuMatrix, String> {
-    match mat {
-        TiledMatrix::Q4 {
-            rows,
-            blocks_per_row,
-            data,
-            ..
-        } => {
-            let tiles: Vec<Tile4x256Q4> = tiles_from_bytes::<Tile4x256Q4>(data).iter().map(Tile4x256Q4::for_gpu).collect();
-            // SAFETY: the tile is plain bytes without padding.
-            let bytes = unsafe { std::slice::from_raw_parts(tiles.as_ptr() as *const u8, std::mem::size_of_val(&tiles[..])) };
-            let buf = alloc_copy_bytes(api, ctx, bytes, used)?;
-            Ok(GpuMatrix {
-                kind: GpuMatKind::Q4,
-                rows: *rows,
-                bpr: *blocks_per_row,
-                tile_stride: std::mem::size_of::<Tile4x256Q4>(),
-                buf,
-            })
-        }
-        TiledMatrix::Q4_0 {
-            rows,
-            blocks_per_row,
-            data,
-            ..
-        } => {
-            let buf = alloc_copy_bytes(api, ctx, data.as_slice(), used)?;
-            Ok(GpuMatrix {
-                kind: GpuMatKind::Q4_0,
-                rows: *rows,
-                bpr: *blocks_per_row,
-                tile_stride: std::mem::size_of::<Tile4x256Q4_0>(),
-                buf,
-            })
-        }
-        TiledMatrix::Q4_1 {
-            rows,
-            blocks_per_row,
-            data,
-            ..
-        } => {
-            let buf = alloc_copy_bytes(api, ctx, data.as_slice(), used)?;
-            Ok(GpuMatrix {
-                kind: GpuMatKind::Q4_1,
-                rows: *rows,
-                bpr: *blocks_per_row,
-                tile_stride: std::mem::size_of::<Tile4x256Q4_1>(),
-                buf,
-            })
-        }
-        TiledMatrix::Q5_0 {
-            rows,
-            blocks_per_row,
-            data,
-            ..
-        } => {
-            let buf = alloc_copy_bytes(api, ctx, data.as_slice(), used)?;
-            Ok(GpuMatrix {
-                kind: GpuMatKind::Q5_0,
-                rows: *rows,
-                bpr: *blocks_per_row,
-                tile_stride: std::mem::size_of::<Tile4x256Q5_0>(),
-                buf,
-            })
-        }
-        TiledMatrix::Q5K {
-            rows,
-            blocks_per_row,
-            data,
-            ..
-        } => {
-            let tiles: Vec<Tile4x256Q5K> = tiles_from_bytes::<Tile4x256Q5K>(data).iter().map(Tile4x256Q5K::for_gpu).collect();
-            // SAFETY: the tile is plain bytes without padding.
-            let bytes = unsafe { std::slice::from_raw_parts(tiles.as_ptr() as *const u8, std::mem::size_of_val(&tiles[..])) };
-            let buf = alloc_copy_bytes(api, ctx, bytes, used)?;
-            Ok(GpuMatrix {
-                kind: GpuMatKind::Q5K,
-                rows: *rows,
-                bpr: *blocks_per_row,
-                tile_stride: std::mem::size_of::<Tile4x256Q5K>(),
-                buf,
-            })
-        }
-        TiledMatrix::I2S {
-            rows,
-            blocks_per_row,
-            scale,
-            data,
-            ..
-        } => {
-            let buf = alloc_copy_bytes(api, ctx, data.as_slice(), used)?;
-            Ok(GpuMatrix {
-                kind: GpuMatKind::I2S { scale: *scale },
-                rows: *rows,
-                bpr: *blocks_per_row,
-                tile_stride: std::mem::size_of::<Tile4x256I2S>(),
-                buf,
-            })
-        }
-        TiledMatrix::Q6 {
-            rows,
-            blocks_per_row,
-            data,
-            ..
-        } => {
-            let tiles: Vec<Tile4x256Q6> = tiles_from_bytes::<Tile4x256Q6>(data).iter().map(Tile4x256Q6::for_gpu).collect();
-            // SAFETY: the tile is plain bytes without padding.
-            let bytes = unsafe { std::slice::from_raw_parts(tiles.as_ptr() as *const u8, std::mem::size_of_val(&tiles[..])) };
-            let buf = alloc_copy_bytes(api, ctx, bytes, used)?;
-            Ok(GpuMatrix {
-                kind: GpuMatKind::Q6,
-                rows: *rows,
-                bpr: *blocks_per_row,
-                tile_stride: std::mem::size_of::<Tile4x256Q6>(),
-                buf,
-            })
-        }
-        TiledMatrix::Q8 {
-            rows,
-            blocks_per_row,
-            data,
-            ..
-        } => {
-            let buf = alloc_copy_bytes(api, ctx, data.as_slice(), used)?;
-            Ok(GpuMatrix {
-                kind: GpuMatKind::Q8,
-                rows: *rows,
-                bpr: *blocks_per_row,
-                tile_stride: std::mem::size_of::<Tile4x256Q8>(),
-                buf,
-            })
-        }
-        TiledMatrix::Q3 { .. } => Err("Q3 tiles are not supported on GPU".to_string()),
-        TiledMatrix::Q8_0 { .. } => Err("Q8_0 tiles are not supported on GPU yet".to_string()),
-        TiledMatrix::Q5_1 { .. }
-        | TiledMatrix::Q3K { .. }
-        | TiledMatrix::Q2K { .. }
-        | TiledMatrix::IQ4XS { .. }
-        | TiledMatrix::IQ3XXS { .. }
-        | TiledMatrix::IQ3S { .. }
-        | TiledMatrix::IQ2XXS { .. }
-        | TiledMatrix::IQ2XS { .. }
-        | TiledMatrix::IQ2S { .. }
-        | TiledMatrix::IQ2U { .. }
-        | TiledMatrix::IQ1S { .. }
-        | TiledMatrix::IQ1M { .. }
-        | TiledMatrix::IQ1U { .. }
-        | TiledMatrix::IQ3XXSU { .. }
-        | TiledMatrix::IQ3SU { .. }
-        | TiledMatrix::IQ4NL { .. } => {
-            Err("Q3_K/Q2_K/IQ4_XS/IQ3/IQ2/IQ1 tiles are not supported on GPU yet".to_string())
-        }
+/// Bytes of tiles after `f`.
+fn changed_tiles<T: TileFormat + Copy>(data: &AlignedBytes, f: impl Fn(&T) -> T) -> Vec<u8> {
+    let n = std::mem::size_of::<T>();
+    let mut out = Vec::with_capacity(data.len());
+    for t in tiles_from_bytes::<T>(data) {
+        let t = f(t);
+        // SAFETY: a tile is plain bytes without padding.
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(&t as *const T as *const u8, n) });
     }
+    out
+}
+
+/// The format of `mat` on the card, the size of a tile, and the tiles in the order of the kernels.
+fn tiles_for_gpu(mat: &TiledMatrix) -> Result<(GpuMatKind, usize, Cow<'_, [u8]>), String> {
+    Ok(match mat {
+        TiledMatrix::Q4 { data, .. } => {
+            (GpuMatKind::Q4, std::mem::size_of::<Tile4x256Q4>(), changed_tiles(data, Tile4x256Q4::for_gpu).into())
+        }
+        TiledMatrix::Q5K { data, .. } => {
+            (GpuMatKind::Q5K, std::mem::size_of::<Tile4x256Q5K>(), changed_tiles(data, Tile4x256Q5K::for_gpu).into())
+        }
+        TiledMatrix::Q6 { data, .. } => {
+            (GpuMatKind::Q6, std::mem::size_of::<Tile4x256Q6>(), changed_tiles(data, Tile4x256Q6::for_gpu).into())
+        }
+        TiledMatrix::Q4_0 { data, .. } => (GpuMatKind::Q4_0, std::mem::size_of::<Tile4x256Q4_0>(), data.as_slice().into()),
+        TiledMatrix::Q4_1 { data, .. } => (GpuMatKind::Q4_1, std::mem::size_of::<Tile4x256Q4_1>(), data.as_slice().into()),
+        TiledMatrix::Q5_0 { data, .. } => (GpuMatKind::Q5_0, std::mem::size_of::<Tile4x256Q5_0>(), data.as_slice().into()),
+        TiledMatrix::I2S { scale, data, .. } => {
+            (GpuMatKind::I2S { scale: *scale }, std::mem::size_of::<Tile4x256I2S>(), data.as_slice().into())
+        }
+        TiledMatrix::Q8 { data, .. } => (GpuMatKind::Q8, std::mem::size_of::<Tile4x256Q8>(), data.as_slice().into()),
+        TiledMatrix::Q8_0 { .. } => return Err("Q8_0 tiles are not supported on GPU yet".to_string()),
+        _ => return Err("Q5_1/Q3_K/Q2_K/IQ4/IQ3/IQ2/IQ1 tiles are not supported on GPU yet".to_string()),
+    })
+}
+
+fn upload_tiled_matrix(api: &OpenClApi, ctx: ClContext, mat: &TiledMatrix, used: &mut usize) -> Result<GpuMatrix, String> {
+    let (kind, tile_stride, bytes) = tiles_for_gpu(mat)?;
+    let buf = alloc_copy_bytes(api, ctx, &bytes, used)?;
+    Ok(GpuMatrix { kind, rows: mat.rows(), bpr: mat.cols().div_ceil(256), tile_stride, buf })
 }
 
 unsafe fn build_program(api: &OpenClApi, ctx: ClContext, dev: ClDeviceId, src: &str, opts: &str) -> Result<ClProgram, String> {
@@ -2270,20 +2555,25 @@ unsafe fn build_program(api: &OpenClApi, ctx: ClContext, dev: ClDeviceId, src: &
 
 /// `None` on cards of other makers and on NVIDIA cards older than the instruction (sm_61): there the program does not
 /// build and the float kernels do the work. `BEEBIT_GPU_FLOAT=1` turns them off by hand.
-unsafe fn dot_kernels(api: &OpenClApi, ctx: ClContext, dev: ClDeviceId) -> Option<DotKernels> {
+unsafe fn dot_kernels(api: &OpenClApi, ctx: ClContext, dev: ClDeviceId, moe: bool) -> Option<DotKernels> {
     if !query_device_string(api, dev, CL_DEVICE_VENDOR).contains("NVIDIA") || std::env::var_os("BEEBIT_GPU_FLOAT").is_some() {
         return None;
     }
     let mut src = String::from(DOT_HELPERS);
     for (_, name, groups, min, scale, body) in DOT_FORMATS {
         let fill = |s: &str| s.replace("$NAME", name).replace("$G", groups).replace("$MIN", min).replace("$SC", scale);
-        src.push_str(&fill(&DOT_SRC.replace("$BODY", body)));
+        src.push_str(&fill(body));
+        src.push_str(&fill(&all_tokens(DOT_SRC)));
         for toks in DOT_TOKENS {
-            src.push_str(&fill(&DOT_MANY_SRC.replace("$TOKS", &toks.to_string())));
+            src.push_str(&fill(&all_tokens(DOT_MANY_SRC).replace("$TOKS", &toks.to_string())));
+        }
+        if moe {
+            src.push_str(&fill(&by_expert(DOT_SRC)));
+            src.push_str(&fill(&by_expert(DOT_MANY_SRC).replace("$TOKS", &EXPERT_TOKENS.to_string())));
         }
     }
     let program = build_program(api, ctx, dev, &src, "-cl-fast-relaxed-math").ok()?;
-    let mut kernels = DotKernels { program, quant: ptr::null_mut(), gemv: [ptr::null_mut(); 8], gemm: [[ptr::null_mut(); 2]; 8] };
+    let mut kernels = DotKernels { program, quant: ptr::null_mut(), gemv: [ptr::null_mut(); 8], gemm: [[ptr::null_mut(); 2]; 8], expert: [[ptr::null_mut(); 2]; 8] };
     let make = |name: &str| {
         let mut err: ClInt = 0;
         let name = CString::new(name).unwrap();
@@ -2293,6 +2583,9 @@ unsafe fn dot_kernels(api: &OpenClApi, ctx: ClContext, dev: ClDeviceId) -> Optio
     for (kind, name, ..) in DOT_FORMATS {
         kernels.gemv[kind] = make(&format!("dotv_{name}"));
         kernels.gemm[kind] = DOT_TOKENS.map(|toks| make(&format!("dot{toks}_{name}")));
+        if moe {
+            kernels.expert[kind] = [make(&format!("dotv_x_{name}")), make(&format!("dot{EXPERT_TOKENS}_x_{name}"))];
+        }
     }
     Some(kernels)
 }
@@ -2302,6 +2595,7 @@ unsafe fn init_opencl_context(
     dev: ClDeviceId,
     head_dim: usize,
     gqa: usize,
+    moe: bool,
 ) -> Result<(ClContext, ClCommandQueue, ClProgram, GpuKernels), String> {
     let mut err: ClInt = 0;
     let ctx = (api.clCreateContext)(ptr::null(), 1, &dev, ptr::null(), ptr::null_mut(), &mut err);
@@ -2320,7 +2614,7 @@ unsafe fn init_opencl_context(
     let keys = if gqa > 4 { 16 } else { 32 };
     let one_local = keys * gqa * (head_dim + 4) + 8 * head_dim + 8;
     let one = head_dim > 0 && head_dim % 32 == 0 && head_dim <= 256 && one_local as u64 <= local_mem;
-    let src = kernel_source(attn_nq > 0, one);
+    let src = kernel_source(attn_nq > 0, one, moe);
     let opts = format!("-cl-fast-relaxed-math -DHD={head_dim} -DNQ={attn_nq} -DGQ={gqa}");
     let program = match build_program(api, ctx, dev, &src, &opts) {
         Ok(p) => p,
@@ -2346,8 +2640,27 @@ unsafe fn init_opencl_context(
         gemv[i] = make_k(&format!("gemv_tile4_{name}"))?;
         gemm[i] = make_k(&format!("gemm_{name}"))?;
     }
+    let moe_kernels = if moe {
+        let mut gemm = [ptr::null_mut(); 8];
+        for (k, (name, ..)) in gemm.iter_mut().zip(GPU_FORMATS) {
+            // No file has experts of three values.
+            *k = if name == "i2s" { ptr::null_mut() } else { make_k(&format!("gemm_x_{name}"))? };
+        }
+        Some(MoeKernels {
+            route_one: make_k("moe_route")?,
+            route_many: make_k("gemm_f32")?,
+            select: make_k("moe_select")?,
+            group: make_k("moe_group")?,
+            sum: make_k("moe_sum")?,
+            add: make_k("add_into")?,
+            gemm,
+        })
+    } else {
+        None
+    };
     let kernels = GpuKernels {
-        dot: dot_kernels(api, ctx, dev),
+        dot: dot_kernels(api, ctx, dev, moe),
+        moe: moe_kernels,
         rmsnorm: make_k("rmsnorm_batch")?,
         gemv,
         gemm,
@@ -2412,13 +2725,22 @@ fn attn_group_queries(head_dim: usize, gqa: usize, local_mem: usize) -> usize {
 }
 
 /// Full text of the program: the fixed kernels, one batch kernel for each weight format, batch attention.
-fn kernel_source(with_attn: bool, with_one: bool) -> String {
+fn kernel_source(with_attn: bool, with_one: bool, moe: bool) -> String {
     let mut src = String::from(OPENCL_KERNEL_SRC);
     src.push_str(GEMM_HELPERS);
-    for (name, arg, body) in GPU_FORMATS {
+    let router = moe.then_some(("f32", "uint stride", ROUTER_FORMAT));
+    for (name, arg, body) in GPU_FORMATS.into_iter().chain(router) {
         let stride = if name == "i2s" { "256u" } else { "stride" };
         let pass = if name == "i2s" { "scale" } else { "0.0f" };
-        src.push_str(&GEMM_SRC.replace("$NAME", name).replace("$ARG", arg).replace("$STRIDE", stride).replace("$PASS", pass).replace("$BODY", body));
+        let fill = |s: &str| s.replace("$NAME", name).replace("$ARG", arg).replace("$STRIDE", stride).replace("$PASS", pass);
+        src.push_str(&fill(&GEMM_WEIGHT.replace("$BODY", body)));
+        src.push_str(&fill(&all_tokens(GEMM_SRC)));
+        if moe && !matches!(name, "i2s" | "f32") {
+            src.push_str(&fill(&by_expert(GEMM_SRC)));
+        }
+    }
+    if moe {
+        src.push_str(&MOE_SRC.replace("$PER", &EXPERT_TOKENS.to_string()));
     }
     if with_one {
         src.push_str(ATTN_ONE_SRC);
@@ -2428,6 +2750,208 @@ fn kernel_source(with_attn: bool, with_one: bool) -> String {
     }
     src
 }
+
+/// The matrix kernels exist twice: for a batch in its order, and for tokens grouped by expert. In the second kind a group
+/// takes one task (`MoeBufs::tasks`), and the inputs of slot `i` are those of token `token_of[i]`.
+fn all_tokens(src: &str) -> String {
+    let src = ["$X", "$MORE", "$TASK_ONE", "$TASK"].into_iter().fold(src.to_string(), |s, w| s.replace(w, ""));
+    format!("\n#undef TOK_AT\n#define TOK_AT(i) (i)\n{src}")
+}
+
+fn by_expert(src: &str) -> String {
+    let src = src
+        .replace("$X", "x_")
+        .replace("$MORE", ",\n    const __global uint* token_of,\n    const __global uint* tasks")
+        .replace("$TASK_ONE", r#"
+    const __global uint* task = tasks + get_group_id(1) * 3u;
+    uint from = token_of[task[1]] * bpr;
+    tiles += (ulong)(task[0] * (rows >> 2) * bpr) * (ulong)stride;
+    xq += from * 16u;
+    xs += from;
+    sums += from * 8u;
+    out += task[1] * out_stride;"#)
+        .replace("$TASK", r#"
+    const __global uint* task = tasks + get_group_id(1) * 3u;
+    if (task[2] == 0u) return;
+    tok0 = task[1];
+    b_cnt = tok0 + task[2];
+    tiles += (ulong)(task[0] * (rows >> 2) * bpr) * (ulong)stride;"#);
+    format!("\n#undef TOK_AT\n#define TOK_AT(i) token_of[i]\n{src}")
+}
+
+/// Router weights: `f32` in tiles of 4 rows x 256.
+const ROUTER_FORMAT: &str = "\n    return vload4(0, (const __global float*)t + r * 256u + s * 32u + w * 4u);";
+
+/// The steps of a mixture-of-experts layer around its matrices.
+const MOE_SRC: &str = r#"
+// Scores of the experts for a few tokens: one group for an expert and a token.
+__kernel void moe_route(const __global float4* w, const __global float4* x, __global float* out, uint bpr) {
+    uint lid = get_local_id(0), e = get_group_id(0), tok = get_group_id(1);
+    __local float red[32];
+    w += (e >> 2) * bpr * 256u + (e & 3u) * 64u;
+    x += tok * bpr * 64u;
+    float4 acc = (float4)0.0f;
+    for (uint b = 0; b < bpr; ++b) {
+        acc = fma(w[b * 256u + lid], x[b * 64u + lid], acc);
+        acc = fma(w[b * 256u + lid + 32u], x[b * 64u + lid + 32u], acc);
+    }
+    red[lid] = (acc.s0 + acc.s1) + (acc.s2 + acc.s3);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid == 0u) {
+        float v = 0.0f;
+        for (uint i = 0; i < 32u; ++i) v += red[i];
+        out[tok * get_num_groups(0) + e] = v;
+    }
+}
+
+// The best experts of a token and their weights, one group for a token. A single token needs no sorting by expert, so
+// its tasks are written here.
+__kernel void moe_select(
+    const __global float* logits,
+    __global uint* chosen,
+    __global float* weights,
+    __global uint* token_of,
+    __global uint* slot_of,
+    __global uint* tasks,
+    uint ne,
+    uint k,
+    uint renorm,
+    uint sigmoid,
+    uint single,
+    float scale
+) {
+    uint lid = get_local_id(0), tok = get_group_id(0);
+    __local float p[256];
+    __local float lv[64];
+    __local uint li[64];
+    float best[16];
+    logits += tok * ne;
+    float top = -3.4e38f;
+    for (uint e = lid; e < ne; e += 64u) {
+        float v = logits[e];
+        p[e] = v;
+        top = fmax(top, v);
+    }
+    lv[lid] = top;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint i = 0; i < 64u; ++i) top = fmax(top, lv[i]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float sum = 0.0f;
+    for (uint e = lid; e < ne; e += 64u) {
+        p[e] = (sigmoid != 0u) ? 1.0f / (1.0f + exp(-p[e])) : exp(p[e] - top);
+        sum += p[e];
+    }
+    lv[lid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    sum = 0.0f;
+    for (uint i = 0; i < 64u; ++i) sum += lv[i];
+    float inv = (sigmoid != 0u) ? 1.0f : 1.0f / sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float got = 0.0f;
+    for (uint j = 0; j < k; ++j) {
+        float v = -1.0f;
+        uint id = 0xFFFFu;
+        for (uint e = lid; e < ne; e += 64u) if (p[e] > v) { v = p[e]; id = e; }
+        lv[lid] = v;
+        li[lid] = id;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        v = lv[0];
+        id = li[0];
+        for (uint i = 1; i < 64u; ++i) if (lv[i] > v || (lv[i] == v && li[i] < id)) { v = lv[i]; id = li[i]; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if ((id & 63u) == lid) p[id] = -2.0f;
+        best[j] = v * inv;
+        got += v * inv;
+        if (lid == 0u) {
+            chosen[tok * k + j] = id;
+            if (single != 0u) {
+                token_of[j] = 0u;
+                slot_of[j] = j;
+                tasks[j * 3u] = id;
+                tasks[j * 3u + 1u] = j;
+                tasks[j * 3u + 2u] = 1u;
+            }
+        }
+    }
+    if (lid == 0u) {
+        float f = (renorm != 0u) ? scale / fmax(got, 6.1035156e-5f) : scale;
+        for (uint j = 0; j < k; ++j) weights[tok * k + j] = best[j] * f;
+    }
+}
+
+// Sorts the slots by expert, tokens in their order, and cuts them into tasks. One group.
+__kernel void moe_group(
+    const __global uint* chosen,
+    __global uint* token_of,
+    __global uint* slot_of,
+    __global uint* tasks,
+    uint ne,
+    uint k,
+    uint slots,
+    uint max_tasks,
+    __local uchar* ex
+) {
+    uint lid = get_local_id(0);
+    __local uint cnt[256];
+    __local uint first[256];
+    __local uint task0[257];
+    for (uint s = lid; s < slots; s += 128u) ex[s] = (uchar)chosen[s];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint e = lid; e < ne; e += 128u) {
+        uint c = 0u;
+        for (uint s = 0; s < slots; ++s) c += (ex[s] == (uchar)e) ? 1u : 0u;
+        cnt[e] = c;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid == 0u) {
+        uint at = 0u, t = 0u;
+        for (uint e = 0; e < ne; ++e) {
+            first[e] = at;
+            task0[e] = t;
+            at += cnt[e];
+            t += (cnt[e] + $PERu - 1u) / $PERu;
+        }
+        task0[ne] = t;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint e = lid; e < ne; e += 128u) {
+        uint at = first[e], c = cnt[e];
+        if (c == 0u) continue;
+        for (uint s = 0; s < slots; ++s) if (ex[s] == (uchar)e) {
+            token_of[at] = s / k;
+            slot_of[s] = at++;
+        }
+        for (uint i = 0; i * $PERu < c; ++i) {
+            __global uint* t = tasks + (task0[e] + i) * 3u;
+            t[0] = e;
+            t[1] = first[e] + i * $PERu;
+            t[2] = min(c - i * $PERu, $PERu);
+        }
+    }
+    for (uint t = lid; t < max_tasks; t += 128u) if (t >= task0[ne]) tasks[t * 3u + 2u] = 0u;
+}
+
+// The results of a token's experts times their weights, added to the hidden state.
+__kernel void moe_sum(
+    const __global float* y,
+    const __global float* weights,
+    const __global uint* slot_of,
+    __global float* x,
+    uint d,
+    uint k
+) {
+    uint i = get_global_id(0), tok = get_global_id(1);
+    if (i >= d) return;
+    float acc = 0.0f;
+    for (uint j = 0; j < k; ++j) acc = fma(weights[tok * k + j], y[slot_of[tok * k + j] * d + i], acc);
+    x[tok * d + i] += acc;
+}
+
+__kernel void add_into(const __global float* y, __global float* x) {
+    uint i = get_global_id(0);
+    x[i] += y[i];
+}
+"#;
 
 const GEMM_HELPERS: &str = r#"
 #define WORD(base) (((const __global uint*)(t + (base) + (s >> 1) * 128u + r * 32u))[w])
@@ -2444,12 +2968,15 @@ inline float4 bit4(uint v, uint s) {
 #define BIT4(base) bit4(((const __global uint*)(t + (base) + r * 32u))[w], s)
 "#;
 
+const GEMM_WEIGHT: &str = r#"
+inline float4 wt_$NAME(const __global uchar* t, uint r, uint s, uint w, float scale) {$BODY
+}
+"#;
+
 /// Weights (64 rows) times inputs (up to 64 tokens). Both are opened into local memory, 32 columns at a time, so a weight
 /// is opened once for all tokens. Every thread sums 4 rows x 8 tokens.
 const GEMM_SRC: &str = r#"
-inline float4 wt_$NAME(const __global uchar* t, uint r, uint s, uint w, float scale) {$BODY
-}
-__kernel void gemm_$NAME(
+__kernel void gemm_$X$NAME(
     const __global uchar* tiles,
     const __global float* x,
     __global float* out,
@@ -2458,10 +2985,10 @@ __kernel void gemm_$NAME(
     $ARG,
     uint b_cnt,
     uint add_res,
-    uint out_stride
+    uint out_stride$MORE
 ) {
     uint lid = get_local_id(0), threads = get_local_size(0);
-    uint row0 = get_group_id(0) * 64u, tok0 = get_group_id(1) * 64u;
+    uint row0 = get_group_id(0) * 64u, tok0 = get_group_id(1) * 64u;$TASK
     uint rt = lid & 15u, ct = lid >> 4, toks = (threads >> 4) * 8u, cols = bpr * 256u;
     __local float4 la[32 * 16];
     __local float8 lb[32 * 8];
@@ -2482,7 +3009,7 @@ __kernel void gemm_$NAME(
         for (uint id = lid; id < toks * 8u; id += threads) {
             uint i = id >> 3, w = id & 7u;
             float4 v = (float4)0.0f;
-            if (tok0 + i < b_cnt) v = vload4(0, x + (tok0 + i) * cols + b * 256u + s * 32u + w * 4u);
+            if (tok0 + i < b_cnt) v = vload4(0, x + TOK_AT(tok0 + i) * cols + b * 256u + s * 32u + w * 4u);
             o[(w * 4u) * 64u + i] = v.s0;
             o[(w * 4u + 1u) * 64u + i] = v.s1;
             o[(w * 4u + 2u) * 64u + i] = v.s2;
@@ -2847,9 +3374,9 @@ __kernel void quant8(const __global float* x, __global char* xq, __global float*
 "#;
 
 /// One token in whole numbers, as the CPU does it: inputs in 8 bits, four products in one instruction.
-const DOT_SRC: &str = r#"$BODY
+const DOT_SRC: &str = r#"
 // One token. 8 threads share a row, each takes 32 of every 256 columns.
-__kernel void dotv_$NAME(
+__kernel void dotv_$X$NAME(
     const __global uchar* tiles,
     const __global uint4* xq,
     const __global float* xs,
@@ -2860,10 +3387,10 @@ __kernel void dotv_$NAME(
     uint stride,
     uint b_cnt,
     uint add_res,
-    uint out_stride
+    uint out_stride$MORE
 ) {
     uint lid = get_local_id(0), rg = get_group_id(0);
-    uint r = lid >> 3, s = lid & 7u, p = s >> 1, h = s & 1u, row = rg * 4u + r;
+    uint r = lid >> 3, s = lid & 7u, p = s >> 1, h = s & 1u, row = rg * 4u + r;$TASK_ONE
     __local float red[32];
     float acc = 0.0f;
     if (row < rows) {
@@ -2907,7 +3434,7 @@ const DOT_MANY_SRC: &str = r#"
 #define ASK(at, pair) \
     _Pragma("unroll") for (uint n = 0; n < RW; ++n) nw[n] = raw_$NAME(wt[n] + (at) * stride, wr[n] & 3u, pair, wh[n]); \
     _Pragma("unroll") for (uint n = 0; n < 2u; ++n) nx[n] = xp[n][(at) * 16u + (pair) * 4u];
-__kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void dot$TOKS_$NAME(
+__kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void dot$TOKS_$X$NAME(
     const __global uchar* tiles,
     const __global uint4* xq,
     const __global float* xs,
@@ -2918,11 +3445,12 @@ __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void dot$TOKS_$NAME(
     uint stride,
     uint b_cnt,
     uint add_res,
-    uint out_stride
+    uint out_stride$MORE
 ) {
-    uint lid = get_local_id(0), row0 = get_group_id(0) * 64u, tok0 = get_group_id(1) * TOKS;
+    uint lid = get_local_id(0), row0 = get_group_id(0) * 64u, tok0 = get_group_id(1) * TOKS;$TASK
     uint rt = lid & 15u, ct = lid >> 4;
     uint last_tile = (rows - 1u) >> 2, last_tok = b_cnt - 1u;
+    uint tu = TOK_AT(min(tok0 + (lid >> 1), last_tok)), tf = TOK_AT(min(tok0 + lid, last_tok));
     __local uint4 la[16 * 16];
     __local uint8 lb[16 * (TOKS / 8)];
     __local $SC lsc[8 * $G * 16];
@@ -2949,7 +3477,7 @@ __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void dot$TOKS_$NAME(
         uint id = lid + n * TH;
         xn[n] = id >> 2;
         xh[n] = id & 3u;
-        xp[n] = xq + min(tok0 + xn[n], last_tok) * bpr * 16u + xh[n];
+        xp[n] = xq + TOK_AT(min(tok0 + xn[n], last_tok)) * bpr * 16u + xh[n];
     }
     uint8 nw[RW];
     uint4 nx[2];
@@ -2965,7 +3493,7 @@ __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void dot$TOKS_$NAME(
         }
 #if $MIN
         uint2 mn[RS];
-        int4 u = *(const __global int4*)(sums + (min(tok0 + (lid >> 1), last_tok) * bpr + b) * 8u + (lid & 1u) * 4u);
+        int4 u = *(const __global int4*)(sums + (tu * bpr + b) * 8u + (lid & 1u) * 4u);
         #pragma unroll
         for (uint n = 0; n < RS; ++n) {
             uint id = min(lid + n * TH, 63u);
@@ -2979,7 +3507,7 @@ __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void dot$TOKS_$NAME(
             dm = t[1];
 #endif
         }
-        if (lid < TOKS) f = xs[min(tok0 + lid, last_tok) * bpr + b];
+        if (lid < TOKS) f = xs[tf * bpr + b];
         #pragma unroll
         for (uint n = 0; n < RS; ++n) {
             uint id = lid + n * TH;
@@ -4003,6 +4531,92 @@ mod tests {
         assert!(top > 0.0 && off <= top * within, "{what}: off by {off}, largest value {top}");
     }
 
+    /// Kind, bytes of a tile, bytes of scales at its start.
+    const FORMATS: [(GpuMatKind, usize, usize); 8] = [
+        (GpuMatKind::Q4, 592, 16),
+        (GpuMatKind::Q4_0, 576, 64),
+        (GpuMatKind::Q4_1, 640, 128),
+        (GpuMatKind::Q5_0, 704, 64),
+        (GpuMatKind::Q5K, 720, 16),
+        (GpuMatKind::I2S { scale: 0.7 }, 256, 0),
+        (GpuMatKind::Q6, 840, 8),
+        (GpuMatKind::Q8, 1096, 8),
+    ];
+
+    fn random_tiles(rng: &mut Rng, n: usize, stride: usize, scales: usize) -> Vec<u8> {
+        let mut tiles = Vec::new();
+        for _ in 0..n {
+            (0..scales / 2).for_each(|_| tiles.extend(rng.half()));
+            (scales..stride).for_each(|_| tiles.push((rng.next() >> 9) as u8));
+        }
+        tiles
+    }
+
+    /// On every card, the kernels that take tokens grouped by expert must give what each expert alone gives. The
+    /// steps around them are compared with the processor in `tests/moe_tests.rs`.
+    #[test]
+    fn experts_equal_one_by_one() {
+        let Some(api) = OpenClApi::load() else { return };
+        for dev in list_gpu_devices_with_api(&api) {
+            // SAFETY: every buffer is as large as the kernels need, and all are released with the context at exit.
+            unsafe {
+                expert_matrices(&api, dev.device_id, &dev.name);
+            }
+        }
+    }
+
+    unsafe fn expert_matrices(api: &OpenClApi, dev: ClDeviceId, name: &str) {
+        let (ctx, q, _, kernels) = init_opencl_context(api, dev, 64, 2, true).unwrap();
+        let moe = kernels.moe.as_ref().unwrap();
+        let (mut rng, mut used) = (Rng(11), 0usize);
+        let (rows, bpr, experts, tokens) = (148usize, 2usize, 3usize, 20usize);
+        let x: Vec<f32> = (0..tokens * bpr * 256).map(|i| if i % 256 == 9 { 127.0 } else { (rng.float() * 127.0).round() }).collect();
+        let xb = alloc_copy_f32(api, ctx, &x, &mut used).unwrap();
+        let ints = |v: &[u32], used: &mut usize| alloc_copy_bytes(api, ctx, &v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(), used).unwrap();
+        // Expert, first slot, slots. The last task is empty.
+        let tasks = [[2u32, 0, 5], [0, 5, 16], [1, 21, 1], [0, 0, 0]];
+        let token_of: Vec<u32> = (0..22).map(|_| rng.next() % tokens as u32).collect();
+        let (many_t, many_k) = (ints(&token_of, &mut used), ints(tasks.as_flattened(), &mut used));
+        let one = [[1u32, 0, 1], [2, 1, 1]];
+        let (one_t, one_k) = (ints(&[3, 7], &mut used), ints(one.as_flattened(), &mut used));
+        for (kind, stride, scales) in FORMATS.into_iter().filter(|f| !matches!(f.0, GpuMatKind::I2S { .. })) {
+            let per = rows / 4 * bpr;
+            let tiles = random_tiles(&mut rng, per * experts, stride, scales);
+            let mat = GpuMatrix { kind, rows, bpr, tile_stride: stride, buf: alloc_copy_bytes(api, ctx, &tiles, &mut used).unwrap() };
+            let alone: Vec<Vec<f32>> = tiles
+                .chunks(per * stride)
+                .map(|t| {
+                    let m = GpuMatrix { kind, rows, bpr, tile_stride: stride, buf: alloc_copy_bytes(api, ctx, t, &mut used).unwrap() };
+                    let out = alloc_rw(api, ctx, tokens * rows * 4, &mut used).unwrap();
+                    enqueue_matmul(api, q, &kernels, &m, &xb, &out, tokens, 0, rows);
+                    read(api, q, &out, tokens * rows)
+                })
+                .collect();
+            let dot = kernels.dot.as_ref().filter(|d| !d.expert[kind.index()][0].is_null());
+            for (b, tasks, tok, tb, kb) in [(tokens, &tasks[..], &token_of[..], &many_t, &many_k), (1, &one[..], &[3u32, 7][..], &one_t, &one_k)] {
+                for whole in [false, true] {
+                    let out = alloc_rw(api, ctx, 22 * 160 * 4, &mut used).unwrap();
+                    match dot {
+                        Some(d) if whole => {
+                            let quant = alloc_quant(api, ctx, tokens, bpr * 256, &mut used).unwrap();
+                            enqueue_quant(api, q, d, &xb, &quant, bpr, tokens);
+                            enqueue_expert_dot(api, q, d.expert[kind.index()][usize::from(b > 1)], &mat, &quant, &out, 160, tb, kb, tasks.len(), b);
+                        }
+                        _ => enqueue_expert_float(api, q, moe, &mat, &xb, &out, 160, tb, kb, tasks.len(), b),
+                    }
+                    let got = read(api, q, &out, 22 * 160);
+                    for t in tasks {
+                        for s in t[1]..t[1] + t[2] {
+                            let (s, token) = (s as usize, tok[s as usize] as usize);
+                            let want = &alone[t[0] as usize][token * rows..(token + 1) * rows];
+                            assert_near(want, &got[s * 160..s * 160 + rows], 2e-5, &format!("{name}, {}, {b} tokens, expert {}, slot {s}, whole {whole}", GPU_FORMATS[kind.index()].0, t[0]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// On every card of this computer, many tokens at once must give what one token at a time gives.
     #[test]
     fn many_tokens_equal_one_by_one() {
@@ -4015,28 +4629,15 @@ mod tests {
 
     unsafe fn matmul_and_attention(api: &OpenClApi, dev: ClDeviceId, name: &str) {
         let hd = 64usize;
-        let (ctx, q, _, kernels) = init_opencl_context(api, dev, hd, 2).unwrap();
-        println!("{name}: whole-number kernels {}", if kernels.dot.is_some() { "on" } else { "off" });
+        let (ctx, q, _, kernels) = init_opencl_context(api, dev, hd, 2, false).unwrap();
+        // An error in their text would only turn them off. NVIDIA cards before 2016 (sm_61) fail here for a good reason.
+        assert_eq!(kernels.dot.is_some(), name.contains("NVIDIA") || name.contains("Tesla"), "{name}: whole-number kernels");
         let (mut rng, mut used) = (Rng(7), 0usize);
         let (rows, bpr) = (150usize, 2usize);
         // Whole numbers with 127 in every block of 256: turning them into 8 bits loses nothing.
         let x: Vec<f32> = (0..70 * bpr * 256).map(|i| if i % 256 == 9 { 127.0 } else { (rng.float() * 127.0).round() }).collect();
-        // Kind, bytes of a tile, bytes of scales at its start.
-        for (kind, stride, scales) in [
-            (GpuMatKind::Q4, 592, 16),
-            (GpuMatKind::Q4_0, 576, 64),
-            (GpuMatKind::Q4_1, 640, 128),
-            (GpuMatKind::Q5_0, 704, 64),
-            (GpuMatKind::Q5K, 720, 16),
-            (GpuMatKind::I2S { scale: 0.7 }, 256, 0),
-            (GpuMatKind::Q6, 840, 8),
-            (GpuMatKind::Q8, 1096, 8),
-        ] {
-            let mut tiles = Vec::new();
-            for _ in 0..rows.div_ceil(4) * bpr {
-                (0..scales / 2).for_each(|_| tiles.extend(rng.half()));
-                (scales..stride).for_each(|_| tiles.push((rng.next() >> 9) as u8));
-            }
+        for (kind, stride, scales) in FORMATS {
+            let tiles = random_tiles(&mut rng, rows.div_ceil(4) * bpr, stride, scales);
             let mat = GpuMatrix { kind, rows, bpr, tile_stride: stride, buf: alloc_copy_bytes(api, ctx, &tiles, &mut used).unwrap() };
             let out = alloc_rw(api, ctx, 70 * 160 * 4, &mut used).unwrap();
             let one = alloc_rw(api, ctx, 160 * 4, &mut used).unwrap();

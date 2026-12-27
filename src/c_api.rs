@@ -281,7 +281,7 @@ pub unsafe extern "C" fn beebit_generate(
         }
         let mut sampler = Sampler::new(params);
         let head_strategy = LmHeadStrategy::SubspaceTopK(512);
-        let _burst = h.pool.burst_guard(!h.engine.is_full_gpu());
+        let _burst = h.pool.burst_guard(h.engine.processor_works());
 
         let mut history = prompt_ids.clone();
         let (mut next_tok, _) = h.engine.prefill_tokens_sampled(

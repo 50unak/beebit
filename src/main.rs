@@ -357,8 +357,12 @@ fn cmd_gpu() {
 fn format_backend_label(engine: &Engine) -> String {
     if let Some(ref gname) = engine.gpu_device_name {
         let head_tag = if engine.gpu_has_lm_head { "+Head" } else { "" };
+        let experts = match engine.expert_layers_on_card() {
+            (_, 0) => String::new(),
+            (card, all) => format!(", experts of {card}/{all}L there"),
+        };
         format!(
-            "GPU={} ({}/{}L{}, {:.1} MiB VRAM, {:.1} MiB CPU RAM)",
+            "GPU={} ({}/{}L{}{experts}, {:.1} MiB VRAM, {:.1} MiB CPU RAM)",
             gname,
             engine.gpu_layers,
             engine.cfg.num_layers,
@@ -1094,7 +1098,7 @@ fn run_generation_turn(
     let mut sampler = Sampler::new(sampling.clone());
     let mut logits_buf = Vec::new();
 
-    let use_cpu_burst = !engine.is_full_gpu() || draft_runner.is_some() || !is_greedy;
+    let use_cpu_burst = engine.processor_works() || draft_runner.is_some() || !is_greedy;
     let _burst = pool.burst_guard(use_cpu_burst);
     let (mut next_tok, _) = if is_greedy {
         engine.prefill_tokens_greedy(
@@ -1319,7 +1323,7 @@ fn cmd_bench(args: &[String]) {
         .map(|i| ((i * 131 + 17) % vmax) as u32)
         .collect();
 
-    let use_cpu_burst = !engine.is_full_gpu();
+    let use_cpu_burst = engine.processor_works();
     if use_cpu_burst {
         pool.enter_burst();
     }

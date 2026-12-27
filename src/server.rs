@@ -2242,7 +2242,7 @@ where
 
     // Non-greedy sampling evaluates full logits on CPU, so wake the pool when needed.
     // `BurstGuard` guarantees `exit_burst()` runs even on early return or panic (F6).
-    let use_cpu_burst = !st.engine.is_full_gpu() || st.draft_runner.is_some() || !is_greedy;
+    let use_cpu_burst = st.engine.processor_works() || st.draft_runner.is_some() || !is_greedy;
     let _burst = st.pool.burst_guard(use_cpu_burst);
 
     // Recurrent models: stop at the point the next prompt will share and save the state there.

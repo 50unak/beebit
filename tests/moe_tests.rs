@@ -629,6 +629,66 @@ fn moe_streamed_experts_match_resident_bit_for_bit() {
     }
 }
 
+/// On every card of this computer: all experts on the card, and those of some layers left to the processor (`BEEBIT_GPU_EXPERTS`),
+/// must give the scores of the processor alone, one token at a time and in batches of several sizes.
+#[test]
+fn moe_on_the_card_matches_the_processor() {
+    use beebit::gpu::{list_gpu_devices, GpuLayersMode};
+    for dev in list_gpu_devices() {
+        for (experts, norm_meta, tag) in [
+            (ExpertType::F16, None, "f16"),
+            (ExpertType::Q4_0, Some(false), "q4_0"),
+            (ExpertType::Low(GgmlType::Q4K, GgmlType::Q4K), None, "q4_k"),
+        ] {
+            // Widths that are no multiple of 256, as in Qwen3 0.6B or OLMoE, only for formats of 32 values in a block.
+            let (d, n_ff) = if tag == "q4_k" { (512, 768) } else { (320, 352) };
+            let c = Synth { experts, norm_meta, d, n_ff, seed: 41, n_expert: 20, k: 4, n_layer: 3, ..Synth::small() };
+            let mut w = make_weights(&c);
+            let path = tmp_model_path(&format!("card_{}_{tag}", dev.index));
+            write_model(&c, &mut w, &path, None);
+            let tokens = test_tokens(150, c.vocab);
+            let pool = SubCorePool::new(4);
+            let gguf = GgufFile::open(&path).unwrap();
+            let scores = |mode: GpuLayersMode| {
+                let eng = Engine::load_with_gpu(&gguf, &pool, EngineMode::Exact, 256, Some(IN_RAM_MB), mode, Some(dev.index)).unwrap();
+                let mut sc = eng.new_scratch(&pool);
+                let mut out = Vec::new();
+                // Read `n` tokens at once, then five one by one.
+                for n in [0usize, 1, 5, 23, 145] {
+                    let mut kv = eng.new_kv_cache();
+                    eng.prefill_hidden_only(&tokens[..n], 0, &mut kv, &mut sc, &pool, EngineMode::Exact);
+                    for i in n..n + 5 {
+                        let mut lg = Vec::new();
+                        eng.forward_token_logits(tokens[i], i, &mut kv, &mut sc, &pool, EngineMode::Exact, &mut lg);
+                        out.push(lg);
+                    }
+                }
+                (out, eng.gpu_layers, eng.expert_layers_on_card())
+            };
+            let (want, _, _) = scores(GpuLayersMode::CpuOnly);
+            let check = |what: &str, mode: GpuLayersMode, layers: usize, on_card: usize| {
+                let (got, l, e) = scores(mode);
+                assert_eq!((l, e), (layers, (on_card, layers)), "{}, {tag}, {what}", dev.name);
+                let mut near: Vec<f64> = got.iter().zip(&want).map(|(g, r)| cosine(g, r)).collect();
+                near.sort_by(f64::total_cmp);
+                let (worst, middle) = (near[0], near[near.len() / 2]);
+                println!("{}, {tag}, {what}: cosine {worst:.4} at worst, {middle:.5} in the middle", dev.name);
+                // Rounding picks another expert where two are nearly tied: a few scores then differ more.
+                assert!(middle > 0.997 && near[near.len() / 5] > 0.985 && worst > 0.9, "{}, {tag}, {what}: {near:?}", dev.name);
+            };
+            std::env::set_var("BEEBIT_GPU_EXPERTS", "1");
+            check("experts of two layers on the processor", GpuLayersMode::All, 3, 1);
+            std::env::remove_var("BEEBIT_GPU_EXPERTS");
+            if tag == "q4_k" {
+                check("all on the card", GpuLayersMode::All, 3, 3);
+                check("two layers on the card", GpuLayersMode::Exact(2), 2, 2);
+            }
+            drop(gguf);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 /// The expert formats of 2-3 bit files (Qwen3 30B, Qwen3.5 35B, Gemma 4 26B): equal to the f32
 /// reference, prefill equal to decode and streamed equal to resident, bit for bit.
 #[test]
