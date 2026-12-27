@@ -11,7 +11,7 @@
 //! 5. Dynamic-energy `FastLmHead` candidate filter + greedy n-gram speculative batch verification.
 
 use crate::fast_head::{FastLmHead, LmHeadStrategy};
-use crate::gguf::{f16_to_f32, f32_to_f16, GgufFile, MetadataValue};
+use crate::gguf::{f16_to_f32, f32_to_f16, GgmlType, GgufFile, MetadataValue};
 use crate::gpu::{GpuEngine, GpuLayersMode};
 use crate::memory::{ChunkDescriptor, MiniChunkRing};
 use crate::moe::{ExpertSource, ExpertStore, MoeFfn, MoeParams, MoeScratch};
@@ -1753,7 +1753,8 @@ impl Engine {
         cfg.max_seq_len = fit_context(cfg.max_seq_len, cfg.train_ctx, cfg.kv_bytes_per_token());
         let max_seq_len = cfg.max_seq_len;
         let kv_bytes = (max_seq_len * cfg.kv_bytes_per_token()) as u64;
-        crate::simd::set_iq_unpack(iq_unpack_fits(gguf, kv_bytes, ram_budget_mb));
+        let unpack_iq = iq_unpack_fits(gguf, kv_bytes, ram_budget_mb);
+        crate::simd::set_iq_unpack(unpack_iq);
         let emb_info = gguf.tensors.get("token_embd.weight").ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "Missing token_embd.weight")
         })?;
@@ -1827,8 +1828,19 @@ impl Engine {
         let moe_params = MoeParams::from_gguf(gguf, &cfg.arch, num_layers)?;
         let gpu_mode = if cfg.needs_cpu_layers() { GpuLayersMode::CpuOnly } else { gpu_mode };
 
+        let mut formats: Vec<GgmlType> = Vec::new();
+        for (name, t) in &gguf.tensors {
+            if t.rows() > 1 && name != "token_embd.weight" && !formats.contains(&t.ggml_type) {
+                formats.push(t.ggml_type);
+            }
+            // Rows that do not fill their last block of 256 become 8-bit tiles.
+            if t.rows() > 1 && t.cols() % 256 != 0 && !formats.contains(&GgmlType::F16) {
+                formats.push(GgmlType::F16);
+            }
+        }
+
         // Initialize universal OpenCL GPU backend if requested & available
-        let mut gpu_opt = match GpuEngine::try_init(&cfg, &rope, moe_params.as_ref(), gpu_mode, gpu_device, pool) {
+        let mut gpu_opt = match GpuEngine::try_init(&cfg, &rope, moe_params.as_ref(), &formats, gpu_mode, gpu_device, pool) {
             Ok(g) => g,
             Err(err) => {
                 eprintln!("[BeeBit GPU] Warning: GPU init failed ({err}), falling back to CPU.");
@@ -1881,6 +1893,9 @@ impl Engine {
             let mut gpu_full = gpu_opt.is_none() || max_gpu_layers == 0;
 
             for l in 0..num_layers {
+                // The card opens the packed IQ formats itself.
+                let to_card = !gpu_full && l < max_gpu_layers;
+                crate::simd::set_iq_unpack(unpack_iq && !to_card);
                 let norms = read_layer_norms(gguf, &mut file, l, &cfg)?;
                 let ld = *cfg.ld(l);
 
@@ -1998,6 +2013,7 @@ impl Engine {
                                             .map_err(|e| eprintln!("[BeeBit GPU] Experts of layer {l} stay on the CPU ({e})."))
                                             .is_ok();
                                     if !sent {
+                                        crate::simd::set_iq_unpack(unpack_iq);
                                         let moe = load_moe(&mut file, p)?;
                                         resident_layer_bytes += moe.byte_len();
                                         g.host_experts(moe);
@@ -2017,6 +2033,7 @@ impl Engine {
                     }
                 }
 
+                crate::simd::set_iq_unpack(unpack_iq);
                 let moe = match moe_here {
                     Some(p) => Some(load_moe(&mut file, p)?),
                     None => None,
@@ -2140,6 +2157,7 @@ impl Engine {
                     w_qgate,
                 });
             }
+            crate::simd::set_iq_unpack(unpack_iq);
             let ple = if cfg.ple_dim > 0 {
                 let p = crate::ple::PleModel::load(gguf, &mut file, cfg.ple_dim, num_layers, hidden_size, cfg.rms_eps)?;
                 resident_layer_bytes += p.byte_len();

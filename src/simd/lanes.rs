@@ -264,6 +264,20 @@ pub(crate) unsafe fn split3_vnni(qs: &[u8; 64], hi: &[u8; 32]) -> [__m512i; 4] {
     ]
 }
 
+/// The 4-bit codes of a row as the vectors `[h][j]`, see [`nibble_at`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) unsafe fn split4_avx2(qs: &[u8; 128]) -> [[__m256i; 4]; 2] {
+    let m = _mm256_set1_epi8(0x0F);
+    let at = |k: usize, h: usize| _mm256_loadu_si256(qs.as_ptr().add(64 * k + 32 * h) as *const __m256i);
+    let both = |v: __m256i| [_mm256_and_si256(v, m), _mm256_and_si256(_mm256_srli_epi16::<4>(v), m)];
+    [0, 1].map(|h| {
+        let ([a, b], [c, d]) = (both(at(0, h)), both(at(1, h)));
+        [a, b, c, d]
+    })
+}
+
 /// The four 2-bit values of every byte.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]

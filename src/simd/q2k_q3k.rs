@@ -37,7 +37,7 @@ pub(super) fn q3k_pack_row(blk: &[u8], tile: &mut Tile4x256Q3K, r: usize) {
 
 /// Scale and value `e` (`0..16`) of sub-block `s` (`0..16`) of row `r`.
 #[inline(always)]
-fn q3k_at(tile: &Tile4x256Q3K, r: usize, s: usize, e: usize) -> (i32, i32) {
+pub(super) fn q3k_at(tile: &Tile4x256Q3K, r: usize, s: usize, e: usize) -> (i32, i32) {
     if BY_LANE {
         (tile.sc[r][lane_scale(s)] as i32, code3_at(&tile.qs[r], &tile.hm[r], s, e) as i32 - 4)
     } else {
@@ -63,7 +63,7 @@ pub(super) fn q2k_pack_row(blk: &[u8], tile: &mut Tile4x256Q2K, r: usize) {
 
 /// Scale byte and value `e` (`0..16`) of sub-block `s` (`0..16`) of row `r`.
 #[inline(always)]
-fn q2k_at(tile: &Tile4x256Q2K, r: usize, s: usize, e: usize) -> (u8, i32) {
+pub(super) fn q2k_at(tile: &Tile4x256Q2K, r: usize, s: usize, e: usize) -> (u8, i32) {
     if BY_LANE {
         let byte = tile.qs[r][32 * (s / 8) + lane_byte(s, e)];
         (tile.sc[r][lane_scale(s)], ((byte >> (2 * (e / 4))) & 3) as i32)

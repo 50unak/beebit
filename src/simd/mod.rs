@@ -18,6 +18,7 @@ mod activations;
 #[cfg(target_arch = "aarch64")]
 mod arm;
 mod attention;
+mod gpu_order;
 mod iq;
 mod lanes;
 mod matrix;

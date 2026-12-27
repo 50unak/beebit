@@ -8,12 +8,12 @@
 //! row for coalesced 32-lane warp/wavefront loads without repacking.
 
 use crate::engine::{KvCache, ModelConfig, RopeTables};
-use crate::gguf::GgmlType;
+use crate::gguf::{GgmlType, KVALUES_IQ4NL};
 use crate::memory::AlignedBytes;
 use crate::moe::{ExpertSource, MoeFfn, MoeGating, MoeParams, MoeScratch};
 use crate::simd::{
     gemv_tile4_q4, quantize_f32_to_q8k, tiles_from_bytes, Q8KBlock, RowFormat, RowMatrixQ8, TileFormat, Tile4x256Q4,
-    Tile4x256Q4_0, Tile4x256Q4_1, Tile4x256Q5K, Tile4x256Q5_0, Tile4x256Q6, Tile4x256Q8,
+    Tile4x256Q4_0, Tile4x256Q4_1, Tile4x256Q5K, Tile4x256Q5_0, Tile4x256Q6, Tile4x256Q8, Tile4x256IQ2S, Tile4x256IQ2XS, Tile4x256IQ2XXS, Tile4x256IQ3S, Tile4x256IQ3XXS, Tile4x256IQ4XS, Tile4x256Q2K, Tile4x256Q3K,
     TiledMatrix,
 };
 use crate::threadpool::SubCorePool;
@@ -472,7 +472,18 @@ enum GpuMatKind {
     I2S { scale: f32 },
     Q6,
     Q8,
+    Q3K,
+    Q2K,
+    IQ4XS,
+    IQ2XXS,
+    IQ2XS,
+    IQ2S,
+    IQ3XXS,
+    IQ3S,
 }
+
+/// Number of `GpuMatKind`s.
+const N_KINDS: usize = 16;
 
 impl GpuMatKind {
     /// Place in `GpuKernels::gemv` and `gemm`, the same as in `GPU_FORMATS`.
@@ -486,6 +497,14 @@ impl GpuMatKind {
             GpuMatKind::I2S { .. } => 5,
             GpuMatKind::Q6 => 6,
             GpuMatKind::Q8 => 7,
+            GpuMatKind::Q3K => 8,
+            GpuMatKind::Q2K => 9,
+            GpuMatKind::IQ4XS => 10,
+            GpuMatKind::IQ2XXS => 11,
+            GpuMatKind::IQ2XS => 12,
+            GpuMatKind::IQ2S => 13,
+            GpuMatKind::IQ3XXS => 14,
+            GpuMatKind::IQ3S => 15,
         }
     }
 }
@@ -567,11 +586,11 @@ struct DotKernels {
     program: ClProgram,
     quant: ClKernel,
     /// One token, by `GpuMatKind::index`; null for formats that stay with the float kernels.
-    gemv: [ClKernel; 8],
+    gemv: [ClKernel; N_KINDS],
     /// Many tokens at once, by group size as in `DOT_TOKENS`.
-    gemm: [[ClKernel; 2]; 8],
+    gemm: [[ClKernel; 2]; N_KINDS],
     /// The same for tokens grouped by expert: one token, and up to `EXPERT_TOKENS` of one expert.
-    expert: [[ClKernel; 2]; 8],
+    expert: [[ClKernel; 2]; N_KINDS],
 }
 
 /// Tokens in one group of `DOT_MANY_SRC`.
@@ -589,7 +608,7 @@ struct MoeKernels {
     sum: ClKernel,
     add: ClKernel,
     /// `GpuKernels::gemm` for tokens grouped by expert.
-    gemm: [ClKernel; 8],
+    gemm: [ClKernel; N_KINDS],
 }
 
 struct GpuKernels {
@@ -597,9 +616,9 @@ struct GpuKernels {
     moe: Option<MoeKernels>,
     rmsnorm: ClKernel,
     /// One token, by `GpuMatKind::index`.
-    gemv: [ClKernel; 8],
+    gemv: [ClKernel; N_KINDS],
     /// Many tokens at once.
-    gemm: [ClKernel; 8],
+    gemm: [ClKernel; N_KINDS],
     qk_rope_kv: ClKernel,
     gqa_attn: ClKernel,
     /// Attention of many tokens at once; null when the head size or the local memory does not allow it.
@@ -692,6 +711,29 @@ fn ffn_width(cfg: &ModelConfig, moe: Option<&MoeParams>) -> usize {
     dense.max(moe.map_or(0, |p| p.n_used * p.n_ff.next_multiple_of(256)))
 }
 
+/// The kernels for a format of the file.
+fn kind_of(t: GgmlType) -> Option<GpuMatKind> {
+    Some(match t {
+        GgmlType::Q4_0 => GpuMatKind::Q4_0,
+        GgmlType::Q4_1 => GpuMatKind::Q4_1,
+        GgmlType::Q5_0 => GpuMatKind::Q5_0,
+        GgmlType::Q4K => GpuMatKind::Q4,
+        GgmlType::Q5K => GpuMatKind::Q5K,
+        GgmlType::Q6K => GpuMatKind::Q6,
+        GgmlType::I2S => GpuMatKind::I2S { scale: 1.0 },
+        GgmlType::F16 | GgmlType::BF16 | GgmlType::F32 => GpuMatKind::Q8,
+        GgmlType::Q3K => GpuMatKind::Q3K,
+        GgmlType::Q2K => GpuMatKind::Q2K,
+        GgmlType::IQ4XS => GpuMatKind::IQ4XS,
+        GgmlType::IQ2XXS => GpuMatKind::IQ2XXS,
+        GgmlType::IQ2XS => GpuMatKind::IQ2XS,
+        GgmlType::IQ2S => GpuMatKind::IQ2S,
+        GgmlType::IQ3XXS => GpuMatKind::IQ3XXS,
+        GgmlType::IQ3S => GpuMatKind::IQ3S,
+        _ => return None,
+    })
+}
+
 /// Bytes on the card of a matrix of the file, `None` for formats that the card does not take.
 pub fn card_bytes(t: GgmlType, rows: usize, cols: usize, prefer_q4: bool) -> Option<usize> {
     let tile = match t {
@@ -699,6 +741,14 @@ pub fn card_bytes(t: GgmlType, rows: usize, cols: usize, prefer_q4: bool) -> Opt
         GgmlType::Q4_1 => std::mem::size_of::<Tile4x256Q4_1>(),
         GgmlType::Q5_0 => std::mem::size_of::<Tile4x256Q5_0>(),
         GgmlType::Q4K => std::mem::size_of::<Tile4x256Q4>(),
+        GgmlType::Q3K if cols % 256 == 0 => std::mem::size_of::<Tile4x256Q3K>(),
+        GgmlType::Q2K if cols % 256 == 0 => std::mem::size_of::<Tile4x256Q2K>(),
+        GgmlType::IQ4XS if cols % 256 == 0 => std::mem::size_of::<Tile4x256IQ4XS>(),
+        GgmlType::IQ2XXS if cols % 256 == 0 => 296,
+        GgmlType::IQ2XS if cols % 256 == 0 => 296,
+        GgmlType::IQ2S if cols % 256 == 0 => 328,
+        GgmlType::IQ3XXS if cols % 256 == 0 => 424,
+        GgmlType::IQ3S if cols % 256 == 0 => 456,
         _ if prefer_q4 => return None,
         GgmlType::Q5K if cols % 256 == 0 => std::mem::size_of::<Tile4x256Q5K>(),
         GgmlType::Q6K if cols % 256 == 0 => std::mem::size_of::<Tile4x256Q6>(),
@@ -838,6 +888,7 @@ impl GpuEngine {
         cfg: &ModelConfig,
         rope: &RopeTables,
         moe: Option<&MoeParams>,
+        formats: &[GgmlType],
         mode: GpuLayersMode,
         preferred_device: Option<usize>,
         pool: &SubCorePool,
@@ -890,7 +941,12 @@ impl GpuEngine {
             return Ok(None);
         }
 
-        let (ctx, queue, program, kernels) = unsafe { init_opencl_context(&api, device.device_id, cfg.head_dim, cfg.num_heads / cfg.num_kv_heads, moe.is_some())? };
+        // Building the kernels takes seconds on some cards: only the formats of the file, and those of the head and the probe.
+        let mut used = [false; N_KINDS];
+        used[GpuMatKind::Q4.index()] = true;
+        used[GpuMatKind::Q6.index()] = true;
+        formats.iter().filter_map(|t| kind_of(*t)).for_each(|k| used[k.index()] = true);
+        let (ctx, queue, program, kernels) = unsafe { init_opencl_context(&api, device.device_id, cfg.head_dim, cfg.num_heads / cfg.num_kv_heads, moe.is_some(), &used)? };
 
         // In Auto mode, run a quick (~15 ms) 14 MiB Q4 GEMV probe comparing GPU vs CPU throughput.
         // Only engage GPU when it is measurably faster (>= 1.15x) than this machine's CPU!
@@ -1220,15 +1276,15 @@ impl GpuEngine {
             None => None,
         };
 
-        let g_wq = upload_tiled_matrix(&self.api, self.ctx, wq, &mut used)?;
-        let g_wk = upload_tiled_matrix(&self.api, self.ctx, wk, &mut used)?;
-        let g_wv = upload_tiled_matrix(&self.api, self.ctx, wv, &mut used)?;
-        let g_wo = upload_tiled_matrix(&self.api, self.ctx, wo, &mut used)?;
+        let g_wq = upload_tiled_matrix(&self.api, self.ctx, &self.kernels, wq, &mut used)?;
+        let g_wk = upload_tiled_matrix(&self.api, self.ctx, &self.kernels, wk, &mut used)?;
+        let g_wv = upload_tiled_matrix(&self.api, self.ctx, &self.kernels, wv, &mut used)?;
+        let g_wo = upload_tiled_matrix(&self.api, self.ctx, &self.kernels, wo, &mut used)?;
         let g_ffn = match ffn {
             Some([gate, up, down]) => Some(GpuFfn::Dense([
-                upload_tiled_matrix(&self.api, self.ctx, gate, &mut used)?,
-                upload_tiled_matrix(&self.api, self.ctx, up, &mut used)?,
-                upload_tiled_matrix(&self.api, self.ctx, down, &mut used)?,
+                upload_tiled_matrix(&self.api, self.ctx, &self.kernels, gate, &mut used)?,
+                upload_tiled_matrix(&self.api, self.ctx, &self.kernels, up, &mut used)?,
+                upload_tiled_matrix(&self.api, self.ctx, &self.kernels, down, &mut used)?,
             ])),
             None => None,
         };
@@ -1273,13 +1329,14 @@ impl GpuEngine {
         let mut bufs = vec![alloc_copy_f32(&self.api, self.ctx, &router, &mut used)?];
         let mut mats = Vec::new();
         for part in 0..3 {
-            let up = || -> Result<GpuMatrix, String> {
-                let (first, rows, bpr) = {
-                    let m = src.matrix(part, 0).map_err(|e| e.to_string())?;
-                    let (kind, stride, bytes) = tiles_for_gpu(&m)?;
-                    ((kind, stride, bytes.len()), m.rows(), m.cols().div_ceil(256))
-                };
-                let (kind, tile_stride, len) = first;
+            let mut up = || -> Result<GpuMatrix, String> {
+                let first = src.matrix(part, 0).map_err(|e| e.to_string())?;
+                let (rows, bpr) = (first.rows(), first.cols().div_ceil(256));
+                let (kind, tile_stride, bytes) = tiles_for_gpu(&first)?;
+                if self.kernels.gemm[kind.index()].is_null() {
+                    return Err("no kernels were built for the format of the experts".to_string());
+                }
+                let len = bytes.len();
                 if len * n > self.device.max_alloc_bytes as usize {
                     return Err("the experts are larger than one buffer of the card".to_string());
                 }
@@ -1304,7 +1361,6 @@ impl GpuEngine {
                 let buf = alloc_copy_bytes(&self.api, self.ctx, &all, &mut used)?;
                 Ok(GpuMatrix { kind, rows, bpr, tile_stride, buf })
             };
-            let mut up = up;
             match up() {
                 Ok(m) => mats.push(m),
                 Err(e) => {
@@ -2492,13 +2548,13 @@ fn alloc_copy_f32(
 }
 
 /// Bytes of tiles after `f`.
-fn changed_tiles<T: TileFormat + Copy>(data: &AlignedBytes, f: impl Fn(&T) -> T) -> Vec<u8> {
-    let n = std::mem::size_of::<T>();
+fn changed_tiles<T: TileFormat + Copy, U: Copy>(data: &AlignedBytes, f: impl Fn(&T) -> U) -> Vec<u8> {
+    let n = std::mem::size_of::<U>();
     let mut out = Vec::with_capacity(data.len());
     for t in tiles_from_bytes::<T>(data) {
         let t = f(t);
         // SAFETY: a tile is plain bytes without padding.
-        out.extend_from_slice(unsafe { std::slice::from_raw_parts(&t as *const T as *const u8, n) });
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(&t as *const U as *const u8, n) });
     }
     out
 }
@@ -2522,13 +2578,30 @@ fn tiles_for_gpu(mat: &TiledMatrix) -> Result<(GpuMatKind, usize, Cow<'_, [u8]>)
             (GpuMatKind::I2S { scale: *scale }, std::mem::size_of::<Tile4x256I2S>(), data.as_slice().into())
         }
         TiledMatrix::Q8 { data, .. } => (GpuMatKind::Q8, std::mem::size_of::<Tile4x256Q8>(), data.as_slice().into()),
+        TiledMatrix::Q3K { data, .. } => {
+            (GpuMatKind::Q3K, std::mem::size_of::<Tile4x256Q3K>(), changed_tiles(data, Tile4x256Q3K::for_gpu).into())
+        }
+        TiledMatrix::Q2K { data, .. } => {
+            (GpuMatKind::Q2K, std::mem::size_of::<Tile4x256Q2K>(), changed_tiles(data, Tile4x256Q2K::for_gpu).into())
+        }
+        TiledMatrix::IQ4XS { data, .. } => {
+            (GpuMatKind::IQ4XS, std::mem::size_of::<Tile4x256IQ4XS>(), changed_tiles(data, Tile4x256IQ4XS::for_gpu).into())
+        }
+        TiledMatrix::IQ2XXS { data, .. } => (GpuMatKind::IQ2XXS, 296, changed_tiles(data, Tile4x256IQ2XXS::for_gpu).into()),
+        TiledMatrix::IQ2XS { data, .. } => (GpuMatKind::IQ2XS, 296, changed_tiles(data, Tile4x256IQ2XS::for_gpu).into()),
+        TiledMatrix::IQ2S { data, .. } => (GpuMatKind::IQ2S, 328, changed_tiles(data, Tile4x256IQ2S::for_gpu).into()),
+        TiledMatrix::IQ3XXS { data, .. } => (GpuMatKind::IQ3XXS, 424, changed_tiles(data, Tile4x256IQ3XXS::for_gpu).into()),
+        TiledMatrix::IQ3S { data, .. } => (GpuMatKind::IQ3S, 456, changed_tiles(data, Tile4x256IQ3S::for_gpu).into()),
         TiledMatrix::Q8_0 { .. } => return Err("Q8_0 tiles are not supported on GPU yet".to_string()),
-        _ => return Err("Q5_1/Q3_K/Q2_K/IQ4/IQ3/IQ2/IQ1 tiles are not supported on GPU yet".to_string()),
+        _ => return Err("Q5_1/IQ4_NL/IQ1 and unpacked IQ2/IQ3 tiles are not supported on GPU yet".to_string()),
     })
 }
 
-fn upload_tiled_matrix(api: &OpenClApi, ctx: ClContext, mat: &TiledMatrix, used: &mut usize) -> Result<GpuMatrix, String> {
+fn upload_tiled_matrix(api: &OpenClApi, ctx: ClContext, kernels: &GpuKernels, mat: &TiledMatrix, used: &mut usize) -> Result<GpuMatrix, String> {
     let (kind, tile_stride, bytes) = tiles_for_gpu(mat)?;
+    if kernels.gemm[kind.index()].is_null() {
+        return Err("no kernels were built for the format of a weight".to_string());
+    }
     let buf = alloc_copy_bytes(api, ctx, &bytes, used)?;
     Ok(GpuMatrix { kind, rows: mat.rows(), bpr: mat.cols().div_ceil(256), tile_stride, buf })
 }
@@ -2555,14 +2628,20 @@ unsafe fn build_program(api: &OpenClApi, ctx: ClContext, dev: ClDeviceId, src: &
 
 /// `None` on cards of other makers and on NVIDIA cards older than the instruction (sm_61): there the program does not
 /// build and the float kernels do the work. `BEEBIT_GPU_FLOAT=1` turns them off by hand.
-unsafe fn dot_kernels(api: &OpenClApi, ctx: ClContext, dev: ClDeviceId, moe: bool) -> Option<DotKernels> {
+unsafe fn dot_kernels(api: &OpenClApi, ctx: ClContext, dev: ClDeviceId, moe: bool, used: &[bool; N_KINDS]) -> Option<DotKernels> {
     if !query_device_string(api, dev, CL_DEVICE_VENDOR).contains("NVIDIA") || std::env::var_os("BEEBIT_GPU_FLOAT").is_some() {
         return None;
     }
-    let mut src = String::from(DOT_HELPERS);
-    for (_, name, groups, min, scale, body) in DOT_FORMATS {
-        let fill = |s: &str| s.replace("$NAME", name).replace("$G", groups).replace("$MIN", min).replace("$SC", scale);
-        src.push_str(&fill(body));
+    let mut src = format!("{DOT_HELPERS}{IQ_HELPERS}");
+    for f in DOT_FORMATS.iter().filter(|f| used[f.kind]) {
+        let (lut, halves) = (value_table(f.name).map_or(0, |t| t.len()).to_string(), usize::from(f.halves).to_string());
+        let fill = |s: &str| {
+            [("$NAME", f.name), ("$G", f.groups), ("$MIN", f.min), ("$SC", f.scale), ("$LUT", &lut), ("$HALVES", &halves), ("$D", f.d)]
+                .into_iter()
+                .fold(s.replace("$ARGS_ONE", &f.args.replace("$H", "h")).replace("$ARGS_MANY", &f.args.replace("$H", "wh[n]")), |s, (k, v)| s.replace(k, v))
+        };
+        src.push_str(&table_text(f.name));
+        src.push_str(&fill(f.src));
         src.push_str(&fill(&all_tokens(DOT_SRC)));
         for toks in DOT_TOKENS {
             src.push_str(&fill(&all_tokens(DOT_MANY_SRC).replace("$TOKS", &toks.to_string())));
@@ -2573,14 +2652,14 @@ unsafe fn dot_kernels(api: &OpenClApi, ctx: ClContext, dev: ClDeviceId, moe: boo
         }
     }
     let program = build_program(api, ctx, dev, &src, "-cl-fast-relaxed-math").ok()?;
-    let mut kernels = DotKernels { program, quant: ptr::null_mut(), gemv: [ptr::null_mut(); 8], gemm: [[ptr::null_mut(); 2]; 8], expert: [[ptr::null_mut(); 2]; 8] };
+    let mut kernels = DotKernels { program, quant: ptr::null_mut(), gemv: [ptr::null_mut(); N_KINDS], gemm: [[ptr::null_mut(); 2]; N_KINDS], expert: [[ptr::null_mut(); 2]; N_KINDS] };
     let make = |name: &str| {
         let mut err: ClInt = 0;
         let name = CString::new(name).unwrap();
         (api.clCreateKernel)(program, name.as_ptr(), &mut err)
     };
     kernels.quant = make("quant8");
-    for (kind, name, ..) in DOT_FORMATS {
+    for DotFormat { kind, name, .. } in DOT_FORMATS.into_iter().filter(|f| used[f.kind]) {
         kernels.gemv[kind] = make(&format!("dotv_{name}"));
         kernels.gemm[kind] = DOT_TOKENS.map(|toks| make(&format!("dot{toks}_{name}")));
         if moe {
@@ -2596,6 +2675,7 @@ unsafe fn init_opencl_context(
     head_dim: usize,
     gqa: usize,
     moe: bool,
+    used: &[bool; N_KINDS],
 ) -> Result<(ClContext, ClCommandQueue, ClProgram, GpuKernels), String> {
     let mut err: ClInt = 0;
     let ctx = (api.clCreateContext)(ptr::null(), 1, &dev, ptr::null(), ptr::null_mut(), &mut err);
@@ -2614,7 +2694,7 @@ unsafe fn init_opencl_context(
     let keys = if gqa > 4 { 16 } else { 32 };
     let one_local = keys * gqa * (head_dim + 4) + 8 * head_dim + 8;
     let one = head_dim > 0 && head_dim % 32 == 0 && head_dim <= 256 && one_local as u64 <= local_mem;
-    let src = kernel_source(attn_nq > 0, one, moe);
+    let src = kernel_source(attn_nq > 0, one, moe, used);
     let opts = format!("-cl-fast-relaxed-math -DHD={head_dim} -DNQ={attn_nq} -DGQ={gqa}");
     let program = match build_program(api, ctx, dev, &src, &opts) {
         Ok(p) => p,
@@ -2635,16 +2715,16 @@ unsafe fn init_opencl_context(
         Ok(k)
     };
 
-    let (mut gemv, mut gemm) = ([ptr::null_mut(); 8], [ptr::null_mut(); 8]);
-    for (i, (name, ..)) in GPU_FORMATS.iter().enumerate() {
+    let (mut gemv, mut gemm) = ([ptr::null_mut(); N_KINDS], [ptr::null_mut(); N_KINDS]);
+    for (i, (name, ..)) in GPU_FORMATS.iter().enumerate().filter(|(i, _)| used[*i]) {
         gemv[i] = make_k(&format!("gemv_tile4_{name}"))?;
         gemm[i] = make_k(&format!("gemm_{name}"))?;
     }
     let moe_kernels = if moe {
-        let mut gemm = [ptr::null_mut(); 8];
-        for (k, (name, ..)) in gemm.iter_mut().zip(GPU_FORMATS) {
+        let mut gemm = [ptr::null_mut(); N_KINDS];
+        for (i, (k, (name, ..))) in gemm.iter_mut().zip(GPU_FORMATS).enumerate() {
             // No file has experts of three values.
-            *k = if name == "i2s" { ptr::null_mut() } else { make_k(&format!("gemm_x_{name}"))? };
+            *k = if name == "i2s" || !used[i] { ptr::null_mut() } else { make_k(&format!("gemm_x_{name}"))? };
         }
         Some(MoeKernels {
             route_one: make_k("moe_route")?,
@@ -2659,7 +2739,7 @@ unsafe fn init_opencl_context(
         None
     };
     let kernels = GpuKernels {
-        dot: dot_kernels(api, ctx, dev, moe),
+        dot: dot_kernels(api, ctx, dev, moe, used),
         moe: moe_kernels,
         rmsnorm: make_k("rmsnorm_batch")?,
         gemv,
@@ -2686,7 +2766,7 @@ unsafe fn init_opencl_context(
 
 /// Weight formats of the card: name, 5th argument of the batch kernel, and `wt`, which opens values `4 * w ..` of
 /// sub-block `s` (32 values) of row `r` of tile `t`.
-const GPU_FORMATS: [(&str, &str, &str); 8] = [
+const GPU_FORMATS: [(&str, &str, &str); N_KINDS] = [
     ("q4", "uint stride", r#"
     float d = vload_half(r, (const __global half*)t) * (float)t[16u + s * 4u + r];
     float m = vload_half(r, (const __global half*)(t + 8u)) * (float)t[48u + r * 8u + s];
@@ -2713,7 +2793,145 @@ const GPU_FORMATS: [(&str, &str, &str); 8] = [
     ("q8", "uint stride", r#"
     float d = vload_half(r, (const __global half*)t) * (float)((const __global char*)t)[8u + (s * 2u + (w >> 2)) * 4u + r];
     return convert_float4(((const __global char4*)(t + 72u + s * 128u + r * 32u))[w]) * d;"#),
+    ("q3k", "uint stride", r#"
+    uint v = ((const __global uint*)(t + 72u + (s >> 2) * 128u + r * 32u))[w] >> (2u * (s & 3u));
+    float d = vload_half(r, (const __global half*)t) * (float)((const __global char*)t)[8u + (s * 2u + (w >> 2)) * 4u + r];
+    return (convert_float4((uint4)(v, v >> 8, v >> 16, v >> 24) & 3u) + 0.25f * BIT4(328u) - 4.0f) * d;"#),
+    ("q2k", "uint stride", r#"
+    uint v = ((const __global uint*)(t + 80u + (s >> 2) * 128u + r * 32u))[w] >> (2u * (s & 3u));
+    uint c = t[16u + (s * 2u + (w >> 2)) * 4u + r];
+    float d = vload_half(r, (const __global half*)t) * (float)(c & 15u);
+    float m = vload_half(r, (const __global half*)(t + 8u)) * (float)(c >> 4);
+    return convert_float4((uint4)(v, v >> 8, v >> 16, v >> 24) & 3u) * d - m;"#),
+    ("iq4xs", "uint stride", r#"
+    uint v = WORD(40u) >> (4u * (s & 1u));
+    float d = vload_half(r, (const __global half*)t) * (float)((const __global char*)t)[8u + s * 4u + r];
+    return (float4)(IQ4[v & 15u], IQ4[(v >> 8) & 15u], IQ4[(v >> 16) & 15u], IQ4[(v >> 24) & 15u]) * d;"#),
+    ("iq2xxs", "uint stride", r#"
+    uint l = w >> 1, at = (s >> 1) * 64u + r * 16u + (s & 1u) * 4u + l;
+    uint g = t[48u + at], i = t[40u + at];
+    uint c = (uint)T_iq2xxs[i] >> (8u * (w & 1u)), n = SIGNS_iq2xxs(g) >> (4u * (w & 1u));
+    float d = vload_half(r, (const __global half*)t) * 0.125f * (float)SCALE_iq2xxs(t[8u + s * 4u + r], w >> 2);
+    return convert_float4(as_char4(iq_signed(iq2_bytes((uint4)c), (uint4)n).s0)) * d;"#),
+    ("iq2xs", "uint stride", r#"
+    uint l = w >> 1, at = (s >> 1) * 64u + r * 16u + (s & 1u) * 4u + l;
+    uint g = t[48u + at], i = t[40u + at] | (g >> 7) << 8;
+    uint c = (uint)T_iq2xs[i] >> (8u * (w & 1u)), n = SIGNS_iq2xs(g) >> (4u * (w & 1u));
+    float d = vload_half(r, (const __global half*)t) * 0.125f * (float)SCALE_iq2xs(t[8u + s * 4u + r], w >> 2);
+    return convert_float4(as_char4(iq_signed(iq2_bytes((uint4)c), (uint4)n).s0)) * d;"#),
+    ("iq2s", "uint stride", r#"
+    uint l = w >> 1, at = (s >> 1) * 64u + r * 16u + (s & 1u) * 4u + l;
+    uint g = t[48u + at], i = t[40u + at] | ((t[296u + (s >> 1) * 8u + r * 2u + (s & 1u)] >> (2u * l)) & 3u) << 8;
+    uint c = (uint)T_iq2s[i] >> (8u * (w & 1u)), n = SIGNS_iq2s(g) >> (4u * (w & 1u));
+    float d = vload_half(r, (const __global half*)t) * 0.125f * (float)SCALE_iq2s(t[8u + s * 4u + r], w >> 2);
+    return convert_float4(as_char4(iq_signed(iq2_bytes((uint4)c), (uint4)n).s0)) * d;"#),
+    ("iq3xxs", "uint stride", r#"
+    uint i = t[40u + (s >> 1) * 64u + r * 16u + (s & 1u) * 8u + w];
+    uint n = t[296u + (s >> 1) * 32u + r * 8u + (s & 1u) * 4u + (w >> 1)] >> (4u * (w & 1u));
+    float d = vload_half(r, (const __global half*)t) * 0.25f * (float)t[8u + s * 4u + r];
+    return convert_float4(as_char4(iq_signed(iq3xxs_bytes((uint4)(uint)T_iq3xxs[i]), (uint4)n).s0)) * d;"#),
+    ("iq3s", "uint stride", r#"
+    uint i = t[40u + (s >> 1) * 64u + r * 16u + (s & 1u) * 8u + w] | ((t[424u + (s >> 1) * 8u + r * 2u + (s & 1u)] >> w) & 1u) << 8;
+    uint n = t[296u + (s >> 1) * 32u + r * 8u + (s & 1u) * 4u + (w >> 1)] >> (4u * (w & 1u));
+    float d = vload_half(r, (const __global half*)t) * 1.0f * (float)t[8u + s * 4u + r];
+    return convert_float4(as_char4(iq_signed(iq3s_bytes((uint4)(uint)T_iq3s[i]), (uint4)n).s0)) * d;"#),
 ];
+
+/// Opens places and signs of the `IQ2` and `IQ3` formats: codes to bytes, four values in a word.
+const IQ_HELPERS: &str = r#"
+// 2-bit codes 0, 1, 2 to 8, 25, 43
+inline uint4 iq2_bytes(uint4 c) {
+    c &= 255u;
+    c = (c | (c << 12)) & 0x000F000Fu;
+    c = (c | (c << 6)) & 0x03030303u;
+    return 0x08080808u + c * 17u + ((c >> 1) & 0x01010101u);
+}
+inline uint4 iq3_codes(uint4 c) {
+    c = (c | (c << 8)) & 0x00FF00FFu;
+    return (c | (c << 4)) & 0x0F0F0F0Fu;
+}
+// codes 0..7 to 4, 12, ... 52, 62
+inline uint4 iq3xxs_bytes(uint4 c) {
+    c = iq3_codes(c);
+    return 0x04040404u + c * 8u + (c & (c >> 1) & (c >> 2) & 0x01010101u) * 2u;
+}
+// codes 0..7 to 1, 3, ... 15
+inline uint4 iq3s_bytes(uint4 c) { return iq3_codes(c) * 2u + 0x01010101u; }
+// turns the sign of byte i where bit i of n is set; no byte is 0
+inline uint4 iq_signed(uint4 v, uint4 n) {
+    uint4 b = ((n & 15u) * 0x00204081u) & 0x01010101u;
+    return (v ^ (b * 255u)) + b;
+}
+// 7 signs in every byte: the eighth makes the number of minuses even
+inline uint iq_even(uint n) {
+    n &= 0x7F7F7F7Fu;
+    uint p = n ^ ((n >> 4) & 0x0F0F0F0Fu);
+    p ^= p >> 2;
+    p ^= p >> 1;
+    return n | ((p & 0x01010101u) << 7);
+}
+#define SIGNS_iq2xxs(n) (n)
+#define SIGNS_iq2xs(n) iq_even(n)
+#define SIGNS_iq2s(n) (n)
+#define SCALE_iq2xxs(b, h) (b)
+#define SCALE_iq2xs(b, h) ((((b) >> (4u * (h))) & 15u) * 2u + 1u)
+#define SCALE_iq2s(b, h) SCALE_iq2xs(b, h)
+"#;
+
+/// The value table of a format as the kernels keep it: for a byte of `IQ4_XS` two values, for a place of the `IQ2` tables
+/// eight codes of 2 bits, for one of the `IQ3` tables four codes in 4 bits each. `None` for formats without a table.
+fn value_table(name: &str) -> Option<Vec<u16>> {
+    use crate::iq_tables::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID};
+    let two = |g: &[u64]| g.iter().map(|g| (0..8).fold(0, |c, j| c | (g >> (8 * j) & 255) as u16 / 17 << (2 * j))).collect();
+    let three = |g: &[u32], step: u16| g.iter().map(|g| (0..4).fold(0, |c, j| c | (((g >> (8 * j) & 255) as u16 / step).min(7)) << (4 * j))).collect();
+    Some(match name {
+        "iq4xs" => (0..256).map(|b| KVALUES_IQ4NL[b & 15] as u8 as u16 | (KVALUES_IQ4NL[b >> 4] as u8 as u16) << 8).collect(),
+        "iq2xxs" => two(&IQ2XXS_GRID),
+        "iq2xs" => two(&IQ2XS_GRID),
+        "iq2s" => two(&IQ2S_GRID),
+        "iq3xxs" => three(&IQ3XXS_GRID, 8),
+        "iq3s" => three(&IQ3S_GRID, 2),
+        _ => return None,
+    })
+}
+
+fn table_text(name: &str) -> String {
+    let Some(t) = value_table(name) else { return String::new() };
+    let v: Vec<String> = t.iter().map(u16::to_string).collect();
+    format!("__constant ushort T_{name}[{}] __attribute__((aligned(16))) = {{{}}};\n", t.len(), v.join(","))
+}
+
+/// Formats from this place in `GPU_FORMATS` on use `GEMV_SRC` for one token, those before it have their own kernel.
+const FIRST_SHARED: usize = 8;
+
+/// One token: 8 threads share a row, each takes 4 of every 32 values.
+const GEMV_SRC: &str = r#"
+__kernel void gemv_tile4_$NAME(
+    const __global uchar* tiles,
+    const __global float* x,
+    __global float* out,
+    uint bpr,
+    uint rows,
+    uint stride,
+    uint add_res
+) {
+    uint lid = get_local_id(0), w = lid & 7u, row = get_group_id(0) * 16u + (lid >> 3);
+    __local float red[128];
+    float acc = 0.0f;
+    if (row < rows) {
+        const __global uchar* t = tiles + (ulong)((row >> 2) * bpr) * (ulong)stride;
+        for (uint b = 0; b < bpr; ++b, t += stride, x += 256)
+            for (uint s = 0; s < 8u; ++s) acc += dot(wt_$NAME(t, row & 3u, s, w, 0.0f), vload4(0, x + s * 32u + w * 4u));
+    }
+    red[lid] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (w == 0u && row < rows) {
+        float v = 0.0f;
+        for (uint i = 0; i < 8u; ++i) v += red[lid + i];
+        out[row] = (add_res != 0u) ? out[row] + v : v;
+    }
+}
+"#;
 
 /// Queries that one group of `attn_batch` takes, 0 when the kernel cannot be used: they, 32 keys and the weights must fit
 /// in local memory.
@@ -2725,16 +2943,23 @@ fn attn_group_queries(head_dim: usize, gqa: usize, local_mem: usize) -> usize {
 }
 
 /// Full text of the program: the fixed kernels, one batch kernel for each weight format, batch attention.
-fn kernel_source(with_attn: bool, with_one: bool, moe: bool) -> String {
+fn kernel_source(with_attn: bool, with_one: bool, moe: bool, used: &[bool; N_KINDS]) -> String {
     let mut src = String::from(OPENCL_KERNEL_SRC);
     src.push_str(GEMM_HELPERS);
+    src.push_str(IQ_HELPERS);
+    src.push_str(&format!("__constant float IQ4[16] = {{{}}};\n", KVALUES_IQ4NL.map(|v| format!("{v}.0f")).join(", ")));
     let router = moe.then_some(("f32", "uint stride", ROUTER_FORMAT));
-    for (name, arg, body) in GPU_FORMATS.into_iter().chain(router) {
+    let formats = GPU_FORMATS.into_iter().enumerate().filter(|(k, _)| used[*k]).map(|(_, f)| f);
+    for (name, arg, body) in formats.chain(router) {
         let stride = if name == "i2s" { "256u" } else { "stride" };
         let pass = if name == "i2s" { "scale" } else { "0.0f" };
         let fill = |s: &str| s.replace("$NAME", name).replace("$ARG", arg).replace("$STRIDE", stride).replace("$PASS", pass);
+        src.push_str(&table_text(name));
         src.push_str(&fill(&GEMM_WEIGHT.replace("$BODY", body)));
         src.push_str(&fill(&all_tokens(GEMM_SRC)));
+        if GPU_FORMATS[FIRST_SHARED..].iter().any(|f| f.0 == name) {
+            src.push_str(&fill(GEMV_SRC));
+        }
         if moe && !matches!(name, "i2s" | "f32") {
             src.push_str(&fill(&by_expert(GEMM_SRC)));
         }
@@ -3296,18 +3521,40 @@ __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void attn_batch(
 }
 "#;
 
-/// Formats of `DOT_SRC`: place in `GPU_FORMATS`, name, scales in a sub-block of 32 values, 1 if it has minimums, type of
-/// the scales, and the functions. `raw` reads half `h` (16 values of each) of sub-blocks `2 * p` and `2 * p + 1`, `opened`
-/// makes signed bytes of it, `sq` is a whole-number scale. Reading and opening are apart so that nobody waits for a read
-/// before its values are needed.
-const DOT_FORMATS: [(usize, &str, &str, &str, &str, &str); 4] = [
-    (0, "q4", "1u", "1", "uchar4", r#"
+/// A format of `DOT_SRC`. `raw` reads half `h` (16 values of each) of sub-blocks `2 * p` and `2 * p + 1`, `opened` makes
+/// signed bytes of it, `sq` is a whole-number scale. Reading and opening are apart so that nobody waits for a read before
+/// its values are needed.
+#[derive(Clone, Copy)]
+struct DotFormat {
+    /// Place in `GPU_FORMATS`.
+    kind: usize,
+    name: &'static str,
+    /// Scales in a sub-block of 32 values.
+    groups: &'static str,
+    /// Both scales of 32 values are in one byte, as `s` of `2s + 1`.
+    halves: bool,
+    /// Minimums, 0: none, 1: one for 32 values, 2: one for 16 values, in the upper half of the scale's byte.
+    min: &'static str,
+    /// Type of four stored scales.
+    scale: &'static str,
+    /// Factor of `d`.
+    d: &'static str,
+    /// More arguments of `opened`: `$H` is the half, `tab` the value table in local memory.
+    args: &'static str,
+    src: &'static str,
+}
+
+const DOT_FORMAT: DotFormat =
+    DotFormat { kind: 0, name: "", groups: "1u", halves: false, min: "0", scale: "uchar4", d: "1.0f", args: "", src: "" };
+
+const DOT_FORMATS: [DotFormat; 12] = [
+    DotFormat { kind: 0, name: "q4", groups: "1u", min: "1", src: r#"
 inline uint8 raw_q4(const __global uchar* t, uint r, uint p, uint h) {
     return (uint8)(((const __global uint4*)(t + 80u + p * 128u + r * 32u))[h], (uint4)0u);
 }
 inline uint8 opened_q4(uint8 v, uint p) { return (uint8)(v.lo, v.lo >> 4) & 0x0F0F0F0Fu; }
-inline int sq_q4(const __global uchar* t, uint r, uint s, uint h) { return t[16u + s * 4u + r]; }"#),
-    (4, "q5k", "1u", "1", "uchar4", r#"
+inline int sq_q4(const __global uchar* t, uint r, uint s, uint h) { return t[16u + s * 4u + r]; }"#, ..DOT_FORMAT },
+    DotFormat { kind: 4, name: "q5k", groups: "1u", min: "1", src: r#"
 inline uint8 raw_q5k(const __global uchar* t, uint r, uint p, uint h) {
     return (uint8)(((const __global uint4*)(t + 80u + p * 128u + r * 32u))[h], ((const __global uint4*)(t + 592u + r * 32u))[h]);
 }
@@ -3315,8 +3562,8 @@ inline uint8 opened_q5k(uint8 v, uint p) {
     uint4 b = v.hi >> (2u * p);
     return ((uint8)(v.lo, v.lo >> 4) & 0x0F0F0F0Fu) | (((uint8)(b, b >> 1) & 0x01010101u) << 4);
 }
-inline int sq_q5k(const __global uchar* t, uint r, uint s, uint h) { return t[16u + s * 4u + r]; }"#),
-    (6, "q6", "2u", "0", "char4", r#"
+inline int sq_q5k(const __global uchar* t, uint r, uint s, uint h) { return t[16u + s * 4u + r]; }"#, ..DOT_FORMAT },
+    DotFormat { kind: 6, name: "q6", groups: "2u", scale: "char4", src: r#"
 inline uint8 raw_q6(const __global uchar* t, uint r, uint p, uint h) {
     const __global uint2* a = (const __global uint2*)(t + 72u + p * 128u + r * 32u) + h * 2u;
     const __global uint2* c = (const __global uint2*)(t + 584u + (p >> 1) * 128u + r * 32u) + h * 2u;
@@ -3330,17 +3577,125 @@ inline uint8 opened_q6(uint8 v, uint p) {
     uint8 top = q & 0x20202020u;
     return q | (top << 1) | (top << 2);
 }
-inline int sq_q6(const __global uchar* t, uint r, uint s, uint h) { return ((const __global char*)t)[8u + (s * 2u + h) * 4u + r]; }"#),
-    (7, "q8", "2u", "0", "char4", r#"
+inline int sq_q6(const __global uchar* t, uint r, uint s, uint h) { return ((const __global char*)t)[8u + (s * 2u + h) * 4u + r]; }"#, ..DOT_FORMAT },
+    DotFormat { kind: 7, name: "q8", groups: "2u", scale: "char4", src: r#"
 inline uint8 raw_q8(const __global uchar* t, uint r, uint p, uint h) {
     const __global uint2* v = (const __global uint2*)(t + 72u + p * 256u + r * 32u) + h * 2u;
     return (uint8)(v[0], v[1], v[16], v[17]);
 }
 inline uint8 opened_q8(uint8 v, uint p) { return v; }
-inline int sq_q8(const __global uchar* t, uint r, uint s, uint h) { return ((const __global char*)t)[8u + (s * 2u + h) * 4u + r]; }"#),
+inline int sq_q8(const __global uchar* t, uint r, uint s, uint h) { return ((const __global char*)t)[8u + (s * 2u + h) * 4u + r]; }"#, ..DOT_FORMAT },
+    DotFormat { kind: 8, name: "q3k", groups: "2u", scale: "char4", src: r#"
+inline uint8 raw_q3k(const __global uchar* t, uint r, uint p, uint h) {
+    const __global uint2* a = (const __global uint2*)(t + 72u + (p >> 1) * 128u + r * 32u) + h * 2u;
+    const __global uint2* c = (const __global uint2*)(t + 328u + r * 32u) + h * 2u;
+    return (uint8)(a[0], a[1], c[0], c[1]);
+}
+inline uint8 opened_q3k(uint8 v, uint p) {
+    uint4 a = v.lo >> (4u * (p & 1u)), b = v.hi >> (2u * p);
+    uint8 q = ((uint8)(a, a >> 2) & 0x03030303u) | (((uint8)(b, b >> 1) & 0x01010101u) << 2);
+    // minus 4 in every byte; the top bit keeps the bytes apart
+    return ((q | 0x80808080u) - 0x04040404u) ^ 0x80808080u;
+}
+inline int sq_q3k(const __global uchar* t, uint r, uint s, uint h) { return ((const __global char*)t)[8u + (s * 2u + h) * 4u + r]; }"#, ..DOT_FORMAT },
+    DotFormat { kind: 9, name: "q2k", groups: "2u", min: "2", src: r#"
+inline uint8 raw_q2k(const __global uchar* t, uint r, uint p, uint h) {
+    return (uint8)(((const __global uint4*)(t + 80u + (p >> 1) * 128u + r * 32u))[h], (uint4)0u);
+}
+inline uint8 opened_q2k(uint8 v, uint p) {
+    uint4 a = v.lo >> (4u * (p & 1u));
+    return (uint8)(a, a >> 2) & 0x03030303u;
+}
+inline int sq_q2k(const __global uchar* t, uint r, uint s, uint h) { return t[16u + (s * 2u + h) * 4u + r]; }"#, ..DOT_FORMAT },
+    DotFormat { kind: 10, name: "iq4xs", groups: "1u", scale: "char4", args: ", tab", src: r#"
+inline uint8 raw_iq4xs(const __global uchar* t, uint r, uint p, uint h) {
+    const __global uint2* a = (const __global uint2*)(t + 40u + p * 128u + r * 32u) + h * 2u;
+    return (uint8)(a[0], a[1], (uint4)0u);
+}
+inline uint8 opened_iq4xs(uint8 v, uint p, const __local ushort* tab) {
+    uchar16 b = as_uchar16(v.lo);
+    uchar16 x = as_uchar16((ushort8)(tab[b.s0], tab[b.s1], tab[b.s2], tab[b.s3], tab[b.s4], tab[b.s5], tab[b.s6], tab[b.s7]));
+    uchar16 y = as_uchar16((ushort8)(tab[b.s8], tab[b.s9], tab[b.sa], tab[b.sb], tab[b.sc], tab[b.sd], tab[b.se], tab[b.sf]));
+    return (uint8)(as_uint4((uchar16)(x.even, y.even)), as_uint4((uchar16)(x.odd, y.odd)));
+}
+inline int sq_iq4xs(const __global uchar* t, uint r, uint s, uint h) { return ((const __global char*)t)[8u + s * 4u + r]; }"#, ..DOT_FORMAT },
+    DotFormat { kind: 11, name: "iq2xxs", groups: "1u", d: "0.125f", args: ", $H, tab", src: r#"
+inline uint8 raw_iq2xxs(const __global uchar* t, uint r, uint p, uint h) {
+    const __global uint2* a = (const __global uint2*)(t + 40u + p * 64u + r * 16u);
+    return (uint8)(a[0], a[1], 0u, 0u, 0u, 0u);
+}
+inline uint4 sub_iq2xxs(uint i, uint g, uint q, const __local ushort* tab) {
+    uint a = tab[(i & 255u)], b = tab[((i >> 8) & 255u)];
+    g = SIGNS_iq2xxs(g);
+    return iq_signed(iq2_bytes((uint4)(a, a >> 8, b, b >> 8)), (uint4)(g, g >> 4, g >> 8, g >> 12));
+}
+inline uint8 opened_iq2xxs(uint8 v, uint p, uint h, const __local ushort* tab) {
+    return (uint8)(sub_iq2xxs(v.s0 >> (16u * h), v.s2 >> (16u * h), v.s4 >> (4u * h), tab),
+                   sub_iq2xxs(v.s1 >> (16u * h), v.s3 >> (16u * h), v.s4 >> (4u * h + 8u), tab));
+}
+inline int sq_iq2xxs(const __global uchar* t, uint r, uint s, uint h) { return t[8u + s * 4u + r]; }"#, ..DOT_FORMAT },
+    DotFormat { kind: 12, name: "iq2xs", groups: "2u", halves: true, d: "0.125f", args: ", $H, tab", src: r#"
+inline uint8 raw_iq2xs(const __global uchar* t, uint r, uint p, uint h) {
+    const __global uint2* a = (const __global uint2*)(t + 40u + p * 64u + r * 16u);
+    return (uint8)(a[0], a[1], 0u, 0u, 0u, 0u);
+}
+inline uint4 sub_iq2xs(uint i, uint g, uint q, const __local ushort* tab) {
+    uint a = tab[(i & 255u) | ((g & 0x80u) << 1)], b = tab[((i >> 8) & 255u) | ((g & 0x8000u) >> 7)];
+    g = SIGNS_iq2xs(g);
+    return iq_signed(iq2_bytes((uint4)(a, a >> 8, b, b >> 8)), (uint4)(g, g >> 4, g >> 8, g >> 12));
+}
+inline uint8 opened_iq2xs(uint8 v, uint p, uint h, const __local ushort* tab) {
+    return (uint8)(sub_iq2xs(v.s0 >> (16u * h), v.s2 >> (16u * h), v.s4 >> (4u * h), tab),
+                   sub_iq2xs(v.s1 >> (16u * h), v.s3 >> (16u * h), v.s4 >> (4u * h + 8u), tab));
+}
+inline int sq_iq2xs(const __global uchar* t, uint r, uint s, uint h) { return (int)SCALE_iq2xs(t[8u + s * 4u + r], h); }"#, ..DOT_FORMAT },
+    DotFormat { kind: 13, name: "iq2s", groups: "2u", halves: true, d: "0.125f", args: ", $H, tab", src: r#"
+inline uint8 raw_iq2s(const __global uchar* t, uint r, uint p, uint h) {
+    const __global uint2* a = (const __global uint2*)(t + 40u + p * 64u + r * 16u);
+    return (uint8)(a[0], a[1], *(const __global ushort*)(t + 296u + p * 8u + r * 2u), 0u, 0u, 0u);
+}
+inline uint4 sub_iq2s(uint i, uint g, uint q, const __local ushort* tab) {
+    uint a = tab[(i & 255u) | ((q & 3u) << 8)], b = tab[((i >> 8) & 255u) | ((q & 12u) << 6)];
+    g = SIGNS_iq2s(g);
+    return iq_signed(iq2_bytes((uint4)(a, a >> 8, b, b >> 8)), (uint4)(g, g >> 4, g >> 8, g >> 12));
+}
+inline uint8 opened_iq2s(uint8 v, uint p, uint h, const __local ushort* tab) {
+    return (uint8)(sub_iq2s(v.s0 >> (16u * h), v.s2 >> (16u * h), v.s4 >> (4u * h), tab),
+                   sub_iq2s(v.s1 >> (16u * h), v.s3 >> (16u * h), v.s4 >> (4u * h + 8u), tab));
+}
+inline int sq_iq2s(const __global uchar* t, uint r, uint s, uint h) { return (int)SCALE_iq2xs(t[8u + s * 4u + r], h); }"#, ..DOT_FORMAT },
+    DotFormat { kind: 14, name: "iq3xxs", groups: "1u", d: "0.25f", args: ", $H, tab", src: r#"
+inline uint8 raw_iq3xxs(const __global uchar* t, uint r, uint p, uint h) {
+    const __global uint2* a = (const __global uint2*)(t + 40u + p * 64u + r * 16u);
+    return (uint8)(a[0], a[1], *(const __global uint2*)(t + 296u + p * 32u + r * 8u), 0u, 0u);
+}
+inline uint4 sub_iq3xxs(uint i, uint g, uint q, const __local ushort* tab) {
+    uint4 c = (uint4)(tab[(i & 255u)], tab[((i >> 8) & 255u)], tab[((i >> 16) & 255u)], tab[(i >> 24)]);
+    return iq_signed(iq3xxs_bytes(c), (uint4)(g, g >> 4, g >> 8, g >> 12));
+}
+inline uint8 opened_iq3xxs(uint8 v, uint p, uint h, const __local ushort* tab) {
+    return (uint8)(sub_iq3xxs(h ? v.s1 : v.s0, v.s4 >> (16u * h), v.s6 >> (4u * h), tab),
+                   sub_iq3xxs(h ? v.s3 : v.s2, v.s5 >> (16u * h), v.s6 >> (4u * h + 8u), tab));
+}
+inline int sq_iq3xxs(const __global uchar* t, uint r, uint s, uint h) { return t[8u + s * 4u + r]; }"#, ..DOT_FORMAT },
+    DotFormat { kind: 15, name: "iq3s", groups: "1u", args: ", $H, tab", src: r#"
+inline uint8 raw_iq3s(const __global uchar* t, uint r, uint p, uint h) {
+    const __global uint2* a = (const __global uint2*)(t + 40u + p * 64u + r * 16u);
+    return (uint8)(a[0], a[1], *(const __global uint2*)(t + 296u + p * 32u + r * 8u), *(const __global ushort*)(t + 424u + p * 8u + r * 2u), 0u);
+}
+inline uint4 sub_iq3s(uint i, uint g, uint q, const __local ushort* tab) {
+    uint4 c = (uint4)(tab[(i & 255u) | ((q >> 0u) & 1u) << 8], tab[((i >> 8) & 255u) | ((q >> 1u) & 1u) << 8], tab[((i >> 16) & 255u) | ((q >> 2u) & 1u) << 8], tab[(i >> 24) | ((q >> 3u) & 1u) << 8]);
+    return iq_signed(iq3s_bytes(c), (uint4)(g, g >> 4, g >> 8, g >> 12));
+}
+inline uint8 opened_iq3s(uint8 v, uint p, uint h, const __local ushort* tab) {
+    return (uint8)(sub_iq3s(h ? v.s1 : v.s0, v.s4 >> (16u * h), v.s6 >> (4u * h), tab),
+                   sub_iq3s(h ? v.s3 : v.s2, v.s5 >> (16u * h), v.s6 >> (4u * h + 8u), tab));
+}
+inline int sq_iq3s(const __global uchar* t, uint r, uint s, uint h) { return t[8u + s * 4u + r]; }"#, ..DOT_FORMAT },
 ];
 
 const DOT_HELPERS: &str = r#"
+#define ONES 0x01010101u
 // c + the sum of four products of signed bytes
 inline int dp(uint a, uint b, int c) {
     int d;
@@ -3392,17 +3747,33 @@ __kernel void dotv_$X$NAME(
     uint lid = get_local_id(0), rg = get_group_id(0);
     uint r = lid >> 3, s = lid & 7u, p = s >> 1, h = s & 1u, row = rg * 4u + r;$TASK_ONE
     __local float red[32];
+#if $LUT
+    // Local memory gives the values several times faster than the constant table; it is filled 16 bytes at a time.
+    __local uint4 tab16[$LUT / 8];
+    __local ushort* tab = (__local ushort*)tab16;
+    for (uint i = lid; i < $LUT / 8; i += (uint)get_local_size(0)) tab16[i] = ((__constant uint4*)T_$NAME)[i];
+    barrier(CLK_LOCAL_MEM_FENCE);
+#endif
     float acc = 0.0f;
     if (row < rows) {
         const __global uchar* t = tiles + (ulong)(rg * bpr) * (ulong)stride;
         const __global uint4* x = xq + p * 4u + h;
         for (uint b = 0; b < bpr; ++b, t += stride, x += 16) {
-            uint8 w = opened_$NAME(raw_$NAME(t, r, p, h), p);
+            uint8 w = opened_$NAME(raw_$NAME(t, r, p, h), p$ARGS_ONE);
             uint4 e = x[0], o = x[2];
             int a = dp(w.s0, e.s0, dp(w.s1, e.s1, dp(w.s2, e.s2, dp(w.s3, e.s3, 0))));
             int c = dp(w.s4, o.s0, dp(w.s5, o.s1, dp(w.s6, o.s2, dp(w.s7, o.s3, 0))));
-            float f = vload_half(r, (const __global half*)t) * (float)(sq_$NAME(t, r, p * 2u, h) * a + sq_$NAME(t, r, p * 2u + 1u, h) * c);
-#if $MIN
+            int sa = sq_$NAME(t, r, p * 2u, h), sc = sq_$NAME(t, r, p * 2u + 1u, h);
+#if $MIN == 2
+            // Scale and minimum of 16 values in one byte.
+            int ea = dp(ONES, e.s0, dp(ONES, e.s1, dp(ONES, e.s2, dp(ONES, e.s3, 0))));
+            int oa = dp(ONES, o.s0, dp(ONES, o.s1, dp(ONES, o.s2, dp(ONES, o.s3, 0))));
+            float f = vload_half(r, (const __global half*)t) * (float)((sa & 15) * a + (sc & 15) * c);
+            f -= vload_half(r, (const __global half*)(t + 8u)) * (float)((sa >> 4) * ea + (sc >> 4) * oa);
+#else
+            float f = vload_half(r, (const __global half*)t) * $D * (float)(sa * a + sc * c);
+#endif
+#if $MIN == 1
             f -= vload_half(r, (const __global half*)(t + 8u)) * (float)((int)t[48u + lid] * sums[b * 8u + s]);
 #endif
             acc = fma(f, xs[b], acc);
@@ -3425,12 +3796,14 @@ const DOT_MANY_SRC: &str = r#"
 #undef TOKS
 #undef TH
 #undef RW
+#undef ST
 #undef RS
 #undef ASK
 #define TOKS $TOKS
 #define TH (2 * TOKS)
 #define RW (128 / TH)
-#define RS ((64 * $G + TH - 1) / TH)
+#define ST ($HALVES ? 1u : $G)
+#define RS ((64 * ST + TH - 1) / TH)
 #define ASK(at, pair) \
     _Pragma("unroll") for (uint n = 0; n < RW; ++n) nw[n] = raw_$NAME(wt[n] + (at) * stride, wr[n] & 3u, pair, wh[n]); \
     _Pragma("unroll") for (uint n = 0; n < 2u; ++n) nx[n] = xp[n][(at) * 16u + (pair) * 4u];
@@ -3453,12 +3826,19 @@ __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void dot$TOKS_$X$NAME(
     uint tu = TOK_AT(min(tok0 + (lid >> 1), last_tok)), tf = TOK_AT(min(tok0 + lid, last_tok));
     __local uint4 la[16 * 16];
     __local uint8 lb[16 * (TOKS / 8)];
-    __local $SC lsc[8 * $G * 16];
+    __local $SC lsc[8 * ST * 16];
     __local uchar4 lmn[8 * 16];
     __local short8 lsum[8 * (TOKS / 8)];
     __local float4 ld[16];
     __local float4 lm[16];
     __local float8 lx[TOKS / 8];
+#if $LUT
+    // Local memory gives the values several times faster than the constant table; it is filled 16 bytes at a time.
+    __local uint4 tab16[$LUT / 8];
+    __local ushort* tab = (__local ushort*)tab16;
+    for (uint i = lid; i < $LUT / 8; i += (uint)get_local_size(0)) tab16[i] = ((__constant uint4*)T_$NAME)[i];
+    barrier(CLK_LOCAL_MEM_FENCE);
+#endif
     float8 c0 = (float8)0.0f, c1 = (float8)0.0f, c2 = (float8)0.0f, c3 = (float8)0.0f;
 
     // What this thread brings: 16 values of two sub-blocks of a row, 16 of a token.
@@ -3488,10 +3868,10 @@ __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void dot$TOKS_$X$NAME(
         float f = 0.0f;
         #pragma unroll
         for (uint n = 0; n < RS; ++n) {
-            uint id = min(lid + n * TH, 64u * $G - 1u);
-            s[n] = ((const __global uint2*)(tiles + (ulong)(min((row0 >> 2) + id / (4u * $G), last_tile) * bpr + b) * (ulong)stride + ($MIN ? 16u : 8u)))[id % (4u * $G)];
+            uint id = min(lid + n * TH, 64u * ST - 1u);
+            s[n] = ((const __global uint2*)(tiles + (ulong)(min((row0 >> 2) + id / (4u * ST), last_tile) * bpr + b) * (ulong)stride + ($MIN ? 16u : 8u)))[id % (4u * ST)];
         }
-#if $MIN
+#if $MIN == 1
         uint2 mn[RS];
         int4 u = *(const __global int4*)(sums + (tu * bpr + b) * 8u + (lid & 1u) * 4u);
         #pragma unroll
@@ -3511,13 +3891,13 @@ __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void dot$TOKS_$X$NAME(
         #pragma unroll
         for (uint n = 0; n < RS; ++n) {
             uint id = lid + n * TH;
-            if (id < 64u * $G) {
-                __local uint* o = (__local uint*)lsc + (id % (4u * $G)) * 32u + id / (4u * $G);
+            if (id < 64u * ST) {
+                __local uint* o = (__local uint*)lsc + (id % (4u * ST)) * 32u + id / (4u * ST);
                 o[0] = s[n].s0;
                 o[16] = s[n].s1;
             }
         }
-#if $MIN
+#if $MIN == 1
         #pragma unroll
         for (uint n = 0; n < RS; ++n) {
             uint id = lid + n * TH;
@@ -3541,17 +3921,22 @@ __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void dot$TOKS_$X$NAME(
             o[2 * TOKS] = (short)u.s2;
             o[3 * TOKS] = (short)u.s3;
         }
+#endif
+#if $MIN
         if (lid < 16u) lm[lid] = vload_half4(0, (const half*)&dm);
 #endif
-        if (lid < 16u) ld[lid] = vload_half4(0, (const half*)&dd);
+        if (lid < 16u) ld[lid] = vload_half4(0, (const half*)&dd) * $D;
         if (lid < TOKS) ((__local float*)lx)[lid] = f;
 
         int8 p0 = (int8)0, p1 = (int8)0, p2 = (int8)0, p3 = (int8)0;
+#if $MIN
+        int8 m0 = (int8)0, m1 = (int8)0, m2 = (int8)0, m3 = (int8)0;
+#endif
         #pragma unroll 1
         for (uint pr = 0; pr < 4u; ++pr) {
             #pragma unroll
             for (uint n = 0; n < RW; ++n) {
-                uint8 v = opened_$NAME(nw[n], pr);
+                uint8 v = opened_$NAME(nw[n], pr$ARGS_MANY);
                 __local uint* o = (__local uint*)la + wh[n] * 256u + wr[n];
                 o[0] = v.s0;
                 o[64] = v.s1;
@@ -3585,7 +3970,22 @@ __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void dot$TOKS_$X$NAME(
                     q2 = dp8(a.s2, v, q2);
                     q3 = dp8(a.s3, v, q3);
                 }
+#if $HALVES
+                int4 sc = ((convert_int4(lsc[(pr * 2u + (g >> 1)) * 16u + rt]) >> (int4)(4 * (int)(g & 1u))) & 15) * 2 + 1;
+#else
                 int4 sc = convert_int4(lsc[(pr * 2u * $G + g) * 16u + rt]);
+#endif
+#if $MIN == 2
+                int8 sum = (int8)0;
+                #pragma unroll
+                for (uint k = g * (8u / $G); k < (g + 1u) * (8u / $G); ++k) sum = dp8(ONES, lb[k * (TOKS / 8u) + ct], sum);
+                int4 mc = sc >> 4;
+                sc &= 15;
+                m0 += mc.s0 * sum;
+                m1 += mc.s1 * sum;
+                m2 += mc.s2 * sum;
+                m3 += mc.s3 * sum;
+#endif
                 p0 += sc.s0 * q0;
                 p1 += sc.s1 * q1;
                 p2 += sc.s2 * q2;
@@ -3599,8 +3999,7 @@ __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void dot$TOKS_$X$NAME(
         c1 += fx * (d.s1 * convert_float8(p1));
         c2 += fx * (d.s2 * convert_float8(p2));
         c3 += fx * (d.s3 * convert_float8(p3));
-#if $MIN
-        int8 m0 = (int8)0, m1 = (int8)0, m2 = (int8)0, m3 = (int8)0;
+#if $MIN == 1
         #pragma unroll
         for (uint g = 0; g < 8u; ++g) {
             int4 a = convert_int4(lmn[g * 16u + rt]);
@@ -3610,6 +4009,8 @@ __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void dot$TOKS_$X$NAME(
             m2 += a.s2 * v;
             m3 += a.s3 * v;
         }
+#endif
+#if $MIN
         float4 e = lm[rt];
         c0 -= fx * (e.s0 * convert_float8(m0));
         c1 -= fx * (e.s1 * convert_float8(m1));
@@ -4532,7 +4933,7 @@ mod tests {
     }
 
     /// Kind, bytes of a tile, bytes of scales at its start.
-    const FORMATS: [(GpuMatKind, usize, usize); 8] = [
+    const FORMATS: [(GpuMatKind, usize, usize); N_KINDS] = [
         (GpuMatKind::Q4, 592, 16),
         (GpuMatKind::Q4_0, 576, 64),
         (GpuMatKind::Q4_1, 640, 128),
@@ -4541,6 +4942,14 @@ mod tests {
         (GpuMatKind::I2S { scale: 0.7 }, 256, 0),
         (GpuMatKind::Q6, 840, 8),
         (GpuMatKind::Q8, 1096, 8),
+        (GpuMatKind::Q3K, 456, 8),
+        (GpuMatKind::Q2K, 336, 16),
+        (GpuMatKind::IQ4XS, 552, 8),
+        (GpuMatKind::IQ2XXS, 296, 8),
+        (GpuMatKind::IQ2XS, 296, 8),
+        (GpuMatKind::IQ2S, 328, 8),
+        (GpuMatKind::IQ3XXS, 424, 8),
+        (GpuMatKind::IQ3S, 456, 8),
     ];
 
     fn random_tiles(rng: &mut Rng, n: usize, stride: usize, scales: usize) -> Vec<u8> {
@@ -4566,7 +4975,7 @@ mod tests {
     }
 
     unsafe fn expert_matrices(api: &OpenClApi, dev: ClDeviceId, name: &str) {
-        let (ctx, q, _, kernels) = init_opencl_context(api, dev, 64, 2, true).unwrap();
+        let (ctx, q, _, kernels) = init_opencl_context(api, dev, 64, 2, true, &[true; N_KINDS]).unwrap();
         let moe = kernels.moe.as_ref().unwrap();
         let (mut rng, mut used) = (Rng(11), 0usize);
         let (rows, bpr, experts, tokens) = (148usize, 2usize, 3usize, 20usize);
@@ -4617,6 +5026,54 @@ mod tests {
         }
     }
 
+    /// Every format, from the bytes of a file to the product on the card, against the weights as `gguf` reads them.
+    #[test]
+    fn formats_give_the_weights_of_the_file() {
+        use GgmlType::*;
+        let Some(api) = OpenClApi::load() else { return };
+        for dev in list_gpu_devices_with_api(&api) {
+            // SAFETY: every buffer is as large as the kernels need, and all are released with the context at exit.
+            unsafe {
+                let (ctx, q, _, kernels) = init_opencl_context(&api, dev.device_id, 64, 2, false, &[true; N_KINDS]).unwrap();
+                let (mut rng, mut used) = (Rng(5), 0usize);
+                let (rows, cols) = (22usize, 512usize);
+                let x: Vec<f32> = (0..cols).map(|_| rng.float()).collect();
+                let xb = alloc_copy_f32(&api, ctx, &x, &mut used).unwrap();
+                let out = alloc_rw(&api, ctx, 32 * 4, &mut used).unwrap();
+                for t in [Q4_0, Q4_1, Q5_0, Q4K, Q5K, Q6K, Q3K, Q2K, IQ4XS, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S] {
+                    let (values, bytes) = t.block_geometry();
+                    let mut raw: Vec<u8> = (0..rows * cols / values * bytes).map(|_| (rng.next() >> 9) as u8).collect();
+                    for b in raw.chunks_exact_mut(bytes) {
+                        // Where the halves of a block are.
+                        let halves: &[usize] = match t {
+                            Q6K => &[208],
+                            Q3K => &[108],
+                            Q2K => &[80, 82],
+                            Q4K | Q5K | Q4_1 => &[0, 2],
+                            _ => &[0],
+                        };
+                        halves.iter().for_each(|&at| b[at..at + 2].copy_from_slice(&rng.half()));
+                    }
+                    let mut w = vec![0f32; rows * cols];
+                    crate::gguf::dequantize_row_slice(&raw, t, &mut w);
+                    let want: Vec<f32> = w.chunks(cols).map(|w| w.iter().zip(&x).map(|(w, x)| w * x).sum()).collect();
+                    let tiles = match t {
+                        IQ2XXS => TiledMatrix::pack_iq2_tiles_from_raw::<0, 64>(&raw, rows, cols),
+                        IQ2XS => TiledMatrix::pack_iq2_tiles_from_raw::<1, 72>(&raw, rows, cols),
+                        IQ2S => TiledMatrix::pack_iq2_tiles_from_raw::<2, 80>(&raw, rows, cols),
+                        IQ3XXS => TiledMatrix::pack_iq3_tiles_from_raw::<false>(&raw, rows, cols),
+                        IQ3S => TiledMatrix::pack_iq3_tiles_from_raw::<true>(&raw, rows, cols),
+                        _ => TiledMatrix::from_gguf_raw(&raw, t, rows, cols, false),
+                    };
+                    let mat = upload_tiled_matrix(&api, ctx, &kernels, &tiles, &mut used).unwrap();
+                    assert_eq!(Some(mat.buf.bytes), card_bytes(t, rows, cols, false), "{t:?}");
+                    enqueue_matmul(&api, q, &kernels, &mat, &xb, &out, 1, 0, rows);
+                    assert_near(&want, &read(&api, q, &out, rows), 2e-5, &format!("{}, {t:?}", dev.name));
+                }
+            }
+        }
+    }
+
     /// On every card of this computer, many tokens at once must give what one token at a time gives.
     #[test]
     fn many_tokens_equal_one_by_one() {
@@ -4629,7 +5086,7 @@ mod tests {
 
     unsafe fn matmul_and_attention(api: &OpenClApi, dev: ClDeviceId, name: &str) {
         let hd = 64usize;
-        let (ctx, q, _, kernels) = init_opencl_context(api, dev, hd, 2, false).unwrap();
+        let (ctx, q, _, kernels) = init_opencl_context(api, dev, hd, 2, false, &[true; N_KINDS]).unwrap();
         // An error in their text would only turn them off. NVIDIA cards before 2016 (sm_61) fail here for a good reason.
         assert_eq!(kernels.dot.is_some(), name.contains("NVIDIA") || name.contains("Tesla"), "{name}: whole-number kernels");
         let (mut rng, mut used) = (Rng(7), 0usize);

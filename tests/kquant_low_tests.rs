@@ -5,7 +5,7 @@ use beebit::gguf::{dequantize_row_slice, f16_to_f32, f32_to_f16, GgmlType};
 use beebit::simd::{
     gemm_tile4_q4_batch_flat, gemm_tile4_q5k_batch_flat, gemm_tile4_q6_batch_flat, gemm_tile4_q8_0_batch_flat, gemv_tile4_q4, gemv_tile4_q5k, gemv_tile4_q6, gemv_tile4_q8_0, gemv_tile4_q8_0_scalar,
     iq_unpacked_tile_bytes, quantize_f32_to_q8_0, quantize_f32_to_q8k, tiles_from_bytes, Q8KBlock, Q8_0SuperBlock, Tile4x256Q4,
-    Tile4x256Q5K, Tile4x256Q6, Tile4x256Q8_0, TiledMatrix,
+    Tile4x256IQ4XS, Tile4x256Q2K, Tile4x256Q3K, Tile4x256Q5K, Tile4x256Q6, Tile4x256Q8_0, TiledMatrix,
 };
 
 /// One test switches SIMD off for the whole program: it takes `write`, the others `read`.
@@ -492,5 +492,51 @@ fn gpu_order_is_the_same_without_simd() {
         let plain = all();
         beebit::simd::set_force_scalar(std::env::var_os("BEEBIT_SCALAR").is_some());
         assert!(!fast.is_empty() && fast == plain, "{dtype:?}");
+    }
+}
+
+/// `Q2_K`, `Q3_K` and `IQ4_XS` in the order of the graphics card, read as its kernels do, give the weights of the file.
+/// With and without SIMD.
+#[test]
+fn low_bit_gpu_order_gives_the_weights() {
+    let _simd = SIMD.write().unwrap_or_else(|e| e.into_inner());
+    let half = |t: &[u8], at: usize| f16_to_f32(u16::from_le_bytes([t[at], t[at + 1]]));
+    let (rows, cols) = (7usize, 512usize);
+    for dtype in [GgmlType::Q2K, GgmlType::Q3K, GgmlType::IQ4XS] {
+        let raw = rows_raw(dtype, rows, cols);
+        let mut want = vec![0f32; rows * cols];
+        beebit::gguf::dequantize_row_slice(&raw, dtype, &mut want);
+        let m = TiledMatrix::from_gguf_raw(&raw, dtype, rows, cols, false);
+        for scalar in [true, false] {
+            beebit::simd::set_force_scalar(scalar || std::env::var_os("BEEBIT_SCALAR").is_some());
+            let tiles: Vec<Vec<u8>> = match &m {
+                TiledMatrix::Q2K { data, .. } => tiles_from_bytes::<Tile4x256Q2K>(data).iter().map(|t| t.for_gpu().to_vec()).collect(),
+                TiledMatrix::Q3K { data, .. } => tiles_from_bytes::<Tile4x256Q3K>(data).iter().map(|t| t.for_gpu().to_vec()).collect(),
+                TiledMatrix::IQ4XS { data, .. } => tiles_from_bytes::<Tile4x256IQ4XS>(data).iter().map(|t| t.for_gpu().to_vec()).collect(),
+                _ => panic!("{dtype:?}: another layout"),
+            };
+            for (i, &want) in want.iter().enumerate() {
+                let (row, col) = (i / cols, i % cols);
+                let (t, r, e) = (&tiles[row / 4 * (cols / 256) + col / 256], row % 4, col % 256);
+                let (c, j, s) = (e / 32, e % 32, e / 16);
+                let pair = |at: usize| (t[at + c / 4 * 128 + r * 32 + j] >> (2 * (c % 4))) & 3;
+                let got = match dtype {
+                    GgmlType::Q2K => {
+                        let sc = t[16 + 4 * s + r];
+                        half(t, 2 * r) * (sc & 15) as f32 * pair(80) as f32 - half(t, 8 + 2 * r) * (sc >> 4) as f32
+                    }
+                    GgmlType::Q3K => {
+                        let q = (pair(72) | ((t[328 + r * 32 + j] >> c) & 1) << 2) as f32 - 4.0;
+                        half(t, 2 * r) * (t[8 + 4 * s + r] as i8) as f32 * q
+                    }
+                    _ => {
+                        let at = (t[40 + c / 2 * 128 + r * 32 + j] >> (4 * (c % 2))) & 15;
+                        half(t, 2 * r) * (t[8 + 4 * c + r] as i8) as f32 * beebit::gguf::KVALUES_IQ4NL[at as usize] as f32
+                    }
+                };
+                assert!((got - want).abs() <= 1e-5 * want.abs().max(0.01), "{dtype:?} row {row} value {col}: {got} vs {want}, scalar {scalar}");
+            }
+        }
+        beebit::simd::set_force_scalar(std::env::var_os("BEEBIT_SCALAR").is_some());
     }
 }
