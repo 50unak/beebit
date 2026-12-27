@@ -231,8 +231,8 @@ The best kernels for the CPU are chosen when the program starts.
 | Any other 64-bit CPU | Plain Rust code, several times slower |
 | OpenCL 1.2 GPU, optional | NVIDIA MX230, Intel UHD 620 |
 
-`BEEBIT_SCALAR=1` turns SIMD off, `BEEBIT_NO_AVX512=1` turns AVX-512 off. Gemma, Phi, Qwen3.5, Ministral and all mixture-of-experts
-models run on the CPU only.
+`BEEBIT_SCALAR=1` turns SIMD off, `BEEBIT_NO_AVX512=1` turns AVX-512 off. Gemma, Phi, Qwen3.5, Ministral and Muse run on the CPU only.
+A model that is too large for one graphics card is shared among all that have their own memory; `--gpu-device N` uses only card `N`.
 
 | `--mode` | What it does |
 | --- | --- |

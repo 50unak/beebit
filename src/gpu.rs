@@ -806,6 +806,11 @@ pub struct GpuEngine {
     rows: (usize, Vec<u32>),
     /// `BEEBIT_GPU_TEST_STOP=N`: the card stops for real before batch `N` (for tests).
     test_stop: usize,
+    /// Place of `layers[0]` in the model, and whether the cards together hold all layers.
+    first_layer: usize,
+    whole: bool,
+    /// The card with the layers after these. The last card has the head.
+    next: Option<Box<GpuEngine>>,
 }
 
 unsafe impl Send for GpuEngine {}
@@ -886,7 +891,57 @@ impl Drop for GpuEngine {
     }
 }
 
+/// `BEEBIT_GPU_CARDS=0,1`: use exactly these cards, whatever fits where (for tests and measuring).
+pub fn fixed_cards() -> Vec<usize> {
+    std::env::var("BEEBIT_GPU_CARDS").map_or(Vec::new(), |v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+}
+
 impl GpuEngine {
+    /// The other cards with their own memory, the best first, for a model that does not fit on this one.
+    pub fn other_cards(&self) -> Vec<usize> {
+        let mut devs = list_gpu_devices_with_api(&self.api);
+        devs.retain(|d| d.index != self.device.index && !d.is_unified_memory);
+        devs.sort_by_key(|d| std::cmp::Reverse(d.vram_bytes.saturating_mul(d.compute_units as u64)));
+        devs.iter().map(|d| d.index).collect()
+    }
+
+    /// Joins cards that hold the layers of a model in this order. `None`: no card has any.
+    pub fn join(cards: Vec<GpuEngine>) -> Option<GpuEngine> {
+        let mut cards: Vec<GpuEngine> = cards.into_iter().filter(|c| !c.layers.is_empty()).collect();
+        let all: usize = cards.iter().map(|c| c.layers.len()).sum();
+        let mut end = all;
+        let mut chain: Option<GpuEngine> = None;
+        while let Some(mut c) = cards.pop() {
+            end -= c.layers.len();
+            (c.first_layer, c.whole) = (end, all == c.cfg.num_layers);
+            if chain.is_some() {
+                c.test_stop = 0;
+            }
+            c.next = chain.map(Box::new);
+            chain = Some(c);
+        }
+        chain
+    }
+
+    fn chain(&self) -> impl Iterator<Item = &GpuEngine> {
+        std::iter::successors(Some(self), |c| c.next.as_deref())
+    }
+
+    /// Names of all cards.
+    pub fn names(&self) -> String {
+        self.chain().map(|c| c.device.name.as_str()).collect::<Vec<_>>().join(" + ")
+    }
+
+    /// Bytes in use on all cards.
+    pub fn vram_used(&self) -> usize {
+        self.chain().map(|c| c.vram_used_bytes).sum()
+    }
+
+    /// Whether the card with the first layer has the table of words, so that it needs only their numbers.
+    pub fn has_words(&self) -> bool {
+        self.next.is_none() && self.lm_head.is_some()
+    }
+
     /// Initializes an OpenCL GPU runtime for `cfg` + `rope` if a suitable GPU is present.
     /// Returns `Ok(None)` when `mode == CpuOnly`, no OpenCL driver exists, or `Auto` determines
     /// the GPU is integrated/low-CU/slower than CPU (so `auto` never regresses below CPU speed).
@@ -1030,13 +1085,16 @@ impl GpuEngine {
             answers: RefCell::default(),
             rows: (0, Vec::new()),
             test_stop: std::env::var("BEEBIT_GPU_TEST_STOP").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            first_layer: 0,
+            whole: false,
+            next: None,
         }))
     }
 
     /// Why the card stopped, if it did. Nothing it gave since then may be used.
     pub fn stop_reason(&self) -> Option<String> {
         match self.api.fault.load(Ordering::Relaxed) {
-            0 => None,
+            0 => self.next.as_ref().and_then(|n| n.stop_reason()),
             NO_ANSWER => Some("no answer".to_string()),
             e => Some(format!("OpenCL error {e}")),
         }
@@ -1200,11 +1258,12 @@ impl GpuEngine {
 
     /// Tokens of a prompt that are read at once.
     pub fn batch_tokens(&self) -> usize {
-        self.device.batch_tokens()
+        self.chain().map(|c| c.device.batch_tokens()).min().unwrap_or(64)
     }
 
+    /// Layers on all cards.
     pub fn num_layers(&self) -> usize {
-        self.layers.len()
+        self.chain().map(|c| c.layers.len()).sum()
     }
 
     pub fn remaining_vram_budget(&self) -> usize {
@@ -1397,8 +1456,9 @@ impl GpuEngine {
 
     /// Layers with experts: those with the experts on the card, and all.
     pub fn expert_layers(&self) -> (usize, usize) {
-        let card = self.layers.iter().filter(|l| matches!(l.ffn, Some(GpuFfn::Experts(_)))).count();
-        (card, card + self.layers.iter().filter(|l| matches!(l.ffn, Some(GpuFfn::Host(_)))).count())
+        let layers = || self.chain().flat_map(|c| &c.layers);
+        let card = layers().filter(|l| matches!(l.ffn, Some(GpuFfn::Experts(_)))).count();
+        (card, card + layers().filter(|l| matches!(l.ffn, Some(GpuFfn::Host(_)))).count())
     }
 
     /// Uploads `lm_head` (`RowMatrixQ8`: native `Q8_0` or `Q6_K`) + `output_norm` to GPU for exact
@@ -1408,6 +1468,9 @@ impl GpuEngine {
         head: &RowMatrixQ8,
         output_norm: &[f32],
     ) -> Result<bool, String> {
+        if let Some(ref mut n) = self.next {
+            return n.try_upload_lm_head(head, output_norm);
+        }
         let n_groups = 512usize;
         let tile = std::mem::size_of::<Tile4x256Q6>();
         let (tile_rows, bpr) = (head.rows.div_ceil(4), head.cols.div_ceil(256));
@@ -1543,7 +1606,7 @@ impl GpuEngine {
             let (mut kb, mut vb) = (vec![0i8; n], vec![0i8; n]);
             let (mut ks, mut vs) = (vec![0f32; n / KV_Q8_GROUP], vec![0f32; n / KV_Q8_GROUP]);
             for (l, gl) in self.layers.iter().enumerate() {
-                kv.read_rows_q8(l, 0, [(&mut kb, &mut ks), (&mut vb, &mut vs)]);
+                kv.read_rows_q8(self.first_layer + l, 0, [(&mut kb, &mut ks), (&mut vb, &mut vs)]);
                 for (mem, bytes, scales) in [(gl.kv_k.mem, &kb, &ks), (gl.kv_v.mem, &vb, &vs)] {
                     self.write(mem, bytes);
                     self.write_at(mem, self.cfg.max_seq_len * self.cfg.kv_dim, scales);
@@ -1553,13 +1616,16 @@ impl GpuEngine {
         } else {
             let (mut k_rows, mut v_rows) = (vec![0u16; n], vec![0u16; n]);
             for (l, gl) in self.layers.iter().enumerate() {
-                kv.read_rows_f16(l, 0, &mut k_rows, &mut v_rows);
+                kv.read_rows_f16(self.first_layer + l, 0, &mut k_rows, &mut v_rows);
                 self.write(gl.kv_k.mem, &k_rows);
                 self.write(gl.kv_v.mem, &v_rows);
                 self.wait_until_left(0);
             }
         }
         self.rows = (matched_tokens, Vec::new());
+        if let Some(ref mut n) = self.next {
+            n.upload_kv_prefix(kv, matched_tokens);
+        }
     }
 
     /// Downloads newly computed KV prefix `[start_pos .. end_pos]` from GPU VRAM -> CPU `KvCache`
@@ -1567,7 +1633,10 @@ impl GpuEngine {
     /// `false`: the card has stopped and `kv` did not get them.
     pub fn download_kv_range(&mut self, kv: &mut KvCache, start_pos: usize, end_pos: usize) -> bool {
         if end_pos <= start_pos {
-            return !self.api.stopped();
+            return self.stop_reason().is_none();
+        }
+        if self.next.as_mut().is_some_and(|n| !n.download_kv_range(kv, start_pos, end_pos)) {
+            return false;
         }
         let off = start_pos * self.cfg.kv_dim;
         let n = (end_pos - start_pos) * self.cfg.kv_dim;
@@ -1581,7 +1650,7 @@ impl GpuEngine {
                 {
                     return false;
                 }
-                kv.write_rows_q8(l, start_pos, [(&kb, &ks), (&vb, &vs)]);
+                kv.write_rows_q8(self.first_layer + l, start_pos, [(&kb, &ks), (&vb, &vs)]);
             }
         } else {
             let (mut k_rows, mut v_rows) = (vec![0u16; n], vec![0u16; n]);
@@ -1589,7 +1658,7 @@ impl GpuEngine {
                 if !self.read([(gl.kv_k.mem, off * 2), (gl.kv_v.mem, off * 2)], [&mut k_rows, &mut v_rows]) {
                     return false;
                 }
-                kv.write_rows_f16(l, start_pos, &k_rows, &v_rows);
+                kv.write_rows_f16(self.first_layer + l, start_pos, &k_rows, &v_rows);
             }
         }
         let (first, rows) = &mut self.rows;
@@ -1600,7 +1669,8 @@ impl GpuEngine {
         true
     }
 
-    /// Runs `B` tokens (`xs_host`: length `B * d`) through ALL GPU-offloaded layers `0..self.layers.len()`.
+    /// Runs `B` tokens (`xs_host`: length `B * d`) through the layers of all cards. While a card works on this batch,
+    /// the one before it can already take the next.
     /// If `readback_x == true`, reads final hidden states back into `xs_host` (for hybrid CPU tail).
     pub fn forward_layers_batch(
         &mut self,
@@ -1614,8 +1684,11 @@ impl GpuEngine {
         let xs = &mut xs_host[..b * self.cfg.hidden_size];
         self.write(self.buf_x.mem, xs);
         self.run_all_layers(b, start_pos, pool);
-        if readback_x {
-            self.read([(self.buf_x.mem, 0)], [xs]);
+        if (readback_x || self.next.is_some()) && !self.read([(self.buf_x.mem, 0)], [&mut *xs]) {
+            return;
+        }
+        if let Some(ref mut n) = self.next {
+            n.forward_layers_batch(xs, b, start_pos, readback_x, pool);
         }
     }
 
@@ -1651,8 +1724,12 @@ impl GpuEngine {
     pub fn few_like_one(&self) -> bool {
         let Some(dot) = &self.kernels.dot else { return false };
         let whole = |m: &GpuMatrix| !dot.few[m.kind.index()][0].is_null();
+        let head = |h: &GpuLmHead| match &h.weights {
+            HeadWeights::Rows(_) => true,
+            HeadWeights::Tiles(m) => whole(m),
+        };
         !self.kernels.attn_one.is_null()
-            && matches!(&self.lm_head, Some(h) if match &h.weights { HeadWeights::Rows(_) => true, HeadWeights::Tiles(m) => whole(m) })
+            && self.next.as_ref().map_or(self.lm_head.as_ref().is_some_and(head), |n| n.few_like_one())
             && self.layers.iter().all(|l| {
                 [&l.wq, &l.wk, &l.wv, &l.wo].into_iter().all(whole)
                     && match &l.ffn {
@@ -1671,6 +1748,9 @@ impl GpuEngine {
 
     /// The scores that `enqueue_logits` made for its token `row`.
     pub fn read_logits_row(&self, row: usize, logits: &mut Vec<f32>) {
+        if let Some(ref n) = self.next {
+            return n.read_logits_row(row, logits);
+        }
         let head = self.lm_head.as_ref().expect("GPU lm_head not uploaded");
         logits.resize(head.vocab_size, 0.0);
         self.read([(head.logits.mem, row * head.vocab_size * 4)], [&mut logits[..]]);
@@ -1678,6 +1758,9 @@ impl GpuEngine {
 
     /// `output_norm` and the head for `b` tokens of `buf_x`, `FEW` at most, into the rows of `head.logits`.
     pub fn enqueue_logits(&self, tok_idx: usize, b: usize) {
+        if let Some(ref n) = self.next {
+            return n.enqueue_logits(tok_idx, b);
+        }
         assert!(b <= FEW);
         let head = self.lm_head.as_ref().expect("GPU lm_head not uploaded");
         let d = self.cfg.hidden_size;
@@ -1729,6 +1812,9 @@ impl GpuEngine {
 
     /// The same for `b` tokens from `tok_idx` on, `FEW` at most.
     pub fn gpu_argmax_few(&self, tok_idx: usize, b: usize) -> Vec<(u32, f32)> {
+        if let Some(ref n) = self.next {
+            return n.gpu_argmax_few(tok_idx, b);
+        }
         self.enqueue_logits(tok_idx, b);
         let head = self.lm_head.as_ref().expect("GPU lm_head not uploaded");
         let (ak, n) = (self.kernels.argmax, head.n_groups);
@@ -1782,7 +1868,7 @@ impl GpuEngine {
         });
         match host.next() {
             // With layers on the processor after these, the engine counts the time of both together.
-            Some(disk) if self.layers.len() == self.cfg.num_layers => pool.step(b, disk, || self.enqueue_all_layers(b, start_pos, pool)),
+            Some(disk) if self.whole => pool.step(b, disk, || self.enqueue_all_layers(b, start_pos, pool)),
             _ => self.enqueue_all_layers(b, start_pos, pool),
         }
     }

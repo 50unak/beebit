@@ -682,6 +682,17 @@ fn moe_on_the_card_matches_the_processor() {
             if tag == "q4_k" {
                 check("all on the card", GpuLayersMode::All, 3, 3);
                 check("two layers on the card", GpuLayersMode::Exact(2), 2, 2);
+                // The same card twice stands for two cards: the same bits.
+                for (most, on_card) in [("3", 3), ("1", 1)] {
+                    std::env::set_var("BEEBIT_GPU_EXPERTS", most);
+                    let one = scores(GpuLayersMode::All);
+                    std::env::set_var("BEEBIT_GPU_CARDS", format!("{0},{0}", dev.index));
+                    let two = scores(GpuLayersMode::All);
+                    std::env::remove_var("BEEBIT_GPU_CARDS");
+                    std::env::remove_var("BEEBIT_GPU_EXPERTS");
+                    assert_eq!((two.1, two.2), (3, (on_card, 3)), "{}", dev.name);
+                    assert!(one.0 == two.0, "{}: two cards give other scores than one", dev.name);
+                }
             }
             drop(gguf);
             let _ = std::fs::remove_file(&path);

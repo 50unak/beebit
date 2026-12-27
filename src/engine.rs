@@ -1864,13 +1864,15 @@ impl Engine {
         }
 
         // Initialize universal OpenCL GPU backend if requested & available
-        let mut gpu_opt = match GpuEngine::try_init(&cfg, &rope, moe_params.as_ref(), &formats, gpu_mode, gpu_device, pool) {
+        let start_card = |device| match GpuEngine::try_init(&cfg, &rope, moe_params.as_ref(), &formats, gpu_mode, device, pool) {
             Ok(g) => g,
             Err(err) => {
-                eprintln!("[BeeBit GPU] Warning: GPU init failed ({err}), falling back to CPU.");
+                eprintln!("[BeeBit GPU] Warning: GPU init failed ({err}).");
                 None
             }
         };
+        let fixed = crate::gpu::fixed_cards();
+        let mut cards: Vec<GpuEngine> = start_card(fixed.first().copied().or(gpu_device)).into_iter().collect();
         let max_gpu_layers = match gpu_mode {
             GpuLayersMode::CpuOnly => 0,
             GpuLayersMode::Auto | GpuLayersMode::All => num_layers,
@@ -1882,17 +1884,34 @@ impl Engine {
             + cfg.q_dim * cfg.hidden_size
             + 3 * cfg.hidden_size * cfg.intermediate_size;
         let est_layer_mb = (num_layers * params_per_layer * 9) / (16 * 1024 * 1024);
-        let use_streaming = gpu_opt.is_none()
+        let use_streaming = cards.is_empty()
             && moe_params.is_none()
             && !cfg.needs_cpu_layers()
             && ram_budget_mb.is_some_and(|mb| mb < est_layer_mb + 64);
-        let on_card = match (&moe_params, &gpu_opt) {
-            (Some(p), Some(g)) => {
-                let head = if max_gpu_layers == num_layers { lm_head_q8.as_ref().unwrap_or(&token_embd_q8).data.len() } else { 0 };
-                CardPlan::new(gguf, p, &cfg, max_gpu_layers, prefer_q4, g.remaining_vram_budget().saturating_sub(head) as u64)
+        let plan = |cards: &[GpuEngine]| {
+            let head = if max_gpu_layers == num_layers { lm_head_q8.as_ref().unwrap_or(&token_embd_q8).data.len() } else { 0 };
+            let mut rooms: Vec<u64> = cards.iter().map(|g| g.remaining_vram_budget() as u64).collect();
+            if let Some(last) = rooms.last_mut() {
+                *last = last.saturating_sub(head as u64);
             }
-            _ => CardPlan::default(),
+            CardPlan::new(gguf, moe_params.as_ref(), &cfg, max_gpu_layers, prefer_q4, &rooms)
         };
+        let mut on_card = plan(&cards);
+        // Other cards help only a model that is too large for the first: every token goes through all of them in turn.
+        let more = match cards.first() {
+            Some(_) if !fixed.is_empty() => fixed[1..].to_vec(),
+            Some(g) if gpu_device.is_none() => g.other_cards(),
+            _ => Vec::new(),
+        };
+        for device in more {
+            if on_card.fits && fixed.is_empty() {
+                break;
+            }
+            if let Some(g) = start_card(Some(device)) {
+                cards.push(g);
+                on_card = plan(&cards);
+            }
+        }
         let moe_store = match moe_params {
             Some(ref p) => moe_expert_store(gguf, p, num_layers, &on_card, ram_budget_mb, (max_seq_len * cfg.kv_bytes_per_token()) as u64)?,
             None => None,
@@ -1914,7 +1933,8 @@ impl Engine {
         } else {
             let mut layers = Vec::with_capacity(num_layers);
             let mut resident_layer_bytes = 0usize;
-            let mut gpu_full = gpu_opt.is_none() || max_gpu_layers == 0;
+            let mut gpu_full = cards.is_empty() || max_gpu_layers == 0;
+            let mut card = 0;
 
             for l in 0..num_layers {
                 // The card opens the packed IQ formats itself.
@@ -2004,7 +2024,7 @@ impl Engine {
 
                 // Try GPU offload first: if it fits in VRAM, upload directly and keep 0 bytes in CPU RAM!
                 if !gpu_full && l < max_gpu_layers {
-                    if let Some(ref mut g) = gpu_opt {
+                    {
                         let up_down = match moe_here {
                             Some(_) => None,
                             None => Some([
@@ -2012,25 +2032,36 @@ impl Engine {
                                 load_tiled(gguf, &mut file, &down_name, prefer_q4)?,
                             ]),
                         };
-                        match g.try_push_layer(
-                            &norms.attn_norm,
-                            norms.q_norm.as_deref(),
-                            norms.k_norm.as_deref(),
-                            norms.q_bias.as_deref(),
-                            norms.k_bias.as_deref(),
-                            norms.v_bias.as_deref(),
-                            norms.attn_sub_norm.as_deref(),
-                            &norms.ffn_norm,
-                            norms.ffn_sub_norm.as_deref(),
-                            &wq,
-                            &wk,
-                            &wv,
-                            &wo,
-                            up_down.as_ref().map(|[up, down]| [&w_gate, up, down]),
-                        ) {
+                        let planned = on_card.card.get(l).copied().unwrap_or(card);
+                        card = card.max(planned);
+                        let pushed = loop {
+                            let r = cards[card].try_push_layer(
+                                &norms.attn_norm,
+                                norms.q_norm.as_deref(),
+                                norms.k_norm.as_deref(),
+                                norms.q_bias.as_deref(),
+                                norms.k_bias.as_deref(),
+                                norms.v_bias.as_deref(),
+                                norms.attn_sub_norm.as_deref(),
+                                &norms.ffn_norm,
+                                norms.ffn_sub_norm.as_deref(),
+                                &wq,
+                                &wk,
+                                &wv,
+                                &wo,
+                                up_down.as_ref().map(|[up, down]| [&w_gate, up, down]),
+                            );
+                            match r {
+                                Ok(false) if card + 1 < cards.len() => card += 1,
+                                r => break r,
+                            }
+                        };
+                        let g = &mut cards[card];
+                        match pushed {
                             Ok(true) => {
                                 if let Some(p) = moe_here {
                                     let sent = on_card.experts.get(l) == Some(&true)
+                                        && card == planned
                                         && ExpertSource::open(gguf, l, hidden_size, p, prefer_q4)
                                             .map_err(|e| e.to_string())
                                             .and_then(|src| g.upload_experts(&src, pool))
@@ -2196,6 +2227,7 @@ impl Engine {
             let mut gpu_vram_bytes = 0usize;
             let mut gpu_device_name = None;
 
+            let mut gpu_opt = GpuEngine::join(cards);
             if let Some(ref mut g) = gpu_opt {
                 gpu_layers = g.num_layers();
                 if gpu_layers == num_layers {
@@ -2204,13 +2236,8 @@ impl Engine {
                         gpu_has_lm_head = true;
                     }
                 }
-                gpu_vram_bytes = g.vram_used_bytes;
-                gpu_device_name = Some(g.device.name.clone());
-            }
-            if gpu_layers == 0 {
-                gpu_opt = None;
-                gpu_device_name = None;
-                gpu_vram_bytes = 0;
+                gpu_vram_bytes = g.vram_used();
+                gpu_device_name = Some(g.names());
             }
 
             let fast_head = if gpu_has_lm_head {
@@ -2428,7 +2455,7 @@ impl Engine {
     /// Runs `tokens` through all layers on the card. `tied`: it looks up the words in its own head.
     fn run_on_card(&self, g: &mut GpuEngine, tokens: &[u32], pos: usize, tied: bool, scratch: &mut DecodeScratch, pool: &SubCorePool) {
         g.note_tokens(tokens, pos);
-        if tied {
+        if tied && g.has_words() {
             return g.forward_tied_gpu_hidden_only(tokens, pos, pool);
         }
         let (b, d) = (tokens.len(), self.cfg.hidden_size);
@@ -2515,7 +2542,7 @@ impl Engine {
             if let Some(ref g_mtx) = self.gpu {
                 let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
                 g.note_tokens(&[token_id], pos);
-                let best = if self.lm_head_q8.is_none() {
+                let best = if self.lm_head_q8.is_none() && g.has_words() {
                     g.forward_tied_gpu_argmax(&[token_id], pos, 0, pool)
                 } else {
                     self.token_embd_q8.dequantize_row(token_id as usize, &mut scratch.x);
@@ -3021,16 +3048,12 @@ impl Engine {
             return;
         }
         let tokens = &tokens[..tokens.len().min(self.cfg.max_seq_len - start_pos)];
-        if self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head && self.lm_head_q8.is_none() {
+        if self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head {
             if let Some(ref g_mtx) = self.gpu {
                 let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
-                g.note_tokens(tokens, start_pos);
                 let batch_cap = g.batch_tokens();
-                let mut offset = 0usize;
-                while offset < tokens.len() {
-                    let b = (tokens.len() - offset).min(batch_cap);
-                    g.forward_tied_gpu_hidden_only(&tokens[offset..offset + b], start_pos + offset, pool);
-                    offset += b;
+                for (i, part) in tokens.chunks(batch_cap).enumerate() {
+                    self.run_on_card(&mut g, part, start_pos + i * batch_cap, self.lm_head_q8.is_none(), scratch, pool);
                 }
                 return;
             }
@@ -3087,7 +3110,7 @@ impl Engine {
                 let batch_cap = g.batch_tokens();
                 let mut offset = 0usize;
                 let mut best = (0, 0.0);
-                if self.lm_head_q8.is_none() {
+                if self.lm_head_q8.is_none() && g.has_words() {
                     while offset + batch_cap < tokens.len() {
                         g.forward_tied_gpu_hidden_only(
                             &tokens[offset..offset + batch_cap],
@@ -5444,43 +5467,94 @@ struct CardPlan {
     experts: Vec<bool>,
     /// Bytes in the file of the other matrices that go there.
     rest: u64,
+    /// The card of every layer, when there are several.
+    card: Vec<usize>,
+    /// Everything has room.
+    fits: bool,
 }
 
 impl CardPlan {
-    /// `room`: bytes free on the card without the output head. Attention, its past and the head come first: they are
-    /// small and work on every token. The experts of the first layers fill what is left.
-    fn new(gguf: &GgufFile, p: &MoeParams, cfg: &ModelConfig, layers: usize, prefer_q4: bool, room: u64) -> Self {
+    /// `rooms`: bytes free on every card, on the last one without the output head. Attention, its past and the head come
+    /// first: they are small and work on every token. The experts of the first layers fill what is left.
+    fn new(gguf: &GgufFile, moe: Option<&MoeParams>, cfg: &ModelConfig, layers: usize, prefer_q4: bool, rooms: &[u64]) -> Self {
+        if rooms.is_empty() {
+            return Self::default();
+        }
         let mut rest = vec![(0u64, 0u64); layers];
         for t in gguf.tensors.values() {
             let Some((l, name)) = t.name.strip_prefix("blk.").and_then(|n| n.split_once('.')) else { continue };
             let Some(r) = l.parse::<usize>().ok().and_then(|l| rest.get_mut(l)) else { continue };
-            if name.contains("_exps") || name.starts_with("ffn_") {
+            if moe.is_some() && (name.contains("_exps") || name.starts_with("ffn_")) {
                 continue;
             }
-            let vector = t.rows() <= 1;
-            match crate::gpu::card_bytes(t.ggml_type, t.rows(), t.cols(), prefer_q4) {
-                Some(b) if !vector => r.0 += b as u64,
-                None if !vector => return Self::default(),
-                _ => {}
+            if t.rows() > 1 {
+                r.0 += match crate::gpu::card_bytes(t.ggml_type, t.rows(), t.cols(), prefer_q4) {
+                    Some(b) => b as u64,
+                    None if moe.is_some() => return Self { fits: true, ..Self::default() },
+                    // It becomes tiles of 8 bits at most.
+                    None => (t.rows().next_multiple_of(4) * t.cols().next_multiple_of(256)) as u64 * 34 / 32,
+                };
             }
             r.1 += t.byte_len as u64;
         }
         let past = (cfg.max_seq_len * cfg.kv_bytes_per_token()) as u64 / cfg.num_layers.max(1) as u64;
         // Norms, biases, routers.
-        let small = 64 * cfg.hidden_size as u64 + 4 * (p.n_expert * cfg.hidden_size) as u64;
-        let Some(mut left) = room.checked_sub(rest.iter().map(|r| r.0 + past + small).sum()) else { return Self::default() };
+        let small = 64 * cfg.hidden_size as u64 + 4 * (moe.map_or(0, |p| p.n_expert) * cfg.hidden_size) as u64;
         // `BEEBIT_GPU_EXPERTS=N`: at most the experts of the first `N` layers (for tests and measuring).
         let most = std::env::var("BEEBIT_GPU_EXPERTS").ok().and_then(|v| v.parse().ok()).unwrap_or(layers);
-        let experts = (0..layers.min(most))
-            .map(|l| match ExpertSource::card_bytes(gguf, l, p, prefer_q4) {
-                Some(b) if b <= left => {
-                    left -= b;
-                    true
-                }
-                _ => false,
-            })
-            .collect();
-        Self { experts, rest: rest.iter().map(|r| r.1).sum() }
+        let base: Vec<u64> = rest.iter().map(|r| r.0 + past + small).collect();
+        let experts: Vec<Option<u64>> =
+            (0..layers).map(|l| moe.filter(|_| l < most).and_then(|p| ExpertSource::card_bytes(gguf, l, p, prefer_q4))).collect();
+        let card = share_layers(&base.iter().zip(&experts).map(|(b, e)| b + e.unwrap_or(0)).collect::<Vec<_>>(), rooms);
+        let mut left = rooms.to_vec();
+        let mut fits = true;
+        for (b, &c) in base.iter().zip(&card) {
+            fits &= *b <= left[c];
+            left[c] = left[c].saturating_sub(*b);
+        }
+        if !fits && rooms.len() == 1 {
+            return Self::default();
+        }
+        // Layers that find no room stay in memory, so nothing may be counted as gone from there.
+        let gone = if fits { rest.iter().map(|r| r.1).sum() } else { 0 };
+        let experts = experts.iter().zip(&card).map(|(e, &c)| match e {
+            Some(b) if *b <= left[c] => {
+                left[c] -= b;
+                true
+            }
+            Some(_) => {
+                fits = false;
+                false
+            }
+            None => false,
+        });
+        Self { experts: experts.collect(), rest: gone, card, fits }
+    }
+}
+
+/// Shares layers of these sizes among cards with this much room, in order: the same part of every card when all fit,
+/// else every card is filled and the last one gets what remains.
+fn share_layers(sizes: &[u64], rooms: &[u64]) -> Vec<usize> {
+    let fill = |caps: &[u64]| {
+        let (mut c, mut used) = (0, 0);
+        let card: Vec<usize> = sizes.iter().map(|s| {
+            while c + 1 < caps.len() && used + s > caps[c] {
+                (c, used) = (c + 1, 0);
+            }
+            used += s;
+            c
+        }).collect();
+        (card, c + 1 < caps.len() || used <= caps[c])
+    };
+    let (need, all) = (sizes.iter().sum::<u64>(), rooms.iter().sum::<u64>().max(1));
+    let half = sizes.iter().max().map_or(0, |m| m / 2);
+    let mut even: Vec<u64> = rooms.iter().map(|&r| r.min((need as u128 * r as u128 / all as u128) as u64 + half)).collect();
+    if let (Some(e), Some(r)) = (even.last_mut(), rooms.last()) {
+        *e = *r;
+    }
+    match fill(&even) {
+        (card, true) => card,
+        _ => fill(rooms).0,
     }
 }
 
@@ -5598,5 +5672,22 @@ mod attn_group_tests {
         }
         // Llama/Ministral on 4 threads: one pass per KV head.
         assert_eq!(attn_group_size(8, 4, 4), 4);
+    }
+
+    #[test]
+    fn layers_are_shared_among_cards() {
+        let count = |sizes: &[u64], rooms: &[u64]| {
+            let card = share_layers(sizes, rooms);
+            assert!(card.windows(2).all(|w| w[0] <= w[1]), "{card:?}");
+            (0..rooms.len()).map(|c| card.iter().filter(|&&x| x == c).count()).collect::<Vec<_>>()
+        };
+        assert_eq!(count(&[10; 48], &[500]), [48]);
+        assert_eq!(count(&[10; 48], &[500, 500]), [24, 24]);
+        assert_eq!(count(&[10; 30], &[400, 200]), [20, 10]);
+        // Just enough room, then too little: the last card gets the rest.
+        assert_eq!(count(&[10; 48], &[245, 240]), [24, 24]);
+        assert_eq!(count(&[10; 48], &[255, 200]), [25, 23]);
+        // A card too small for a single layer.
+        assert_eq!(count(&[10; 4], &[5, 100]), [0, 4]);
     }
 }
