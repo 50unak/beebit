@@ -1227,6 +1227,22 @@ fn test_radix_kv_cache_disk_persistence_and_exact_restore() {
         }
     }
 
+    // The rows the card gets and gives back: every value at its place, no rounding on the way.
+    let mut copy = KvCache::new(&cfg_q8);
+    for l in 0..cfg.num_layers {
+        let (mut kb, mut vb) = (vec![0i8; len], vec![0i8; len]);
+        let (mut ks, mut vs) = (vec![0f32; len / 32], vec![0f32; len / 32]);
+        kv_q8.read_rows_q8(l, 0, [(&mut kb, &mut ks), (&mut vb, &mut vs)]);
+        kv_q8.read_rows_f16(l, 0, &mut k_back, &mut v_back);
+        for (half, bytes, scales) in [(&k_back, &kb, &ks), (&v_back, &vb, &vs)] {
+            assert!((0..len).all(|i| half[i] == f32_to_f16(bytes[i] as f32 * scales[i / 32])));
+        }
+        let half = len / 2;
+        copy.write_rows_q8(l, 0, [(&kb[..half], &ks[..half / 32]), (&vb[..half], &vs[..half / 32])]);
+        copy.write_rows_q8(l, 16, [(&kb[half..], &ks[half / 32..]), (&vb[half..], &vs[half / 32..])]);
+    }
+    assert!(copy.kq == kv_q8.kq && copy.vq == kv_q8.vq && copy.ks == kv_q8.ks && copy.vs == kv_q8.vs);
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 

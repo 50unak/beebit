@@ -12,7 +12,7 @@ use crate::gguf::{GgmlType, KVALUES_IQ4NL};
 use crate::memory::AlignedBytes;
 use crate::moe::{ExpertSource, MoeFfn, MoeGating, MoeParams, MoeScratch};
 use crate::simd::{
-    gemv_tile4_q4, quantize_f32_to_q8k, tiles_from_bytes, Q8KBlock, RowFormat, RowMatrixQ8, TileFormat, Tile4x256Q4,
+    gemv_tile4_q4, quantize_f32_to_q8k, tiles_from_bytes, Q8KBlock, RowFormat, KV_Q8_GROUP, RowMatrixQ8, TileFormat, Tile4x256Q4,
     Tile4x256Q4_0, Tile4x256Q4_1, Tile4x256Q5K, Tile4x256Q5_0, Tile4x256Q6, Tile4x256Q8, Tile4x256IQ2S, Tile4x256IQ2XS, Tile4x256IQ2XXS, Tile4x256IQ3S, Tile4x256IQ3XXS, Tile4x256IQ4XS, Tile4x256Q2K, Tile4x256Q3K,
     TiledMatrix,
 };
@@ -952,7 +952,7 @@ impl GpuEngine {
         used[GpuMatKind::Q4.index()] = true;
         used[GpuMatKind::Q6.index()] = true;
         formats.iter().filter_map(|t| kind_of(*t)).for_each(|k| used[k.index()] = true);
-        let (ctx, queue, program, kernels) = unsafe { init_opencl_context(&api, device.device_id, cfg.head_dim, cfg.num_heads / cfg.num_kv_heads, moe.is_some(), &used)? };
+        let (ctx, queue, program, kernels) = unsafe { init_opencl_context(&api, device.device_id, cfg.head_dim, cfg.num_heads / cfg.num_kv_heads, cfg.kv_q8.then_some(cfg.max_seq_len * cfg.kv_dim), moe.is_some(), &used)? };
 
         // In Auto mode, run a quick (~15 ms) 14 MiB Q4 GEMV probe comparing GPU vs CPU throughput.
         // Only engage GPU when it is measurably faster (>= 1.15x) than this machine's CPU!
@@ -1109,6 +1109,11 @@ impl GpuEngine {
 
     /// Sends `data` to the card without waiting.
     fn write<T: Copy>(&self, mem: ClMem, data: &[T]) {
+        self.write_at(mem, 0, data);
+    }
+
+    /// The same from byte `off` of the buffer on.
+    fn write_at<T: Copy>(&self, mem: ClMem, off: usize, data: &[T]) {
         if self.api.stopped() {
             return;
         }
@@ -1118,7 +1123,7 @@ impl GpuEngine {
             let bytes = std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data)).to_vec();
             let src = bytes.as_ptr() as *const c_void;
             let err = (self.api.clEnqueueWriteBuffer)(
-                self.queue, mem, CL_FALSE, 0, bytes.len(), src, 0, ptr::null(), &mut ev as *mut ClEvent as *mut c_void,
+                self.queue, mem, CL_FALSE, off, bytes.len(), src, 0, ptr::null(), &mut ev as *mut ClEvent as *mut c_void,
             );
             if self.api.check(err) {
                 self.pending.borrow_mut().push_back((ev, bytes));
@@ -1227,7 +1232,8 @@ impl GpuEngine {
         wo: &TiledMatrix,
         ffn: Option<[&TiledMatrix; 3]>,
     ) -> Result<bool, String> {
-        let kv_bytes_each = self.cfg.max_seq_len * self.cfg.kv_dim * 2; // F16 u16
+        let kv_values = self.cfg.max_seq_len * self.cfg.kv_dim;
+        let kv_bytes_each = if self.cfg.kv_q8 { kv_values + kv_values / KV_Q8_GROUP * 4 } else { kv_values * 2 };
         let mats = || [wq, wk, wv, wo].into_iter().chain(ffn.into_iter().flatten());
         let weight_bytes: usize = mats().map(TiledMatrix::byte_len).sum();
         let norm_bytes = (attn_norm.len()
@@ -1532,13 +1538,26 @@ impl GpuEngine {
             return;
         }
         let n = matched_tokens * self.cfg.kv_dim;
-        let (mut k_rows, mut v_rows) = (vec![0u16; n], vec![0u16; n]);
-        for (l, gl) in self.layers.iter().enumerate() {
-            // The GPU keeps `[pos][kv_dim]` rows.
-            kv.read_rows_f16(l, 0, &mut k_rows, &mut v_rows);
-            self.write(gl.kv_k.mem, &k_rows);
-            self.write(gl.kv_v.mem, &v_rows);
-            self.wait_until_left(0);
+        // The GPU keeps `[pos][kv_dim]` rows.
+        if self.cfg.kv_q8 {
+            let (mut kb, mut vb) = (vec![0i8; n], vec![0i8; n]);
+            let (mut ks, mut vs) = (vec![0f32; n / KV_Q8_GROUP], vec![0f32; n / KV_Q8_GROUP]);
+            for (l, gl) in self.layers.iter().enumerate() {
+                kv.read_rows_q8(l, 0, [(&mut kb, &mut ks), (&mut vb, &mut vs)]);
+                for (mem, bytes, scales) in [(gl.kv_k.mem, &kb, &ks), (gl.kv_v.mem, &vb, &vs)] {
+                    self.write(mem, bytes);
+                    self.write_at(mem, self.cfg.max_seq_len * self.cfg.kv_dim, scales);
+                }
+                self.wait_until_left(0);
+            }
+        } else {
+            let (mut k_rows, mut v_rows) = (vec![0u16; n], vec![0u16; n]);
+            for (l, gl) in self.layers.iter().enumerate() {
+                kv.read_rows_f16(l, 0, &mut k_rows, &mut v_rows);
+                self.write(gl.kv_k.mem, &k_rows);
+                self.write(gl.kv_v.mem, &v_rows);
+                self.wait_until_left(0);
+            }
         }
         self.rows = (matched_tokens, Vec::new());
     }
@@ -1550,14 +1569,28 @@ impl GpuEngine {
         if end_pos <= start_pos {
             return !self.api.stopped();
         }
-        let off = start_pos * self.cfg.kv_dim * 2;
+        let off = start_pos * self.cfg.kv_dim;
         let n = (end_pos - start_pos) * self.cfg.kv_dim;
-        let (mut k_rows, mut v_rows) = (vec![0u16; n], vec![0u16; n]);
-        for (l, gl) in self.layers.iter().enumerate() {
-            if !self.read([(gl.kv_k.mem, off), (gl.kv_v.mem, off)], [&mut k_rows, &mut v_rows]) {
-                return false;
+        if self.cfg.kv_q8 {
+            let (mut kb, mut vb) = (vec![0i8; n], vec![0i8; n]);
+            let (mut ks, mut vs) = (vec![0f32; n / KV_Q8_GROUP], vec![0f32; n / KV_Q8_GROUP]);
+            let scales = self.cfg.max_seq_len * self.cfg.kv_dim + off / KV_Q8_GROUP * 4;
+            for (l, gl) in self.layers.iter().enumerate() {
+                if !self.read([(gl.kv_k.mem, off), (gl.kv_v.mem, off)], [&mut kb, &mut vb])
+                    || !self.read([(gl.kv_k.mem, scales), (gl.kv_v.mem, scales)], [&mut ks, &mut vs])
+                {
+                    return false;
+                }
+                kv.write_rows_q8(l, start_pos, [(&kb, &ks), (&vb, &vs)]);
             }
-            kv.write_rows_f16(l, start_pos, &k_rows, &v_rows);
+        } else {
+            let (mut k_rows, mut v_rows) = (vec![0u16; n], vec![0u16; n]);
+            for (l, gl) in self.layers.iter().enumerate() {
+                if !self.read([(gl.kv_k.mem, off * 2), (gl.kv_v.mem, off * 2)], [&mut k_rows, &mut v_rows]) {
+                    return false;
+                }
+                kv.write_rows_f16(l, start_pos, &k_rows, &v_rows);
+            }
         }
         let (first, rows) = &mut self.rows;
         if start_pos <= *first && end_pos > *first {
@@ -2684,6 +2717,7 @@ unsafe fn init_opencl_context(
     dev: ClDeviceId,
     head_dim: usize,
     gqa: usize,
+    kv8: Option<usize>,
     moe: bool,
     used: &[bool; N_KINDS],
 ) -> Result<(ClContext, ClCommandQueue, ClProgram, GpuKernels), String> {
@@ -2705,7 +2739,7 @@ unsafe fn init_opencl_context(
     let one_local = keys * gqa * (head_dim + 4) + 8 * head_dim + 8;
     let one = head_dim > 0 && head_dim % 32 == 0 && head_dim <= 256 && one_local as u64 <= local_mem;
     let src = kernel_source(attn_nq > 0, one, moe, used);
-    let opts = format!("-cl-fast-relaxed-math -DHD={head_dim} -DNQ={attn_nq} -DGQ={gqa}");
+    let opts = format!("-cl-fast-relaxed-math -DHD={head_dim} -DNQ={attn_nq} -DGQ={gqa} -DKV8={} -DKV_SC={}u", u8::from(kv8.is_some()), kv8.unwrap_or(0));
     let program = match build_program(api, ctx, dev, &src, &opts) {
         Ok(p) => p,
         Err(e) => {
@@ -2755,7 +2789,7 @@ unsafe fn init_opencl_context(
         gemv,
         gemm,
         qk_rope_kv: make_k("qk_norm_rope_kv_store")?,
-        gqa_attn: make_k("gqa_attention_f16")?,
+        gqa_attn: make_k("gqa_attention")?,
         attn_batch: if attn_nq > 0 { make_k("attn_batch")? } else { ptr::null_mut() },
         attn_one: if one { make_k("attn_one")? } else { ptr::null_mut() },
         attn_join: if one { make_k("attn_join")? } else { ptr::null_mut() },
@@ -2953,8 +2987,43 @@ fn attn_group_queries(head_dim: usize, gqa: usize, local_mem: usize) -> usize {
 }
 
 /// Full text of the program: the fixed kernels, one batch kernel for each weight format, batch attention.
+/// The past in the card's memory, `[pos][kv_dim]`: 16-bit floats or, with `KV8`, signed bytes and behind all `KV_SC` of
+/// them one float for every 32 values, `value = byte * float` as in `quantize_kv_q8`. Places are counted in values.
+const KV_HELPERS: &str = r#"
+#if KV8
+typedef char kv_t;
+typedef uint4 kv_raw;
+inline const __global float* kv_scales(const __global kv_t* kv) { return (const __global float*)(kv + KV_SC); }
+inline float kv_read1(const __global kv_t* kv, uint at) { return (float)kv[at] * kv_scales(kv)[at >> 5]; }
+inline float4 kv_read4(const __global kv_t* kv, uint at) {
+    return convert_float4(((const __global char4*)kv)[at >> 2]) * kv_scales(kv)[at >> 5];
+}
+inline kv_raw kv_raw8(const __global kv_t* kv, uint at) {
+    return (uint4)(((const __global uint2*)kv)[at >> 3], as_uint(kv_scales(kv)[at >> 5]), 0u);
+}
+inline float8 kv_open8(kv_raw v) { return convert_float8(as_char8(v.xy)) * as_float(v.z); }
+// Puts a head of `v` into the past; all threads of the group come here.
+inline void kv_store(__global kv_t* kv, uint at, const __local float* v, uint tid) {
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float top = 0.0f;
+    for (uint i = tid & ~31u, end = i + 32u; i < end; ++i) top = fmax(top, fabs(v[i]));
+    float scale = top / 127.0f, inv = (scale > 1e-30f) ? 1.0f / scale : 0.0f;
+    kv[at + tid] = convert_char(clamp(round(v[tid] * inv), -127.0f, 127.0f));
+    if ((tid & 31u) == 0u) ((__global float*)(kv + KV_SC))[(at + tid) >> 5] = scale;
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+#else
+typedef half kv_t;
+typedef ushort8 kv_raw;
+inline float kv_read1(const __global kv_t* kv, uint at) { return vload_half(at, kv); }
+inline float4 kv_read4(const __global kv_t* kv, uint at) { return vload_half4(at >> 2, kv); }
+inline kv_raw kv_raw8(const __global kv_t* kv, uint at) { return ((const __global ushort8*)kv)[at >> 3]; }
+inline float8 kv_open8(kv_raw v) { return vload_half8(0, (const half*)&v); }
+#endif
+"#;
+
 fn kernel_source(with_attn: bool, with_one: bool, moe: bool, used: &[bool; N_KINDS]) -> String {
-    let mut src = String::from(OPENCL_KERNEL_SRC);
+    let mut src = format!("{KV_HELPERS}{OPENCL_KERNEL_SRC}");
     src.push_str(GEMM_HELPERS);
     src.push_str(IQ_HELPERS);
     src.push_str(&format!("__constant float IQ4[16] = {{{}}};\n", KVALUES_IQ4NL.map(|v| format!("{v}.0f")).join(", ")));
@@ -3285,8 +3354,8 @@ const ATTN_ONE_SRC: &str = r#"
 #define KR (GQ > 4 ? 16 : 32)
 __kernel __attribute__((reqd_work_group_size(HD / 2, 1, 1))) void attn_one(
     const __global float* q,
-    const __global half* kv_k,
-    const __global half* kv_v,
+    const __global kv_t* kv_k,
+    const __global kv_t* kv_v,
     __global float* parts,
     uint num_heads,
     uint kv_dim,
@@ -3305,8 +3374,7 @@ __kernel __attribute__((reqd_work_group_size(HD / 2, 1, 1))) void attn_one(
     __local float ls[KR * GQ];
     __local float4 la[2 * HD4];
     __local float lsum[2];
-    const __global half* k = kv_k + hkv * HD + w * 4u;
-    const __global half* v = kv_v + hkv * HD + w * 4u;
+    uint at = hkv * HD + w * 4u;
     float4 qv[GQ], acc[GQ];
     float best[GQ], sum[GQ];
     for (uint g = 0; g < GQ; ++g) {
@@ -3319,7 +3387,7 @@ __kernel __attribute__((reqd_work_group_size(HD / 2, 1, 1))) void attn_one(
     for (uint t0 = seg * seg_keys; t0 < stop; t0 += KR) {
         uint n = min((uint)KR, stop - t0), from = side * (KR / 2), to = min(from + KR / 2, n);
         for (uint i = from; i < to; ++i) {
-            float4 x = vload_half4(0, k + (ulong)(t0 + i) * kv_dim);
+            float4 x = kv_read4(kv_k, (t0 + i) * kv_dim + at);
             for (uint g = 0; g < GQ; ++g) part[i * GQ + g][w] = dot(qv[g], x);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -3338,7 +3406,7 @@ __kernel __attribute__((reqd_work_group_size(HD / 2, 1, 1))) void attn_one(
             acc[g] *= keep;
         }
         for (uint i = from; i < to; ++i) {
-            float4 x = vload_half4(0, v + (ulong)(t0 + i) * kv_dim);
+            float4 x = kv_read4(kv_v, (t0 + i) * kv_dim + at);
             for (uint g = 0; g < GQ; ++g) {
                 float e = exp(ls[i * GQ + g] - best[g]);
                 sum[g] += e;
@@ -3402,12 +3470,11 @@ const ATTN_BATCH_SRC: &str = r#"
 #define TH (2 * NQ)
 // 8 values of the past in one read
 #define READS (32 * (HD / 8) / TH)
-inline float8 open8(ushort8 v) { return vload_half8(0, (const half*)&v); }
 inline float4 open4(ushort4 v) { return vload_half4(0, (const half*)&v); }
 __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void attn_batch(
     const __global float* q,
-    const __global ushort* kv_k,
-    const __global ushort* kv_v,
+    const __global kv_t* kv_k,
+    const __global kv_t* kv_v,
     __global float* out,
     uint num_heads,
     uint kv_dim,
@@ -3444,24 +3511,21 @@ __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void attn_batch(
     for (uint i = 0; i < 4u; ++i) for (uint j = 0; j < HD / 32; ++j) acc[i][j] = (float4)0.0f;
     float4 best = (float4)-1e30f, sum = (float4)0.0f;
     uint end = start_pos + min(tok0 + NT, b_cnt);
-    const __global ushort8* keys = (const __global ushort8*)(kv_k + hkv * HD);
-    const __global ushort8* vals = (const __global ushort8*)(kv_v + hkv * HD);
-    uint step = kv_dim / 8u;
 
     for (uint t0 = 0; t0 < end; t0 += 32u) {
-        ushort8 rk[READS], rv[READS];
+        kv_raw rk[READS], rv[READS];
         #pragma unroll
         for (uint n = 0; n < READS; ++n) {
             uint id = lid + n * TH;
-            uint at = min(t0 + id / (HD / 8), end - 1u) * step + id % (HD / 8);
-            rk[n] = keys[at];
-            rv[n] = vals[at];
+            uint at = min(t0 + id / (HD / 8), end - 1u) * kv_dim + hkv * HD + id % (HD / 8) * 8u;
+            rk[n] = kv_raw8(kv_k, at);
+            rv[n] = kv_raw8(kv_v, at);
         }
         #pragma unroll
         for (uint n = 0; n < READS; ++n) {
             uint id = lid + n * TH, i = id / (HD / 8);
             __local float* o = (__local float*)lk + (id % (HD / 8)) * 256u + i;
-            float8 v = open8(rk[n]);
+            float8 v = kv_open8(rk[n]);
             o[0] = v.s0;
             o[32] = v.s1;
             o[64] = v.s2;
@@ -3501,7 +3565,7 @@ __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void attn_batch(
         lw[(kt * 4u + 2u) * QT + qt] = s2;
         lw[(kt * 4u + 3u) * QT + qt] = s3;
         #pragma unroll
-        for (uint n = 0; n < READS; ++n) ((__local float8*)lk)[lid + n * TH] = open8(rv[n]);
+        for (uint n = 0; n < READS; ++n) ((__local float8*)lk)[lid + n * TH] = kv_open8(rv[n]);
         barrier(CLK_LOCAL_MEM_FENCE);
         for (uint j = 0; j < HD / 32; ++j) {
             acc[0][j] *= keep.s0;
@@ -4654,8 +4718,8 @@ __kernel void qk_norm_rope_kv_store(
     const __global float* v_bias,
     const __global float* rope_cos,
     const __global float* rope_sin,
-    __global half* kv_k,
-    __global half* kv_v,
+    __global kv_t* kv_k,
+    __global kv_t* kv_v,
     uint num_heads,
     uint num_kv_heads,
     uint hd,
@@ -4676,6 +4740,9 @@ __kernel void qk_norm_rope_kv_store(
 
     __local float hbuf[256];
     __local float smem[256];
+#if KV8
+    __local float rows[256];
+#endif
 
     uint pos = start_pos + bi;
     uint half_hd = hd >> 1;
@@ -4718,7 +4785,14 @@ __kernel void qk_norm_rope_kv_store(
 
         float v_val = v[src_off + tid];
         if (has_v_bias != 0u) v_val += v_bias[hkv * hd + tid];
+#if KV8
+        rows[tid] = v_val;
+        kv_store(kv_v, dst_off, rows, tid);
+#define PUT_K(x, i) rows[i] = x
+#else
         vstore_half(v_val, dst_off + tid, kv_v);
+#define PUT_K(x, i) vstore_half(x, dst_off + (i), kv_k)
+#endif
 
         float val = k[src_off + tid];
         if (has_k_bias != 0u) val += k_bias[hkv * hd + tid];
@@ -4738,21 +4812,24 @@ __kernel void qk_norm_rope_kv_store(
             float c = cos_p[tid], s = sin_p[tid];
             if (is_norm_rope != 0u) {
                 float x0 = hbuf[2u * tid], x1 = hbuf[2u * tid + 1u];
-                vstore_half(x0 * c - x1 * s, dst_off + 2u * tid,      kv_k);
-                vstore_half(x0 * s + x1 * c, dst_off + 2u * tid + 1u, kv_k);
+                PUT_K(x0 * c - x1 * s, 2u * tid);
+                PUT_K(x0 * s + x1 * c, 2u * tid + 1u);
             } else {
                 float x0 = hbuf[tid], x1 = hbuf[tid + half_hd];
-                vstore_half(x0 * c - x1 * s, dst_off + tid,           kv_k);
-                vstore_half(x0 * s + x1 * c, dst_off + tid + half_hd, kv_k);
+                PUT_K(x0 * c - x1 * s, tid);
+                PUT_K(x0 * s + x1 * c, tid + half_hd);
             }
         }
+#if KV8
+        kv_store(kv_k, dst_off, rows, tid);
+#endif
     }
 }
 
-__kernel void gqa_attention_f16(
+__kernel void gqa_attention(
     const __global float* q,
-    const __global half* kv_k,
-    const __global half* kv_v,
+    const __global kv_t* kv_k,
+    const __global kv_t* kv_v,
     __global float* out,
     uint num_heads,
     uint kv_dim,
@@ -4782,7 +4859,7 @@ __kernel void gqa_attention_f16(
 
     for (uint t = 0; t < seq_len; ++t) {
         uint kv_off = t * kv_dim + kv_head_off;
-        float k_val = vload_half(kv_off + tid, kv_k);
+        float k_val = kv_read1(kv_k, kv_off + tid);
         smem[tid] = q_val * k_val;
         barrier(CLK_LOCAL_MEM_FENCE);
         for (uint s = hd >> 1; s > 0u; s >>= 1) {
@@ -4791,7 +4868,7 @@ __kernel void gqa_attention_f16(
         }
         float score = smem[0] * inv_sqrt_hd;
         barrier(CLK_LOCAL_MEM_FENCE);
-        float v_val = vload_half(kv_off + tid, kv_v);
+        float v_val = kv_read1(kv_v, kv_off + tid);
         if (t == 0u) {
             max_score = score;
             sum_exp = 1.0f;
@@ -4972,6 +5049,8 @@ __kernel void logits_q8_0(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gguf::f32_to_f16;
+    use crate::simd::quantize_kv_q8;
 
     struct Rng(u32);
     impl Rng {
@@ -5046,7 +5125,7 @@ mod tests {
     }
 
     unsafe fn expert_matrices(api: &OpenClApi, dev: ClDeviceId, name: &str) {
-        let (ctx, q, _, kernels) = init_opencl_context(api, dev, 64, 2, true, &[true; N_KINDS]).unwrap();
+        let (ctx, q, _, kernels) = init_opencl_context(api, dev, 64, 2, None, true, &[true; N_KINDS]).unwrap();
         let moe = kernels.moe.as_ref().unwrap();
         let (mut rng, mut used) = (Rng(11), 0usize);
         let (rows, bpr, experts, tokens) = (148usize, 2usize, 3usize, 20usize);
@@ -5105,7 +5184,7 @@ mod tests {
         for dev in list_gpu_devices_with_api(&api) {
             // SAFETY: every buffer is as large as the kernels need, and all are released with the context at exit.
             unsafe {
-                let (ctx, q, _, kernels) = init_opencl_context(&api, dev.device_id, 64, 2, false, &[true; N_KINDS]).unwrap();
+                let (ctx, q, _, kernels) = init_opencl_context(&api, dev.device_id, 64, 2, None, false, &[true; N_KINDS]).unwrap();
                 let (mut rng, mut used) = (Rng(5), 0usize);
                 let (rows, cols) = (22usize, 512usize);
                 let x: Vec<f32> = (0..cols).map(|_| rng.float()).collect();
@@ -5155,9 +5234,95 @@ mod tests {
         }
     }
 
+    /// The past in 8 bits: the card writes what `quantize_kv_q8` gives, and all three kinds of attention read it as they
+    /// read the same values in 16 bits.
+    #[test]
+    fn past_in_8_bits_like_16() {
+        let Some(api) = OpenClApi::load() else { return };
+        let (hd, heads, kv_heads, b, start) = (64usize, 4usize, 2usize, 40usize, 300usize);
+        let (q_dim, kv_dim, stride, rows) = (heads * hd, kv_heads * hd, heads * hd + 32, start + b);
+        let mut rng = Rng(11);
+        let queries: Vec<f32> = (0..b * q_dim).map(|_| rng.float() * 3.0).collect();
+        // Groups of 32 of very different size, and one of zeros.
+        let past = |rng: &mut Rng| -> Vec<f32> {
+            (0..rows * kv_dim).map(|i| rng.float() * [1.0, 0.02, 0.0, 9.0][i / 32 % 4]).collect()
+        };
+        let (k, v) = (past(&mut rng), past(&mut rng));
+        let small = |x: &[f32]| {
+            let (mut bytes, mut scales) = (vec![0i8; x.len()], vec![0f32; x.len() / 32]);
+            quantize_kv_q8(x, &mut bytes, &mut scales);
+            let half: Vec<u8> = bytes.iter().enumerate().flat_map(|(i, &q)| f32_to_f16(q as f32 * scales[i / 32]).to_le_bytes()).collect();
+            let all: Vec<u8> = bytes.iter().map(|&q| q as u8).chain(scales.iter().flat_map(|s| s.to_le_bytes())).collect();
+            (all, half)
+        };
+        let ((k8, _), (v8, _)) = (small(&k), small(&v));
+        // For reading: bytes times a power of two, which both forms hold without rounding.
+        let exact = |rng: &mut Rng| -> Vec<f32> {
+            (0..rows * kv_dim)
+                .map(|i| if i % 32 == 5 { 127.0 } else { (rng.float() * 127.0).round() } * [1.0 / 128.0, 1.0 / 4096.0, 0.0, 1.0 / 16.0][i / 32 % 4])
+                .collect()
+        };
+        let ((ek8, ek16), (ev8, ev16)) = (small(&exact(&mut rng)), small(&exact(&mut rng)));
+        for dev in list_gpu_devices_with_api(&api) {
+            let name = &dev.name;
+            let mut got: Vec<Vec<Vec<f32>>> = Vec::new();
+            for (kv8, k_bytes, v_bytes) in [(None, &ek16, &ev16), (Some(rows * kv_dim), &ek8, &ev8)] {
+                // SAFETY: every buffer is as large as the kernels need, and all are released with the context at exit.
+                unsafe {
+                    let (ctx, q, _, kernels) = init_opencl_context(&api, dev.device_id, hd, 2, kv8, false, &[true; N_KINDS]).unwrap();
+                    let mut n = 0;
+                    let qb = alloc_copy_f32(&api, ctx, &queries, &mut n).unwrap();
+                    let kb = alloc_copy_bytes(&api, ctx, k_bytes, &mut n).unwrap();
+                    let vb = alloc_copy_bytes(&api, ctx, v_bytes, &mut n).unwrap();
+                    let out = alloc_rw(&api, ctx, b * stride * 4, &mut n).unwrap();
+                    let parts = alloc_rw(&api, ctx, FEW * ATTN_SEGS * (q_dim + 2 * heads) * 4, &mut n).unwrap();
+                    enqueue_attn_one(&api, q, &kernels, [&qb, &kb, &vb, &parts, &out], heads, kv_dim, hd, start + 1, stride, FEW);
+                    let one = read(&api, q, &out, FEW * stride);
+                    enqueue_attn_batch(&api, q, &kernels, [&qb, &kb, &vb, &out], heads, kv_dim, hd, start, stride, b);
+                    let many = read(&api, q, &out, b * stride);
+                    enqueue_attn_plain(&api, q, &kernels, [&qb, &kb, &vb, &out], heads, kv_dim, hd, start, stride, b);
+                    got.push(vec![one, many, read(&api, q, &out, b * stride)]);
+                    if kv8.is_none() {
+                        continue;
+                    }
+
+                    // No norm, no bias, a turn by 0: the keys and values are stored as they come.
+                    let kr = kernels.qk_rope_kv;
+                    let new = (alloc_copy_f32(&api, ctx, &k[start * kv_dim..], &mut n).unwrap(), alloc_copy_f32(&api, ctx, &v[start * kv_dim..], &mut n).unwrap());
+                    let cos = alloc_copy_f32(&api, ctx, &vec![1.0; rows * hd / 2], &mut n).unwrap();
+                    let sin = alloc_copy_f32(&api, ctx, &vec![0.0; rows * hd / 2], &mut n).unwrap();
+                    let (ks, vs) = (alloc_copy_bytes(&api, ctx, &vec![7u8; k8.len()], &mut n).unwrap(), alloc_copy_bytes(&api, ctx, &vec![7u8; k8.len()], &mut n).unwrap());
+                    for (i, m) in [&qb, &new.0, &new.1, &cos, &cos, &cos, &cos, &cos, &cos, &sin, &ks, &vs].into_iter().enumerate() {
+                        set_arg(&api, kr, i as u32, &m.mem);
+                    }
+                    for (i, x) in [heads, kv_heads, hd, start, b].into_iter().enumerate() {
+                        set_arg(&api, kr, 12 + i as u32, &(x as u32));
+                    }
+                    set_arg(&api, kr, 17, &1e-6f32);
+                    (18..24).for_each(|i| set_arg(&api, kr, i, &0u32));
+                    enqueue_2d(&api, q, kr, (heads + kv_heads) * hd, b, hd, 1);
+                    for (what, buf, x, want) in [("keys", &ks, &k, &k8), ("values", &vs, &v, &v8)] {
+                        let bytes: Vec<u8> = read(&api, q, buf, k8.len() / 4).iter().flat_map(|f| f.to_bits().to_le_bytes()).collect();
+                        let (vals, all) = (start * kv_dim..rows * kv_dim, rows * kv_dim);
+                        assert!(bytes[..start * kv_dim].iter().all(|&b| b == 7), "{name}: {what} before the new ones were changed");
+                        for i in vals {
+                            let scale = |b: &[u8]| f32::from_le_bytes(b[all + i / 32 * 4..][..4].try_into().unwrap());
+                            assert!((bytes[i] as i8 as i32 - want[i] as i8 as i32).abs() <= 1, "{name}: {what} {i}: {} for {}", bytes[i] as i8, want[i] as i8);
+                            assert!((scale(&bytes) - scale(want)).abs() <= 1e-6 * scale(want), "{name}: scale of {what} {i}");
+                            assert!((bytes[i] as i8 as f32 * scale(&bytes) - x[i]).abs() <= 0.51 * scale(want) + 1e-12, "{name}: {what} {i}");
+                        }
+                    }
+                }
+            }
+            for (kind, (a, b)) in ["one", "many", "plain"].iter().zip(got[0].iter().zip(&got[1])) {
+                assert_near(a, b, 2e-5, &format!("{name}, attention {kind}, past in 8 bits"));
+            }
+        }
+    }
+
     unsafe fn matmul_and_attention(api: &OpenClApi, dev: ClDeviceId, name: &str) {
         let hd = 64usize;
-        let (ctx, q, _, kernels) = init_opencl_context(api, dev, hd, 2, false, &[true; N_KINDS]).unwrap();
+        let (ctx, q, _, kernels) = init_opencl_context(api, dev, hd, 2, None, false, &[true; N_KINDS]).unwrap();
         // An error in their text would only turn them off. NVIDIA cards before 2016 (sm_61) fail here for a good reason.
         assert_eq!(kernels.dot.is_some(), name.contains("NVIDIA") || name.contains("Tesla"), "{name}: whole-number kernels");
         let (mut rng, mut used) = (Rng(7), 0usize);

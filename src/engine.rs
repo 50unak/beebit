@@ -1309,6 +1309,32 @@ impl KvCache {
         }
     }
 
+    /// Copies q8 positions `pos..` of `layer` out as rows `[pos][kv_dim]` with their scales, first the keys, then the
+    /// values (the card keeps them in this form).
+    pub fn read_rows_q8(&self, layer: usize, pos: usize, out: [(&mut [i8], &mut [f32]); 2]) {
+        let (kvd, hd) = (self.layer_kv_dim[layer], self.layer_head_dim[layer]);
+        for ((bytes, scales), (q, s)) in out.into_iter().zip([(&self.kq, &self.ks), (&self.vq, &self.vs)]) {
+            for (i, (b, sc)) in bytes.chunks_exact_mut(hd).zip(scales.chunks_exact_mut(hd / KV_Q8_GROUP)).enumerate() {
+                let off = self.offset(layer, i % (kvd / hd), pos + i / (kvd / hd));
+                b.copy_from_slice(&q[off..off + hd]);
+                sc.copy_from_slice(&s[off / KV_Q8_GROUP..(off + hd) / KV_Q8_GROUP]);
+            }
+        }
+    }
+
+    /// Writes such rows into positions `pos..` of `layer`.
+    pub fn write_rows_q8(&mut self, layer: usize, pos: usize, rows: [(&[i8], &[f32]); 2]) {
+        let (kvd, hd) = (self.layer_kv_dim[layer], self.layer_head_dim[layer]);
+        for (n, (bytes, scales)) in rows.into_iter().enumerate() {
+            for (i, (b, sc)) in bytes.chunks_exact(hd).zip(scales.chunks_exact(hd / KV_Q8_GROUP)).enumerate() {
+                let off = self.offset(layer, i % (kvd / hd), pos + i / (kvd / hd));
+                let (q, s) = if n == 0 { (&mut self.kq, &mut self.ks) } else { (&mut self.vq, &mut self.vs) };
+                q[off..off + hd].copy_from_slice(b);
+                s[off / KV_Q8_GROUP..(off + hd) / KV_Q8_GROUP].copy_from_slice(sc);
+            }
+        }
+    }
+
     /// `(layer, kv_dim)` of every layer with its own storage, in layer order.
     pub fn own_layers(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         (0..self.num_layers).filter(|&l| self.layer_own[l]).map(|l| (l, self.layer_kv_dim[l]))
@@ -1738,10 +1764,8 @@ impl Engine {
     ) -> io::Result<Self> {
         let auto = max_seq_len == AUTO_CONTEXT;
         let mut cfg = ModelConfig::from_gguf(gguf, if auto { MIN_AUTO_CONTEXT } else { max_seq_len })?;
-        // q8 KV needs whole 32-value groups per head; the GPU path keeps f16.
-        cfg.kv_q8 = kv_q8_requested()
-            && cfg.head_dim % KV_Q8_GROUP == 0
-            && matches!(gpu_mode, GpuLayersMode::CpuOnly | GpuLayersMode::Auto);
+        // q8 KV needs whole 32-value groups per head.
+        cfg.kv_q8 = kv_q8_requested() && cfg.head_dim % KV_Q8_GROUP == 0;
         if auto {
             let kv = cfg.kv_bytes_per_token() as u64;
             let unpacked = iq_unpack_fits(gguf, kv * MIN_AUTO_CONTEXT as u64, ram_budget_mb);
@@ -2187,9 +2211,6 @@ impl Engine {
                 gpu_opt = None;
                 gpu_device_name = None;
                 gpu_vram_bytes = 0;
-            } else if cfg.kv_q8 {
-                eprintln!("[BeeBit] q8 KV cache is CPU-only; using f16 KV with GPU layers.");
-                cfg.kv_q8 = false;
             }
 
             let fast_head = if gpu_has_lm_head {
