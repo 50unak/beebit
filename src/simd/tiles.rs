@@ -252,6 +252,12 @@ impl Tile4x256Q5K {
             return *self;
         }
         let mut t = Self { qs: [[[0; 32]; 4]; 4], qh: [[0; 32]; 4], ..*self };
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2_fma_f16c() {
+            // SAFETY: the features were checked.
+            unsafe { nib_for_gpu_avx2(self, &mut t.qs, Some(&mut t.qh)) };
+            return t;
+        }
         // Values `4v .. 4v + 4` of a sub-block stay together in both orders.
         let word = |b: &[u8], j: usize| u32::from_le_bytes([b[j], b[j + 1], b[j + 2], b[j + 3]]);
         for r in 0..4 {
@@ -345,6 +351,12 @@ impl Tile4x256Q4 {
             return *self;
         }
         let mut t = Self { qs: [[[0; 32]; 4]; 4], ..*self };
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2_fma_f16c() {
+            // SAFETY: the features were checked.
+            unsafe { nib_for_gpu_avx2(self, &mut t.qs, None) };
+            return t;
+        }
         for r in 0..4 {
             for i in 0..256 {
                 let (s, e) = (i / 32, i % 32);
@@ -428,6 +440,12 @@ impl Tile4x256Q6 {
         let mut t = Self { d_f16: self.d_f16, sc: [[0; 4]; 16], ql: [[[0; 32]; 4]; 4], qh: [[[0; 32]; 4]; 2] };
         for s in 0..16 {
             t.sc[s] = self.sc[Self::scale_place(s)];
+        }
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2_fma_f16c() {
+            // SAFETY: the features were checked.
+            unsafe { q6_for_gpu_avx2(self, &mut t) };
+            return t;
         }
         // Values `4v .. 4v + 4` of a sub-block stay together in both orders.
         let word = |b: &[u8; 32], j: usize| u32::from_le_bytes([b[j], b[j + 1], b[j + 2], b[j + 3]]);

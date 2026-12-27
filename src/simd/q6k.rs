@@ -257,6 +257,30 @@ unsafe fn gemm_tile4_q6_batch_flat_vnni(
     });
 }
 
+/// Writes the values of `tile` into `out` in the order of the GPU kernels.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) unsafe fn q6_for_gpu_avx2(tile: &Tile4x256Q6, out: &mut Tile4x256Q6) {
+    let (m0f, m3) = (_mm256_set1_epi8(0x0F), _mm256_set1_epi8(3));
+    for r in 0..4 {
+        for h in 0..2 {
+            // The transpose undoes itself: these are the chunks `4h .. 4h + 4`.
+            let v = transpose4_avx2(q6_values_avx2(tile, r, h));
+            for k in 0..2 {
+                let low = |v: __m256i| _mm256_and_si256(v, m0f);
+                let w = _mm256_or_si256(low(v[2 * k]), _mm256_slli_epi16::<4>(low(v[2 * k + 1])));
+                _mm256_storeu_si256(out.ql[2 * h + k][r].as_mut_ptr() as *mut __m256i, w);
+            }
+            let mut high = _mm256_setzero_si256();
+            for (c, v) in v.into_iter().enumerate() {
+                let two = _mm256_and_si256(_mm256_srli_epi16::<4>(v), m3);
+                high = _mm256_or_si256(high, _mm256_sll_epi16(two, _mm_cvtsi32_si128(2 * c as i32)));
+            }
+            _mm256_storeu_si256(out.qh[h][r].as_mut_ptr() as *mut __m256i, high);
+        }
+    }
+}
+
 /// Packs one GGUF block into row `r` of `tile`.
 pub(super) fn q6k_pack_row(blk: &[u8], tile: &mut Tile4x256Q6, r: usize) {
     let (ql, qh, sc) = (&blk[0..128], &blk[128..192], &blk[192..208]);

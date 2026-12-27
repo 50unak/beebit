@@ -333,6 +333,32 @@ unsafe fn nib_values_avx2<T: NibbleTile>(tile: &T, r: usize, h: usize) -> [__m25
     ]
 }
 
+/// Writes the values in the order of the GPU kernels, `[pair of sub-blocks][row][value]`. `qh` gets bit 4 of `Q5_K`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) unsafe fn nib_for_gpu_avx2<T: NibbleTile>(tile: &T, qs: &mut [[[u8; 32]; 4]; 4], mut qh: Option<&mut [[u8; 32]; 4]>) {
+    let (m0f, one) = (_mm256_set1_epi8(0x0F), _mm256_set1_epi8(1));
+    for r in 0..4 {
+        let mut high = _mm256_setzero_si256();
+        for h in 0..2 {
+            // The transpose undoes itself: these are the sub-blocks `4h .. 4h + 4`.
+            let v = transpose4_avx2(nib_values_avx2(tile, r, h));
+            for k in 0..2 {
+                let low = |v: __m256i| _mm256_and_si256(v, m0f);
+                let w = _mm256_or_si256(low(v[2 * k]), _mm256_slli_epi16::<4>(low(v[2 * k + 1])));
+                _mm256_storeu_si256(qs[2 * h + k][r].as_mut_ptr() as *mut __m256i, w);
+            }
+            for (c, v) in v.into_iter().enumerate() {
+                let bit = _mm256_and_si256(_mm256_srli_epi16::<4>(v), one);
+                high = _mm256_or_si256(high, _mm256_sll_epi16(bit, _mm_cvtsi32_si128((4 * h + c) as i32)));
+            }
+        }
+        if let Some(qh) = qh.as_deref_mut() {
+            _mm256_storeu_si256(qh[r].as_mut_ptr() as *mut __m256i, high);
+        }
+    }
+}
+
 /// The scales of half `h` of row `r`; every 32-bit lane holds its sub-block's scale twice as i16.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]

@@ -474,3 +474,23 @@ fn $name() {
 }
 nibble_exact!(q4_k_exact, Q4K, Q4, Tile4x256Q4, gemv_tile4_q4, gemm_tile4_q4_batch_flat, 16, |_g, _s, _r, _e| 0);
 nibble_exact!(q5_k_exact, Q5K, Q5K, Tile4x256Q5K, gemv_tile4_q5k, gemm_tile4_q5k_batch_flat, 48, |g, s, r, e| (g.qh[r][e] >> s) & 1);
+
+/// The order for the graphics card is also the same without SIMD.
+#[test]
+fn gpu_order_is_the_same_without_simd() {
+    let _simd = SIMD.write().unwrap_or_else(|e| e.into_inner());
+    for dtype in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
+        let m = TiledMatrix::from_gguf_raw(&rows_raw(dtype, 12, 1024), dtype, 12, 1024, false);
+        let all = || match &m {
+            TiledMatrix::Q4 { data, .. } => tiles_from_bytes::<Tile4x256Q4>(data).iter().map(|t| { let g = t.for_gpu(); (g.qs.as_flattened().as_flattened().to_vec(), vec![], g.sc.as_flattened().to_vec()) }).collect::<Vec<_>>(),
+            TiledMatrix::Q5K { data, .. } => tiles_from_bytes::<Tile4x256Q5K>(data).iter().map(|t| { let g = t.for_gpu(); (g.qs.as_flattened().as_flattened().to_vec(), g.qh.as_flattened().to_vec(), g.sc.as_flattened().to_vec()) }).collect(),
+            TiledMatrix::Q6 { data, .. } => tiles_from_bytes::<Tile4x256Q6>(data).iter().map(|t| { let g = t.for_gpu(); (g.ql.as_flattened().as_flattened().to_vec(), g.qh.as_flattened().as_flattened().to_vec(), g.sc.as_flattened().iter().map(|&v| v as u8).collect()) }).collect(),
+            _ => panic!("{dtype:?}: another layout"),
+        };
+        let fast = all();
+        beebit::simd::set_force_scalar(true);
+        let plain = all();
+        beebit::simd::set_force_scalar(std::env::var_os("BEEBIT_SCALAR").is_some());
+        assert!(!fast.is_empty() && fast == plain, "{dtype:?}");
+    }
+}
