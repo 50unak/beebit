@@ -145,8 +145,11 @@ impl ModelConfig {
         let is_gemma4 = arch == "gemma4";
         // Gemma 4: sliding-window layers have their own head size; the last `shared_kv_layers`
         // layers reuse the K/V of the last earlier layer of the same kind.
+        let is_muse = arch == "muse-glimmer";
         let swa_layers: Vec<bool> = match get_meta("attention.sliding_window_pattern") {
-            Some(MetadataValue::ArrayBool(p)) if is_gemma4 && p.len() == num_layers => p.clone(),
+            Some(MetadataValue::ArrayBool(p)) if (is_gemma4 || is_muse) && p.len() == num_layers => p.clone(),
+            // Muse Glimmer: every fourth layer sees the whole context.
+            _ if is_muse => (0..num_layers).map(|l| l % 4 != 3).collect(),
             _ => Vec::new(),
         };
         let head_dim_swa = get_meta("attention.key_length_swa").and_then(|v| v.as_usize()).unwrap_or(head_dim);
@@ -246,7 +249,7 @@ impl ModelConfig {
         // Gemma 3: GELU gate, embedding times sqrt(d), 5 of every 6 layers use a sliding window
         // with their own RoPE base (10000); the global layers may use linear RoPE scaling.
         let is_gemma3 = arch == "gemma3" || is_gemma4;
-        let swa_window = if is_gemma3 {
+        let swa_window = if is_gemma3 || is_muse {
             get_meta("attention.sliding_window").and_then(|v| v.as_usize()).unwrap_or(0)
         } else {
             0
@@ -317,7 +320,11 @@ impl ModelConfig {
             0
         };
 
-        let rope_theta_swa = if is_gemma4 {
+        let logit_scale = if is_muse { get_meta("logit_scale").and_then(|v| v.as_f32()).unwrap_or(1.0) } else { 1.0 };
+
+        let rope_theta_swa = if is_muse {
+            get_meta("rope.freq_base_swa").and_then(|v| v.as_f32()).unwrap_or(rope_theta)
+        } else if is_gemma4 {
             get_meta("rope.freq_base_swa").and_then(|v| v.as_f32()).unwrap_or(10_000.0)
         } else if is_gemma3 {
             10_000.0
@@ -383,9 +390,13 @@ impl ModelConfig {
             rope_n_rot_swa,
             v_norm: is_gemma4,
             final_softcap,
+            logit_scale,
             ple_dim,
             gdn,
-            attn_out_gate: is_qwen35,
+            attn_out_gate: is_qwen35 || is_muse,
+            embed_norm: is_muse,
+            rope_swa_only: is_muse,
+            post_norm_eps: if is_muse { 1e-8 } else { rms_eps },
         })
     }
 }
@@ -499,12 +510,21 @@ pub struct ModelConfig {
     pub v_norm: bool,
     /// `c * tanh(logit / c)` on the output logits (0.0 = none).
     pub final_softcap: f32,
+    /// Factor on the output logits, before the softcap (1.0 = none).
+    pub logit_scale: f32,
     /// Gemma 4 per-layer token embeddings: width per layer (0 = none).
     pub ple_dim: usize,
     /// Qwen3.5 Gated DeltaNet shapes (recurrent layers are marked in `layer_dims`).
     pub gdn: Option<crate::gdn::GdnDims>,
-    /// Qwen3.5: `attn_q` also yields a per-head output gate, `out *= sigmoid(gate)`.
+    /// Attention output gate, `out *= sigmoid(gate)`: `attn_gate` rows (Muse), else half of the
+    /// `attn_q` rows (Qwen3.5).
     pub attn_out_gate: bool,
+    /// RMS-normalize token embeddings without a weight (Muse Glimmer).
+    pub embed_norm: bool,
+    /// Only the sliding-window layers rotate Q and K, the others know no positions (Muse Glimmer).
+    pub rope_swa_only: bool,
+    /// Epsilon of the norms after attention and FFN (`rms_eps` in all families but Muse Glimmer).
+    pub post_norm_eps: f32,
 }
 
 /// Largest attention head size the kernels and stack buffers take.
@@ -586,6 +606,9 @@ impl ModelConfig {
             || self.final_softcap != 0.0
             || self.gdn.is_some()
             || self.attn_out_gate
+            || self.embed_norm
+            || self.rope_swa_only
+            || self.logit_scale != 1.0
     }
 
     /// KV-cache memory per token of context, in bytes.
@@ -919,9 +942,12 @@ impl InMemoryLayer {
 
     #[inline]
     fn qkv_acts(&self) -> ActKinds {
-        match self.wqkv_merged {
-            Some(ref m) => ActKinds::of(&[m], false),
-            None => ActKinds::of(&[&self.wq, &self.wk, &self.wv], false),
+        // The output gate reads the same input, and may be stored in another format.
+        match (&self.wqkv_merged, &self.w_qgate) {
+            (Some(m), None) => ActKinds::of(&[m], false),
+            (Some(m), Some(g)) => ActKinds::of(&[m, g], false),
+            (None, None) => ActKinds::of(&[&self.wq, &self.wk, &self.wv], false),
+            (None, Some(g)) => ActKinds::of(&[&self.wq, &self.wk, &self.wv, g], false),
         }
     }
 
@@ -1778,9 +1804,9 @@ impl Engine {
         } else {
             None
         };
-        let is_norm_rope = matches!(cfg.arch.as_str(), "llama" | "mistral3");
+        let is_norm_rope = matches!(cfg.arch.as_str(), "llama" | "mistral3" | "muse-glimmer");
         let linear_factors = (cfg.rope_linear_scale != 1.0).then(|| vec![cfg.rope_linear_scale; cfg.rope_n_rot / 2]);
-        let rope = RopeTables::with_rot(
+        let mut rope = RopeTables::with_rot(
             cfg.rope_n_rot,
             max_seq_len,
             rope_theta,
@@ -1789,8 +1815,13 @@ impl Engine {
             cfg.rope_mscale,
             cfg.rope_yarn.as_ref(),
         );
-        let rope_swa = ((cfg.swa_period > 0 || !cfg.swa_layers.is_empty()) && cfg.rope_theta_swa != rope_theta)
+        let rope_swa = ((cfg.swa_period > 0 || !cfg.swa_layers.is_empty()) && (cfg.rope_theta_swa != rope_theta || cfg.rope_swa_only))
             .then(|| RopeTables::with_rot(cfg.rope_n_rot_swa, max_seq_len, cfg.rope_theta_swa, is_norm_rope, None, 1.0, None));
+        if cfg.rope_swa_only {
+            // A rotation by zero.
+            rope.cos.fill(1.0);
+            rope.sin.fill(0.0);
+        }
 
         let prefer_q4 = matches!(mode, EngineMode::TurboQ4);
         // Mixture-of-experts models run on the CPU with all layers in RAM (no GPU or streaming yet).
@@ -1859,7 +1890,7 @@ impl Engine {
                 let mut w_qgate = None;
                 let (mut wq, mut wk, mut wv) = if ld.recurrent {
                     (TiledMatrix::empty(), TiledMatrix::empty(), TiledMatrix::empty())
-                } else if cfg.attn_out_gate {
+                } else if cfg.attn_out_gate && !gguf.tensors.contains_key(&format!("blk.{l}.attn_gate.weight")) {
                     // Qwen3.5: per head, `head_dim` query rows then `head_dim` gate rows.
                     let name = format!("blk.{l}.attn_q.weight");
                     let hd = ld.head_dim;
@@ -1901,6 +1932,10 @@ impl Engine {
                 } else {
                     load_tiled(gguf, &mut file, &format!("blk.{l}.attn_output.weight"), prefer_q4)?
                 };
+                let out_gate = format!("blk.{l}.attn_gate.weight");
+                if cfg.attn_out_gate && gguf.tensors.contains_key(&out_gate) {
+                    w_qgate = Some(load_tiled(gguf, &mut file, &out_gate, prefer_q4)?);
+                }
                 if let Some(ref g) = w_qgate {
                     resident_layer_bytes += g.byte_len();
                 }
@@ -2301,6 +2336,11 @@ impl Engine {
                 *v *= s;
             }
         }
+        if self.cfg.embed_norm {
+            let ss: f32 = dst.iter().map(|v| v * v).sum();
+            let s = 1.0 / (ss / dst.len() as f32 + self.cfg.rms_eps).sqrt();
+            dst.iter_mut().for_each(|v| *v *= s);
+        }
     }
 
     /// Returns `true` when all transformer layers and the LM head run on the GPU
@@ -2492,10 +2532,11 @@ impl Engine {
         *logits = out.0.into_inner();
     }
 
-    /// Gemma 4 final logit softcapping `c * tanh(z / c)` (identity when the model has none).
+    /// Logit scale and final softcapping `c * tanh(z / c)` (identity when the model has none).
     #[inline]
     fn softcap(&self, z: f32) -> f32 {
         let c = self.cfg.final_softcap;
+        let z = z * self.cfg.logit_scale;
         if c == 0.0 {
             z
         } else {
@@ -2841,7 +2882,7 @@ impl Engine {
             pool,
             n_verify,
         );
-        if self.cfg.final_softcap != 0.0 {
+        if self.cfg.final_softcap != 0.0 || self.cfg.logit_scale != 1.0 {
             for c in cands.iter_mut() {
                 c.1 = self.softcap(c.1);
             }
@@ -3482,7 +3523,7 @@ impl Engine {
                 }
             });
             if let Some(ref pn) = layer.norms.post_attn_norm {
-                rmsnorm_inplace(unsafe { &mut (&mut *proj_sync.get())[..cfg.hidden_size] }, pn, cfg.rms_eps);
+                rmsnorm_inplace(unsafe { &mut (&mut *proj_sync.get())[..cfg.hidden_size] }, pn, cfg.post_norm_eps);
             }
             let proj_out = unsafe { &*proj_sync.get() };
             for i in 0..cfg.hidden_size {
@@ -3510,7 +3551,7 @@ impl Engine {
             unsafe {
                 moe.forward(1, &scratch.x, &mut scratch.moe, (*proj).as_mut_ptr(), d, pool);
                 if let Some(ref pn) = layer.norms.post_ffn_norm {
-                    rmsnorm_inplace(&mut (&mut *proj)[..d], pn, cfg.rms_eps);
+                    rmsnorm_inplace(&mut (&mut *proj)[..d], pn, cfg.post_norm_eps);
                 }
                 let out = &*proj;
                 for i in 0..d {
@@ -3693,7 +3734,7 @@ impl Engine {
                 }
             });
             if let Some(ref pn) = layer.norms.post_ffn_norm {
-                rmsnorm_inplace(unsafe { &mut (&mut *proj_sync.get())[..cfg.hidden_size] }, pn, cfg.rms_eps);
+                rmsnorm_inplace(unsafe { &mut (&mut *proj_sync.get())[..cfg.hidden_size] }, pn, cfg.post_norm_eps);
             }
             let dn_out = unsafe { &*proj_sync.get() };
             for i in 0..cfg.hidden_size {
@@ -4148,7 +4189,7 @@ impl Engine {
                 layer.wq.needs_transposed_q8k()
                     || layer.wk.needs_transposed_q8k()
                     || layer.wv.needs_transposed_q8k()
-            };
+            } || layer.w_qgate.as_ref().is_some_and(TiledMatrix::needs_transposed_q8k);
             let qkv_need_plain = if let Some(ref m) = layer.wqkv_merged {
                 !m.needs_transposed_q8k() || !simd_avail
             } else {
@@ -4156,7 +4197,7 @@ impl Engine {
                     || !layer.wk.needs_transposed_q8k()
                     || !layer.wv.needs_transposed_q8k()
                     || !simd_avail
-            };
+            } || layer.w_qgate.as_ref().is_some_and(|g| !g.needs_transposed_q8k());
             let wo_need_t = layer.wo.needs_transposed_q8k();
             let wo_need_plain = !wo_need_t || !simd_avail;
             let gu_need_t = if let Some(ref gu) = layer.w_gate_up_interleaved {
@@ -4577,7 +4618,7 @@ impl Engine {
                     let p_src =
                         unsafe { std::slice::from_raw_parts_mut(proj_batch.as_mut_ptr().add(bi * d_stride), d) };
                     if let Some(ref pn) = layer.norms.post_attn_norm {
-                        rmsnorm_inplace(p_src, pn, cfg.rms_eps);
+                        rmsnorm_inplace(p_src, pn, cfg.post_norm_eps);
                     }
                     for i in 0..d {
                         x_mut[i] += p_src[i];
@@ -4966,7 +5007,7 @@ impl Engine {
                 let p_src =
                     unsafe { std::slice::from_raw_parts_mut(proj_batch.as_mut_ptr().add(bi * d_stride), d) };
                 if let Some(ref pn) = layer.norms.post_ffn_norm {
-                    rmsnorm_inplace(p_src, pn, cfg.rms_eps);
+                    rmsnorm_inplace(p_src, pn, cfg.post_norm_eps);
                 }
                 for i in 0..d {
                     x_mut[i] += p_src[i];

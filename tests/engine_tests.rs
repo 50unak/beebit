@@ -1117,6 +1117,10 @@ fn test_radix_kv_cache_disk_persistence_and_exact_restore() {
         ple_dim: 0,
         gdn: None,
         attn_out_gate: false,
+        logit_scale: 1.0,
+        embed_norm: false,
+        rope_swa_only: false,
+        post_norm_eps: 1e-6,
     };
 
     let tmp_dir = std::env::temp_dir().join("beebit_radix_kv_test");

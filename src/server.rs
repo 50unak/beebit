@@ -2110,6 +2110,11 @@ fn allow_reasoning(formatted: &mut String, arch: &str) {
     if arch.starts_with("qwen3") && formatted.ends_with(EMPTY) {
         formatted.truncate(formatted.len() - EMPTY.len() + "<|im_start|>assistant\n".len());
     }
+    // Muse Glimmer picks the recipient of its first message itself: `self` is thinking.
+    if formatted.ends_with(crate::tokenizer::MUSE_TO_USER) {
+        formatted.truncate(formatted.len() - crate::tokenizer::MUSE_TO_USER.len());
+        *formatted = formatted.replacen(crate::tokenizer::MUSE_NO_THINKING, crate::tokenizer::MUSE_THINKING, 1);
+    }
     // Gemma 4 thinks when its system turn starts with `<|think|>`.
     if formatted.starts_with("<bos><|turn>") && !formatted.contains("<|think|>") {
         if formatted.ends_with(crate::tokenizer::GEMMA4_NO_THINKING) {

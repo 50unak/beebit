@@ -641,6 +641,7 @@ pub const SUPPORTED_FAMILIES: &[SupportedFamily] = &[
     SupportedFamily { arch: "gemma4", label: "Gemma 4 (E2B - 12B, 26B-A4B MoE)", search: "gemma-4-", keep: &["gemma-4-e#b", "gemma-4-12b", "gemma-4-26b-a4b"] },
     // NVIDIA's models built on Gemma 4.
     SupportedFamily { arch: "gemma4", label: "NVIDIA Nemotron 3.5 Bolt (E2B, E4B)", search: "Nemotron-3.5-Bolt-E", keep: &["nemotron-3.5-bolt-e#b"] },
+    SupportedFamily { arch: "muse-glimmer", label: "Muse Glimmer 1.5 (30B)", search: "Muse-Glimmer-1.5-30B", keep: &["muse-glimmer-1.5-30b"] },
     SupportedFamily { arch: "phi3", label: "Phi-4-mini", search: "Phi-4-mini", keep: &["phi-4-mini"] },
     SupportedFamily { arch: "mistral3", label: "Ministral 3 (3B - 14B)", search: "Ministral-3-", keep: &["ministral-3-#"] },
     // Older Mistral files say `llama`; the repo name tells them apart from Llama 3.

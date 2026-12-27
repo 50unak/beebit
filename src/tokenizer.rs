@@ -19,6 +19,8 @@ pub enum PreTokenizer {
     Llama3,
     /// GPT-4o (Phi-4): words split on case, contractions after the word, `\p{N}{1,3}`.
     Gpt4o,
+    /// GPT-4o words, whole pre-tokens looked up before merges (Muse Glimmer).
+    Inkling2,
     /// Tekken (Mistral Nemo, Small 3, Ministral 3): GPT-4o words without contractions, one digit
     /// per pre-token, whole pre-tokens looked up before merges.
     Tekken,
@@ -31,6 +33,7 @@ impl PreTokenizer {
             Some("qwen35") => Self::Qwen35,
             Some("llama3") | Some("llama-v3") | Some("llama-bpe") | Some("falcon3") => Self::Llama3,
             Some("gpt-4o") => Self::Gpt4o,
+            Some("inkling2") => Self::Inkling2,
             Some("tekken") | Some("pixtral") => Self::Tekken,
             other => {
                 let guess = if arch.is_some_and(|a| a.starts_with("qwen")) { Self::Qwen2 } else { Self::Llama3 };
@@ -46,12 +49,12 @@ impl PreTokenizer {
     fn max_digits(self) -> usize {
         match self {
             Self::Qwen2 | Self::Qwen35 | Self::Tekken => 1,
-            Self::Llama3 | Self::Gpt4o => 3,
+            Self::Llama3 | Self::Gpt4o | Self::Inkling2 => 3,
         }
     }
 
     fn ignore_merges(self) -> bool {
-        matches!(self, Self::Llama3 | Self::Tekken)
+        matches!(self, Self::Llama3 | Self::Tekken | Self::Inkling2)
     }
 }
 
@@ -65,6 +68,8 @@ pub enum ChatTemplateFamily {
     Gemma,
     /// Gemma 4: `<|turn>role\ncontent<turn|>\n`, the system prompt in its own turn.
     Gemma4,
+    /// Muse Glimmer: `<|start|>role to=recipient<|message|>content<|eot|>`, the system turn always there.
+    Muse,
     Phi3,
     /// Phi-4-mini: `<|role|>content<|end|>` with no newlines.
     Phi4,
@@ -238,6 +243,7 @@ impl BpeTokenizer {
             .unwrap_or(151645);
         let eot_token_id = token_to_id
             .get("<|eot_id|>")
+            .or_else(|| token_to_id.get("<|eot|>"))
             .or_else(|| token_to_id.get("<|im_end|>"))
             .or_else(|| token_to_id.get("<end_of_turn>"))
             .or_else(|| token_to_id.get("<turn|>"))
@@ -252,6 +258,7 @@ impl BpeTokenizer {
             "<|im_end|>",
             "<|endoftext|>",
             "<|eot_id|>",
+            "<|eot|>",
             "<|eom_id|>",
             "<|end_of_text|>",
             "<end_of_turn>",
@@ -321,6 +328,9 @@ impl BpeTokenizer {
             if tpl.contains("<｜User｜>") || tpl.contains("<｜Assistant｜>") {
                 return ChatTemplateFamily::DeepSeekR1;
             }
+            if tpl.contains("<|start|>") && tpl.contains("<|eom|>") {
+                return ChatTemplateFamily::Muse;
+            }
             if tpl.contains("<|start_header_id|>") {
                 return ChatTemplateFamily::Llama3;
             }
@@ -350,7 +360,9 @@ impl BpeTokenizer {
             }
         }
         // Fallback by vocabulary & architecture when `tokenizer.chat_template` is absent
-        if self.token_to_id.contains_key("<｜User｜>") {
+        if arch == "muse-glimmer" {
+            ChatTemplateFamily::Muse
+        } else if self.token_to_id.contains_key("<｜User｜>") {
             ChatTemplateFamily::DeepSeekR1
         } else if arch.starts_with("qwen3") {
             ChatTemplateFamily::Qwen3
@@ -449,6 +461,33 @@ impl BpeTokenizer {
                     }
                 }
                 out.push_str("<start_of_turn>model\n");
+            }
+            ChatTemplateFamily::Muse => {
+                // A `<|` in the text must not become a control token.
+                let safe = |s: &str| s.replace("<|", "< |");
+                let mut rest = messages;
+                let mut system = String::new();
+                if let Some((role, content)) = messages.first() {
+                    if role.eq_ignore_ascii_case("system") {
+                        system = format!("{}\n\n", safe(content));
+                        rest = &messages[1..];
+                    }
+                }
+                out.push_str(&format!("<|begin_of_text|><|start|>system<|message|>{MUSE_ABOUT}\n\n{system}{MUSE_NO_THINKING}\n\n{MUSE_RECIPIENTS}<|eot|>"));
+                for (role, content) in rest {
+                    if role.eq_ignore_ascii_case("assistant") {
+                        // Earlier thinking is not shown back to the model.
+                        let answer = match content.find("</think>") {
+                            Some(e) if content.trim_start().starts_with("<think>") => content[e + "</think>".len()..].trim_start(),
+                            _ => content.as_str(),
+                        };
+                        out.push_str(&format!("<|start|>assistant{MUSE_TO_USER}{}<|eot|>", safe(answer)));
+                    } else {
+                        let r = if role.eq_ignore_ascii_case("system") { "system" } else { "user" };
+                        out.push_str(&format!("<|start|>{r}<|message|>{}<|eot|>", safe(content)));
+                    }
+                }
+                out.push_str(&format!("<|start|>assistant{MUSE_TO_USER}"));
             }
             ChatTemplateFamily::Gemma4 => {
                 out.push_str("<bos>");
@@ -585,8 +624,8 @@ impl BpeTokenizer {
             }
             let next = (cursor + 1..text.len()).find(|&i| special_at(i).is_some()).unwrap_or(text.len());
             let segment = &text[cursor..next];
-            let pieces = if matches!(self.pre, PreTokenizer::Gpt4o | PreTokenizer::Tekken) {
-                split_pretokens_o200k(segment, self.pre == PreTokenizer::Gpt4o, self.pre.max_digits())
+            let pieces = if matches!(self.pre, PreTokenizer::Gpt4o | PreTokenizer::Inkling2 | PreTokenizer::Tekken) {
+                split_pretokens_o200k(segment, self.pre != PreTokenizer::Tekken, self.pre.max_digits())
             } else {
                 split_pretokens(segment, self.pre.max_digits(), self.pre == PreTokenizer::Qwen35)
             };
@@ -919,6 +958,19 @@ impl BpeTokenizer {
     }
 }
 
+/// Parts of the Muse Glimmer system turn. Its template always names a reasoning strength (8 to 512).
+const MUSE_ABOUT: &str = "You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.";
+pub(crate) const MUSE_NO_THINKING: &str = "Reasoning strength: 8.";
+/// The template's "medium": its default, 512, writes thousands of tokens before the answer.
+pub(crate) const MUSE_THINKING: &str = "Reasoning strength: 32.";
+/// Message header of an answer; a reply that begins with it does not think first.
+pub(crate) const MUSE_TO_USER: &str = " to=user<|message|>";
+const MUSE_RECIPIENTS: &str = "Use the appropriate recipient for each message:\n\n\
+- \"self\": private reasoning and tool planning.\n\
+- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n\
+- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n\
+# Valid recipients: \"self\", \"commentary\", \"user\".";
+
 /// Empty thinking channel of the larger Gemma 4 models: the reply starts at once.
 pub(crate) const GEMMA4_NO_THINKING: &str = "<|channel>thought\n<channel|>";
 
@@ -930,13 +982,67 @@ pub(crate) const GEMMA4_NO_THINKING: &str = "<|channel>thought\n<channel|>";
 #[derive(Default, Debug, Clone)]
 pub struct Utf8Stream {
     pending: Vec<u8>,
+    muse: MuseHeaders,
+}
+
+/// Muse Glimmer writes a reply as messages, `<|start|>assistant to=self<|message|>...<|eom|>`. The
+/// headers are left out, and what goes to `self` reads as the `<think>` block of other models.
+#[derive(Default, Debug, Clone)]
+struct MuseHeaders {
+    /// Text of a header that has begun, or of a reply that may begin with the rest of one.
+    header: Option<Vec<u8>>,
+    begun: bool,
+    thinking: bool,
+    /// Something was already written, so the next message starts a new paragraph.
+    wrote: bool,
+}
+
+impl MuseHeaders {
+    /// The prompt ends inside a header when the model may choose to think.
+    const REST: &'static [u8] = b" to=";
+
+    fn push(&mut self, tk: &BpeTokenizer, id: u32, out: &mut Vec<u8>) {
+        let first = !self.begun;
+        if first {
+            self.begun = true;
+            self.header = Some(Vec::new());
+        }
+        match tk.id_to_token.get(id as usize).map(String::as_str) {
+            Some("<|start|>") => self.header = Some(b"<|start|>".to_vec()),
+            Some("<|message|>") => {
+                let to_self = self.header.take().is_some_and(|h| h.ends_with(b"to=self"));
+                if self.thinking && !to_self {
+                    out.extend_from_slice(b"</think>\n\n");
+                } else if to_self && !self.thinking {
+                    out.extend_from_slice(b"<think>");
+                } else if self.wrote {
+                    out.extend_from_slice(b"\n\n");
+                }
+                self.thinking = to_self;
+                self.wrote = false;
+            }
+            Some("<|eom|>") => {}
+            _ => {
+                let bytes = tk.decode_bytes(&[id]);
+                let Some(h) = self.header.as_mut() else {
+                    self.wrote = true;
+                    return out.extend_from_slice(&bytes);
+                };
+                h.extend_from_slice(&bytes);
+                let n = h.len().min(Self::REST.len());
+                if !h.starts_with(b"<|start|>") && h[..n] != Self::REST[..n] {
+                    self.wrote = true;
+                    out.append(h);
+                    self.header = None;
+                }
+            }
+        }
+    }
 }
 
 impl Utf8Stream {
     pub fn new() -> Self {
-        Self {
-            pending: Vec::new(),
-        }
+        Self::default()
     }
 
     /// Appends raw bytes decoded from one or more tokens and returns the valid UTF-8 prefix
@@ -981,12 +1087,22 @@ impl Utf8Stream {
     /// Convenience helper: decodes `token_ids` to raw bytes and feeds them into the stream.
     #[inline]
     pub fn push_tokens(&mut self, tokenizer: &BpeTokenizer, token_ids: &[u32]) -> String {
+        if tokenizer.pre == PreTokenizer::Inkling2 {
+            let mut bytes = Vec::new();
+            for &id in token_ids {
+                self.muse.push(tokenizer, id, &mut bytes);
+            }
+            return self.push(&bytes);
+        }
         let bytes = tokenizer.decode_bytes(token_ids);
         self.push(&bytes)
     }
 
     /// Flushes any trailing incomplete bytes at the end of generation (replacing with `U+FFFD`).
     pub fn flush(&mut self) -> String {
+        if let Some(h) = self.muse.header.take().filter(|h| !h.starts_with(b"<|start|>")) {
+            self.pending.extend_from_slice(&h);
+        }
         if self.pending.is_empty() {
             return String::new();
         }
