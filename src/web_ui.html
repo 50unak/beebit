@@ -343,6 +343,14 @@
   .composer-note { color: var(--amber); font-size: 12px; margin-bottom: 8px; }
   .composer.drop { border-color: var(--amber); }
 
+  /* A tool the model wants to use */
+  .tool-call { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; margin-top: 8px; font-size: 12.5px; }
+  .tool-call.ask { border-color: var(--amber); }
+  .tool-call b { font-weight: 600; }
+  .tool-call pre { margin: 6px 0 0; padding: 0; background: none; border: none; font-family: var(--font-mono); font-size: 11.5px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow-y: auto; }
+  .tool-call summary { cursor: pointer; color: var(--muted); margin-top: 6px; }
+  .tool-call .failed { color: var(--amber); }
+
   /* Composer */
   .composer-wrap {
     padding: 8px 24px 14px;
@@ -661,6 +669,7 @@
         <input type="file" id="in-file" multiple hidden>
         <div class="controls">
           <button class="ctrl-pill" id="btn-attach" title="Attach text or code files to the question">+ File</button>
+          <button class="ctrl-pill local-only" id="btn-tools" title="Let the model use the tools of your MCP servers. You are asked before every call.">Tools: off</button>
           <button class="ctrl-pill" id="btn-think" title="Thinking models (Qwen3, DeepSeek-R1): think before answering (slower, better at hard questions) or answer at once">Think: off</button>
         </div>
         <div class="controls">
@@ -1001,7 +1010,12 @@ function renderProseBlocks(prose) {
 function splitThink(text) {
   const t = text || '';
   const m = t.match(/^\s*<think>([\s\S]*?)(<\/think>|$)/);
-  if (!m) return { think: null, answer: t, done: true };
+  if (!m) {
+    // Told not to think, Qwen3 sometimes does it all the same and writes only the closing tag.
+    const end = t.indexOf('</think>');
+    if (end < 0 || t.lastIndexOf('<think>', end) >= 0) return { think: null, answer: t, done: true };
+    return { think: t.slice(0, end).trim(), answer: t.slice(end + 8).replace(/^\s+/, ''), done: true };
+  }
   // Gemma 4 opens its thinking channel with the word "thought".
   return { think: m[1].replace(/^thought\n/, '').trim(), answer: t.slice(m[0].length).replace(/^\s+/, ''), done: m[2] === '</think>' };
 }
@@ -1378,6 +1392,11 @@ function renderThread() {
   }
   for (const m of c.messages) {
     const last = m === c.messages[c.messages.length - 1];
+    if (m.role === 'tool') { // shown in the box of its call
+      const open = c.messages.some(x => x.calls && x.calls.some(k => k.id === m.call) && x.calls.some(k => !resultOf(c, k)));
+      if (last && !open && !state.toolRuns) elThread.appendChild(messageButtons([['Get a reply', () => runReply(c)]]));
+      continue;
+    }
     if (m.role === 'user') {
       const box = document.createElement('div');
       const u = document.createElement('div');
@@ -1395,7 +1414,7 @@ function renderThread() {
     } else {
       const a = document.createElement('div');
       a.className = 'msg-assistant';
-      a.innerHTML = (m.stats && !stripThink(m.content || '').trim())
+      a.innerHTML = (m.stats && !m.calls && !stripThink(m.content || '').trim())
         ? renderMarkdown(m.content || '') + emptyReplyNote(m.content)
         : renderMarkdown(m.content || '');
       if (m.stats) {
@@ -1404,6 +1423,7 @@ function renderThread() {
         meta.innerHTML = formatStatsLine(m.stats);
         a.appendChild(meta);
       }
+      for (const call of m.calls || []) a.appendChild(toolBox(c, m, call));
       if (last) a.appendChild(regenerateButton(c, m));
       elThread.appendChild(a);
     }
@@ -2045,6 +2065,154 @@ elThink.addEventListener('click', () => {
   syncThinkBtn();
 });
 syncThinkBtn();
+
+// ---- Tools: the MCP servers of mcp.json. The model asks for a call, the user allows it, BeeBit runs it. ----
+const elTools = document.getElementById('btn-tools');
+state.tools = []; // { fn: the name the model sees, server, tool, description, schema }
+state.toolsBusy = false;
+state.toolRuns = null; // the call that runs now
+const allowedTools = new Map(); // chat id -> names the user allowed for that chat; forgotten with the page
+const MAX_TOOL_ROUNDS = 10; // calls in a row without asking again
+
+function toolsOn() {
+  try { return isLocal && localStorage.getItem('beebit_tools') === 'on'; } catch (_) { return false; }
+}
+function syncToolsBtn() {
+  elTools.textContent = 'Tools: ' + (!toolsOn() ? 'off' : state.toolsBusy ? 'starting' : state.tools.length);
+  elTools.classList.toggle('active-think', toolsOn());
+}
+async function startTools() {
+  state.toolsBusy = true;
+  syncToolsBtn();
+  const notes = [];
+  try {
+    const r = await api('/api/beebit/tools', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"action":"start"}' });
+    const got = await r.json();
+    if (!r.ok) throw new Error(got.error && got.error.message || r.status);
+    const list = got.servers.flatMap(s => (s.tools || []).map(t => ({ server: s.name, tool: t.name, description: t.description, schema: t.inputSchema })));
+    const same = (t) => list.filter(o => o.tool === t.tool).length > 1;
+    state.tools = list.map(t => ({ ...t, fn: same(t) ? `${t.server}_${t.tool}` : t.tool }));
+    if (got.missing) notes.push(`No tools yet. Write your MCP servers into ${got.file} (the same form as for Claude Desktop), then turn Tools off and on.`);
+    else if (got.error) notes.push(`${got.file} cannot be read: ${got.error}`);
+    else if (!got.servers.length) notes.push(`${got.file} names no servers.`);
+    for (const s of got.servers) if (s.error) notes.push(`${s.name}: ${s.error}`);
+    const tokens = roughTokens(JSON.stringify(offeredTools()));
+    const ctx = state.status && state.status.ctx_len;
+    if (ctx && tokens > ctx * 0.3) notes.push(`The list of tools takes about ${tokens} of the ${ctx} tokens the model remembers.`);
+  } catch (e) {
+    state.tools = [];
+    notes.push('The tools did not start: ' + e.message);
+  }
+  state.toolsBusy = false;
+  elTools.title = state.tools.length ? 'You are asked before every call.\n' + state.tools.map(t => `${t.server}: ${t.tool}`).join('\n') : 'Let the model use the tools of your MCP servers. You are asked before every call.';
+  syncToolsBtn();
+  if (!state.streaming && !state.toolRuns && elThread.querySelector('.tool-call.ask')) renderThread(); // with the names of the servers
+  if (notes.length) showNote(notes.join(' · '));
+}
+elTools.addEventListener('click', () => {
+  if (state.toolsBusy) return;
+  const on = !toolsOn();
+  try { localStorage.setItem('beebit_tools', on ? 'on' : 'off'); } catch (_) {}
+  showNote('');
+  syncToolsBtn();
+  if (on) return void startTools();
+  state.tools = [];
+  syncToolsBtn();
+  api('/api/beebit/tools', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"action":"stop"}' }).catch(() => {});
+});
+const offeredTools = () => state.tools.map(t => ({ type: 'function', function: { name: t.fn, description: t.description, parameters: t.schema } }));
+
+const resultOf = (chat, call) => chat.messages.find(m => m.role === 'tool' && m.call === call.id);
+// The box of a call: what is to run, then its result or the three buttons.
+function toolBox(chat, m, call) {
+  const box = document.createElement('div');
+  box.className = 'tool-call';
+  const known = state.tools.find(t => t.fn === call.name);
+  const name = document.createElement('b');
+  name.textContent = call.name;
+  box.append(name, known ? ` (${known.server})` : '');
+  const args = document.createElement('pre');
+  let shown = call.args;
+  try { shown = JSON.stringify(JSON.parse(call.args), null, 2); } catch (_) {}
+  args.textContent = shown;
+  if (shown !== '{}') box.appendChild(args);
+  const res = resultOf(chat, call);
+  if (res) {
+    const d = document.createElement('details');
+    const sum = document.createElement('summary');
+    sum.textContent = res.failed ? 'failed' : 'result';
+    if (res.failed) sum.className = 'failed';
+    const out = document.createElement('pre');
+    out.textContent = res.content || '(empty)';
+    d.append(sum, out);
+    box.appendChild(d);
+  } else if (state.toolRuns === call) {
+    box.append(' runs…');
+  } else if (m === chat.messages.filter(x => x.role !== 'tool').pop()) {
+    box.classList.add('ask');
+    box.appendChild(messageButtons([
+      ['Run', () => runCall(chat, m, call)],
+      ['Always in this chat', () => {
+        if (!allowedTools.has(chat.id)) allowedTools.set(chat.id, new Set());
+        allowedTools.get(chat.id).add(call.name);
+        runCall(chat, m, call);
+      }, `Do not ask again for ${call.name} in this chat, until the page is closed`],
+      ["Don't run", () => answerCall(chat, m, call, 'The user did not allow this call.', true)],
+    ]));
+  }
+  return box;
+}
+async function runCall(chat, m, call) {
+  if (state.toolRuns || state.streaming) return;
+  if (state.toolsBusy) { showNote('The tools are still starting.'); return; }
+  const known = state.tools.find(t => t.fn === call.name);
+  if (!known) return answerCall(chat, m, call, toolsOn() ? `There is no tool "${call.name}".` : 'Tools are turned off.', true);
+  state.toolRuns = call;
+  if (activeChat() === chat) renderThread();
+  let text, failed = true;
+  try {
+    const body = JSON.stringify({ server: known.server, tool: known.tool, arguments: JSON.parse(call.args) });
+    const r = await api('/api/beebit/tools/call', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+    const got = await r.json();
+    if (r.ok) { text = got.text; failed = got.failed; } else text = got.error && got.error.message || 'error ' + r.status;
+  } catch (e) {
+    text = e.message;
+  }
+  state.toolRuns = null;
+  await answerCall(chat, m, call, text, failed);
+}
+// Keeps the result. After the last one the model goes on.
+async function answerCall(chat, m, call, text, failed) {
+  if (!chat.messages.includes(m) || resultOf(chat, call)) return;
+  chat.messages.push({ role: 'tool', call: call.id, content: text, failed: !!failed });
+  saveChats(chat);
+  // Behind another tab the chat waits with its buttons.
+  if (activeChat() !== chat) return;
+  renderThread();
+  if (!state.streaming) await goOn(chat, m);
+}
+// Runs what is allowed already, or lets the model write on when every call has its result.
+async function goOn(chat, m) {
+  const next = (m.calls || []).find(c => !resultOf(chat, c));
+  if (!next) return runReply(chat);
+  const since = chat.messages.slice(chat.messages.map(x => x.role).lastIndexOf('user')).filter(x => x.calls).length;
+  const free = allowedTools.get(chat.id);
+  if (since <= MAX_TOOL_ROUNDS && free && free.has(next.name)) await runCall(chat, m, next);
+}
+// Long results are cut: the model would forget the question.
+function resultForModel(m, ctx) {
+  const room = ctx ? ctx * 0.25 : Infinity;
+  let text = m.content || '(empty)';
+  const tokens = roughTokens(text);
+  if (tokens > room) {
+    const n = Math.floor(text.length * room / tokens);
+    text = text.slice(0, n).replace(/[\ud800-\udbff]$/, '') + `\n[cut: the first ${n} of ${text.length} characters]`;
+  }
+  return m.failed ? 'Error: ' + text : text;
+}
+syncToolsBtn();
+// ---- end of tools ----
+
 const elSetBtn = document.getElementById('btn-settings');
 const elSetPop = document.getElementById('settings-pop');
 function toggleSettings(on) {
@@ -2342,6 +2510,7 @@ async function sendOrStop() {
     else if (state.abortCtrl) state.abortCtrl.abort();
     return;
   }
+  if (state.toolRuns) { showNote('A tool is running. Send this when it ends.'); return; }
   const text = elInput.value.trim();
   if (!text && !state.files.length) return;
 
@@ -2409,6 +2578,16 @@ async function runReply(chat, old) {
   if (sysPrompt) payloadMsgs.push({ role: 'system', content: sysPrompt });
   const questions = questionTexts(chat.messages, state.status && state.status.ctx_len);
   for (const m of chat.messages.slice(0, -1)) {
+    if (m.role === 'tool') continue; // goes with its call
+    if (m.calls) {
+      payloadMsgs.push({ role: 'assistant', content: stripThink(m.content || ''), tool_calls: m.calls.map(c => ({ id: c.id, type: 'function', function: { name: c.name, arguments: c.args } })) });
+      // In the order of the calls: the model tells them apart by nothing else.
+      for (const c of m.calls) {
+        const res = resultOf(chat, c);
+        payloadMsgs.push({ role: 'tool', tool_call_id: c.id, content: res ? resultForModel(res, state.status && state.status.ctx_len) : 'Not run: the user went on without it.' });
+      }
+      continue;
+    }
     if (m.role === 'assistant' && !m.content) continue;
     // Earlier reasoning is not sent back (the models' own templates drop it too).
     const content = m.role === 'assistant' ? stripThink(m.content) : questions.get(m);
@@ -2431,6 +2610,7 @@ async function runReply(chat, old) {
     messages: payloadMsgs,
     think: thinkOn(),
   };
+  if (toolsOn() && state.tools.length) reqBody.tools = offeredTools();
   if (reqTemp > 0) {
     reqBody.top_k = 40;
     reqBody.top_p = 0.9;
@@ -2476,6 +2656,9 @@ async function runReply(chat, old) {
               const liveRate = streamedTokens / Math.max((performance.now() - tStart) / 1000, 0.05);
               metaWrap.textContent = `${streamedTokens} tok · ~${liveRate.toFixed(1)} tok/s`;
             }
+            for (const t of obj.choices && obj.choices[0] && obj.choices[0].delta && obj.choices[0].delta.tool_calls || []) {
+              (assistantMsg.calls = assistantMsg.calls || []).push({ id: `${newChatId()}_${t.index}`, name: t.function.name, args: t.function.arguments || '{}' });
+            }
             if (obj.beebit_stats) {
               if (obj.choices && obj.choices[0] && obj.choices[0].finish_reason === 'length') {
                 obj.beebit_stats.cut = obj.beebit_stats.completion_tokens >= reqBody.max_tokens ? 'limit' : 'context';
@@ -2491,7 +2674,7 @@ async function runReply(chat, old) {
     }
     clearTimeout(drawTimer);
     paint();
-    if (resp.ok && !stripThink(assistantMsg.content).trim()) {
+    if (resp.ok && !assistantMsg.calls && !stripThink(assistantMsg.content).trim()) {
       bodyWrap.innerHTML = renderMarkdown(assistantMsg.content) + emptyReplyNote(assistantMsg.content);
     }
   } catch (err) {
@@ -2523,6 +2706,9 @@ async function runReply(chat, old) {
     saveChats(chat);
     if (activeNode.isConnected) focusInput();
   }
+  if (assistantMsg.calls && chat.messages.includes(assistantMsg)) {
+    if (activeChat() === chat) { renderThread(); await goOn(chat, assistantMsg); }
+  }
 }
 
 // On a phone the list slides in; on a wide screen it is shown or hidden for good.
@@ -2533,6 +2719,7 @@ document.getElementById('btn-nav').addEventListener('click', () => {
 });
 try { document.body.classList.toggle('nav-closed', localStorage.getItem('beebit_nav') === 'closed'); } catch (_) {}
 document.getElementById('nav-shade').addEventListener('click', closeNav);
+if (toolsOn()) startTools();
 if (!isLocal) document.querySelectorAll('.local-only').forEach(el => { el.style.display = 'none'; });
 
 const elPhone = document.getElementById('phone-modal');

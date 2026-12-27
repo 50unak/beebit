@@ -953,8 +953,8 @@ fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option
         return write_json_error(&mut stream, "403 Forbidden", "Only allowed on the computer itself", cors_ref);
     }
 
-    // The saved chats: only for BeeBit's own page on this computer, not for other pages it lets in.
-    if matches!(path, "/api/beebit/chats" | "/api/beebit/chats/delete") {
+    // The saved chats, and tools, which run programs: only for BeeBit's own page on this computer, not for other pages it lets in.
+    if matches!(path, "/api/beebit/chats" | "/api/beebit/chats/delete" | "/api/beebit/tools" | "/api/beebit/tools/call") {
         let other_page = origin_header.as_deref().is_some_and(|o| !host_header.as_deref().is_some_and(|h| is_own_origin(o, h)));
         if !peer_is_loopback || other_page {
             return write_json_error(&mut stream, "403 Forbidden", "Only allowed on the computer itself", cors_ref);
@@ -1118,6 +1118,33 @@ fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option
                 Err(e) => {
                     write_json_error(&mut stream, "500 Internal Server Error", &format!("{}: {e}", dir.display()), cors_ref)
                 }
+            }
+        }
+        ("POST", "/api/beebit/tools") => {
+            use crate::mcp_client::{config_file, start_all, stop_all};
+            match json_get_string(body_str, "action").as_deref() {
+                Some("start") => write_response(&mut stream, "200 OK", "application/json", &start_all(&config_file()), cors_ref),
+                Some("stop") => {
+                    stop_all();
+                    write_response(&mut stream, "200 OK", "application/json", "{\"ok\":true}", cors_ref)
+                }
+                _ => write_json_error(&mut stream, "400 Bad Request", "'action' must be start or stop", cors_ref),
+            }
+        }
+        ("POST", "/api/beebit/tools/call") => {
+            use crate::mcp::JsonValue;
+            let asked = crate::mcp::parse_json(body_str).unwrap_or(JsonValue::Null);
+            let text = |k: &str| asked.get(k).and_then(JsonValue::as_str);
+            let args = asked.get("arguments").filter(|a| matches!(a, JsonValue::Object(_)));
+            let (Some(server), Some(tool), Some(args)) = (text("server"), text("tool"), args) else {
+                return write_json_error(&mut stream, "400 Bad Request", "Expected 'server', 'tool' and an object 'arguments'", cors_ref);
+            };
+            match crate::mcp_client::call(server, tool, &crate::mcp_client::to_text(args)) {
+                Ok((text, failed)) => {
+                    let json = format!("{{\"text\":\"{}\",\"failed\":{failed}}}", json_escape(&text));
+                    write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
+                }
+                Err(why) => write_json_error(&mut stream, "502 Bad Gateway", &why, cors_ref),
             }
         }
         ("POST", "/api/beebit/browse") => {
@@ -2599,6 +2626,47 @@ fn parse_sampling_from_json(body: &str, defaults: &SamplingParams) -> SamplingPa
 }
 
 /// With `keep_model` (a phone asks) the loaded model answers, whatever model the request names.
+fn stats_json(res: &GenResult) -> String {
+    format!(
+        "{{\"tok_s\":{:.2},\"pp_tok_s\":{:.2},\"ttft_ms\":{:.2},\"rss_mb\":{:.1},\"cached_tokens\":{},\"prompt_tokens\":{},\"completion_tokens\":{},\"tok_per_step\":{:.2}}}",
+        res.tok_s,
+        res.pp_tok_s,
+        res.ttft_ms,
+        res.rss_mb,
+        res.cached_tokens,
+        res.prompt_tokens,
+        res.completion_tokens,
+        res.spec_stats.tokens_per_step()
+    )
+}
+
+/// The text of a reply that may still turn into a tool call, and how much of it was sent.
+#[derive(Default)]
+struct BeforeCalls {
+    text: String,
+    sent: usize,
+}
+
+impl BeforeCalls {
+    /// Adds a piece and gives the text that can go out now: nothing after `<tool_call>`, nothing that may be the start
+    /// of it, and nothing of a reply that begins like a bare JSON call (Llama 3).
+    fn push(&mut self, piece: &str) -> &str {
+        const TAG: &str = "<tool_call>";
+        self.text.push_str(piece);
+        let begin = self.text.trim_start();
+        if begin.is_empty() || begin.starts_with(['{', '`']) {
+            return "";
+        }
+        let end = self.text.find(TAG).unwrap_or_else(|| {
+            let open = (1..TAG.len()).rev().find(|&n| self.text.ends_with(&TAG[..n])).unwrap_or(0);
+            self.text.len() - open
+        });
+        let from = self.sent.min(end);
+        self.sent = self.sent.max(end);
+        &self.text[from..end]
+    }
+}
+
 fn handle_openai_chat(
     stream: &mut TcpStream,
     body: &str,
@@ -2657,10 +2725,31 @@ fn handle_openai_chat(
     let req_id = format!("chatcmpl-beebit-{now}");
 
     if !tools.is_empty() || json_mode.is_some() {
-        // Tool calls and JSON output are only known once the whole reply exists.
-        let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
+        // Tool calls and JSON output are only known once the whole reply exists. Text before a tool call can go out at once.
+        let mut early = BeforeCalls::default();
+        let live = want_stream && json_mode.is_none();
+        if live {
+            write_stream_headers(stream, "text/event-stream", true, cors_origin)?;
+        }
+        let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |piece| {
+            let text = if live { early.push(piece) } else { "" };
+            if text.is_empty() {
+                return Ok(());
+            }
+            let chunk = format!(
+                "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                json_escape(&model_name),
+                json_escape(text)
+            );
+            stream.write_all(chunk.as_bytes())?;
+            stream.flush()
+        })?;
         let finish = finish_reason(&res);
-        let reply = shape_reply(&res.text, &tools, json_mode.is_some());
+        let mut reply = shape_reply(&res.text, &tools, json_mode.is_some());
+        if early.sent > 0 {
+            // Only what has not gone out yet.
+            reply.content = if reply.tool_calls.is_empty() { early.text[early.sent..].to_string() } else { String::new() };
+        }
         let (finish, msg_fields) = if reply.tool_calls.is_empty() {
             (finish, format!("\"content\":\"{}\"", json_escape(&reply.content)))
         } else {
@@ -2682,11 +2771,14 @@ fn handle_openai_chat(
             res.prompt_tokens + res.completion_tokens
         );
         if want_stream {
-            write_stream_headers(stream, "text/event-stream", true, cors_origin)?;
+            if !live {
+                write_stream_headers(stream, "text/event-stream", true, cors_origin)?;
+            }
             let sse = format!(
                 "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",{msg_fields}}},\"finish_reason\":null}}]}}\n\n\
-                 data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}],\"usage\":{usage}}}\n\n\
-                 data: [DONE]\n\n"
+                 data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}],\"usage\":{usage},\"beebit_stats\":{}}}\n\n\
+                 data: [DONE]\n\n",
+                stats_json(&res)
             );
             stream.write_all(sse.as_bytes())?;
             return stream.flush();
@@ -2710,16 +2802,9 @@ fn handle_openai_chat(
         })?;
         let finish = finish_reason(&res);
         let final_chunk = format!(
-            "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}],\"beebit_stats\":{{\"tok_s\":{:.2},\"pp_tok_s\":{:.2},\"ttft_ms\":{:.2},\"rss_mb\":{:.1},\"cached_tokens\":{},\"prompt_tokens\":{},\"completion_tokens\":{},\"tok_per_step\":{:.2}}}}}\n\ndata: [DONE]\n\n",
+            "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}],\"beebit_stats\":{}}}\n\ndata: [DONE]\n\n",
             json_escape(&model_name),
-            res.tok_s,
-            res.pp_tok_s,
-            res.ttft_ms,
-            res.rss_mb,
-            res.cached_tokens,
-            res.prompt_tokens,
-            res.completion_tokens,
-            res.spec_stats.tokens_per_step()
+            stats_json(&res)
         );
         stream.write_all(final_chunk.as_bytes())?;
         stream.flush()
@@ -3922,6 +4007,20 @@ mod context_tests {
         });
         assert!(dropped > 900 && len(&chat) <= 1000);
         assert!(counted.get() <= 3 * total, "{} counted for a chat of {total}", counted.get());
+    }
+
+    #[test]
+    fn text_before_a_tool_call_goes_out_at_once() {
+        let run = |pieces: &[&str]| {
+            let mut b = BeforeCalls::default();
+            let out: Vec<String> = pieces.iter().map(|p| b.push(p).to_string()).collect();
+            (out, b.text[b.sent..].to_string())
+        };
+        assert_eq!(run(&["Let me ", "look. <to", "ol_call>\n{", "}</tool_call>"]).0, ["Let me ", "look. ", "", ""]);
+        assert_eq!(run(&["a < b", " and <", "p>"]), (vec!["a < b".into(), " and ".into(), "<p>".into()], String::new()));
+        assert_eq!(run(&["ends <tool"]).1, "<tool");
+        assert!(run(&["\n", "{\"name\"", ": \"x\"}"]).0.iter().all(String::is_empty));
+        assert_eq!(run(&["ə", "<", "ş"]).0, ["ə", "", "<ş"]);
     }
 
     #[test]

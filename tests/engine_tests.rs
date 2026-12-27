@@ -4003,7 +4003,7 @@ fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
 
     // The saved chats are only for BeeBit's own page: not for a page of another local program, and a
     // bad id never reaches the disk.
-    for (method, path) in [("GET", "/api/beebit/chats"), ("POST", "/api/beebit/chats"), ("POST", "/api/beebit/chats/delete")] {
+    for (method, path) in [("GET", "/api/beebit/chats"), ("POST", "/api/beebit/chats"), ("POST", "/api/beebit/chats/delete"), ("POST", "/api/beebit/tools"), ("POST", "/api/beebit/tools/call")] {
         let r = send_http(&format!(
             "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:11434\r\nOrigin: http://127.0.0.1:3000\r\nConnection: close\r\n\r\n"
         ));
@@ -4017,6 +4017,18 @@ fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
             ));
             assert!(r.starts_with("HTTP/1.1 400"), "{path} {body}: {r}");
         }
+    }
+
+    // Tools: what is asked must be complete, and a server that was not started runs nothing.
+    for (path, body, want) in [
+        ("/api/beebit/tools", "{}", "400"),
+        ("/api/beebit/tools/call", "{}", "400"),
+        ("/api/beebit/tools/call", r#"{"server":"a","tool":"b","arguments":"c"}"#, "400"),
+        ("/api/beebit/tools/call", r#"{"server":"a","tool":"b","arguments":{}}"#, "502"),
+        ("/api/beebit/tools", r#"{"action":"stop"}"#, "200"),
+    ] {
+        let r = send_http(&format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()));
+        assert!(r.starts_with(&format!("HTTP/1.1 {want}")), "{path} {body}: {r}");
     }
 
     // Phone access: its own listener, where everything but the page needs the code.
@@ -4055,6 +4067,8 @@ fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
         ("POST", "/api/beebit/phone", code, r#"{"action":"off"}"#, "403"),
         ("POST", "/api/beebit/browse", code, "", "403"),
         ("GET", "/api/beebit/chats", code, "", "403"),
+        ("POST", "/api/beebit/tools", code, r#"{"action":"start"}"#, "403"),
+        ("POST", "/api/beebit/tools/call", code, r#"{"server":"a","tool":"b","arguments":{}}"#, "403"),
         ("POST", "/api/beebit/chats/delete", code, r#"{"id":"c_1"}"#, "403"),
     ] {
         let r = from_phone(method, path, headers, body);
@@ -4209,6 +4223,38 @@ fn test_sparse_sampler_parity_f4_f5_f6_and_thermal_pool() {
     assert!(line.contains("20.1 pp") && line.contains("5.0 tg/s") && line.contains("96 tok") && line.contains("cached 12"));
 }
 
+/// The client for MCP servers, with `beebit mcp` as the server: start, list, call, a wrong tool, a changed file, an end.
+#[test]
+fn test_mcp_client_runs_the_tools_of_a_server() {
+    use beebit::mcp_client::{call, start_all, stop_all};
+    let dir = std::env::temp_dir().join(format!("beebit_mcp_client_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("mcp.json");
+    assert!(start_all(&file).contains("\"missing\":true"));
+    let bin = env!("CARGO_BIN_EXE_beebit").replace('\\', "/");
+    let models = dir.display().to_string().replace('\\', "/");
+    let me = format!(r#""me": {{"command": "{bin}", "args": ["mcp", "--models-dir", "{models}"], "env": {{"BEEBIT_HOME": "{models}"}}}}"#);
+    let write = |servers: &str| std::fs::write(&file, format!(r#"{{"mcpServers": {{{servers}}}}}"#)).unwrap();
+    write(&format!(r#"{me}, "gone": {{"command": "beebit-no-such-program"}}, "ends": {{"command": "{bin}", "args": ["no-such-command"]}}"#));
+    let list = start_all(&file);
+    let parsed = beebit::mcp::parse_json(&list).expect(&list);
+    assert!(parsed.get("servers").is_some() && list.contains("beebit_list_models") && list.contains("inputSchema"), "{list}");
+    assert!(list.contains("cannot start 'beebit-no-such-program'") && list.contains("the server ended"), "{list}");
+    let (text, failed) = call("me", "beebit_list_models", "{}").expect("call");
+    assert!(!failed && !text.is_empty());
+    let (_, failed) = call("me", "beebit_tokenize", "{}").unwrap_or((String::new(), true));
+    assert!(failed, "a call without its arguments must be marked as failed");
+    assert!(call("me", "rm", "{}").is_err() && call("gone", "x", "{}").is_err() && call("other", "x", "{}").is_err());
+    // A server that is no longer in the file is ended.
+    write("");
+    assert!(start_all(&file).contains("\"servers\":[]"));
+    assert!(call("me", "beebit_list_models", "{}").is_err());
+    std::fs::write(&file, "{").unwrap();
+    assert!(start_all(&file).contains("\"error\""));
+    stop_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Verifies `--models-dir` short-name resolution, multi-resolution `assets/beebit.ico` integrity,
 /// and the single-pass code highlighter in `src/web_ui.html`.
 #[test]
@@ -4252,7 +4298,7 @@ fn test_v090_models_dir_resolution_icon_and_web_ui_sanitizer() {
     assert!(!html.contains("[^&quot;"), "Broken char-class regex must not exist in web_ui.html");
     assert!(html.contains("link rel=\"icon\" type=\"image/svg+xml\""));
     assert!(html.contains("btn-attach") && html.contains("function regenerateButton") && html.contains("function editQuestion"));
-    assert!(html.contains("function closeTab") && html.contains("settings-pop") && html.contains("function questionTexts"));
+    assert!(html.contains("function closeTab") && html.contains("settings-pop") && html.contains("function questionTexts") && html.contains("btn-tools"));
     assert!(html.contains("btn-browse-file") && html.contains("btn-gpu") && html.contains("/api/beebit/hf"));
 
     // 4. HuggingFace repo ID normalizer & tree JSON parser (offline deterministic)

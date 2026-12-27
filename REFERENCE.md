@@ -2,7 +2,7 @@
 
 Details that do not fit in the [README](README.md).
 
-[Commands](#commands) · [Models and formats](#models-and-formats) · [Context length](#context-length) · [Speed](#speed) · [HTTP API](#http-api) · [MCP server](#mcp-server) · [C library](#c-library) · [Processors and GPU](#processors-and-gpu) · [Tests](#tests) · [Verify a download](#verify-a-download)
+[Commands](#commands) · [Models and formats](#models-and-formats) · [Context length](#context-length) · [Speed](#speed) · [HTTP API](#http-api) · [Tools in the app](#tools-in-the-app) · [MCP server](#mcp-server) · [C library](#c-library) · [Processors and GPU](#processors-and-gpu) · [Tests](#tests) · [Verify a download](#verify-a-download)
 
 ## Commands
 
@@ -171,6 +171,23 @@ beebit serve [model] [--host 127.0.0.1] [--port 11434] [--models-dir <dir>] [--a
 - **Embeddings:** last token, L2-normalized. Use an embedding model for search.
 - **Unknown model name:** the loaded model answers, so the default names of OpenAI clients work.
 - **Security:** only this computer can connect by default. Host and origin checks, API keys and use on a network are described in [SECURITY.md](SECURITY.md).
+
+## Tools in the app
+
+The model can use the tools of other MCP servers. Write them into `~/.beebit/mcp.json` (`C:\Users\<you>\.beebit\mcp.json`), in the
+form other programs use, and press **Tools** under the question:
+
+```json
+{
+  "mcpServers": {
+    "files": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:/Users/me/notes"] }
+  }
+}
+```
+
+The app shows every call and what it is given, and runs it only after you press **Run** or **Always in this chat**. Only servers with a
+`command` work so far, not those with a `url`. A phone cannot use tools. Every tool takes room in the context, so a long
+list needs a longer one.
 
 ## MCP server
 

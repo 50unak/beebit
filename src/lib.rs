@@ -9,6 +9,7 @@ pub mod iq_fast;
 pub mod iq_tables;
 pub mod latency;
 pub mod mcp;
+pub mod mcp_client;
 pub mod memory;
 pub mod moe;
 pub mod gdn;
