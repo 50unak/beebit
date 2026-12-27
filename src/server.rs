@@ -24,6 +24,7 @@ use crate::sampler::{Sampler, SamplingParams};
 use crate::speculative::{can_speculate, step_speculative, DraftModelRunner, SpeculativeStats};
 use crate::threadpool::{SubCorePool, ThermalProfile};
 use crate::tokenizer::{BpeTokenizer, ChatTemplateFamily, Utf8Stream};
+use crate::tool_calls::ToolCall;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, Shutdown, TcpListener, TcpStream};
@@ -490,6 +491,10 @@ impl ServerState {
             Some(n) if n > 0 => self.set_context_len(n),
             _ => Ok(()),
         }
+    }
+
+    fn chat_family(&self) -> ChatTemplateFamily {
+        self.tokenizer.detect_chat_family(&self.engine.cfg.arch)
     }
 
     /// Dynamically switches the active model when an Ollama/OpenAI client requests another
@@ -2499,6 +2504,8 @@ where
     drop(_burst);
     if !stopped_by_seq {
         st.radix_kv.said.finish(&full_text, &history);
+        // Some templates drop the spaces around a reply.
+        st.radix_kv.said.also(full_text.trim());
     }
 
     let tg_secs = t_tg.elapsed().as_secs_f64();
@@ -2510,7 +2517,7 @@ where
     // Keep the reply too: the next turn repeats it in its prompt. Not when the template will render
     // it differently (a thinking block is left out of the history), which makes the blocks useless.
     let tail = &prompt_ids[prompt_ids.len().saturating_sub(8)..];
-    let same_again = st.tokenizer.detect_chat_family(&st.engine.cfg.arch) == ChatTemplateFamily::Qwen3
+    let same_again = st.chat_family() == ChatTemplateFamily::Qwen3
         || !st.tokenizer.decode(tail).contains("</think>");
     if same_again && !full_text.contains("</think>") {
         // `pos` tokens were fed to the model; the last sampled one was not.
@@ -2641,33 +2648,6 @@ fn stats_json(res: &GenResult) -> String {
     )
 }
 
-/// The text of a reply that may still turn into a tool call, and how much of it was sent.
-#[derive(Default)]
-struct BeforeCalls {
-    text: String,
-    sent: usize,
-}
-
-impl BeforeCalls {
-    /// Adds a piece and gives the text that can go out now: nothing after `<tool_call>`, nothing that may be the start
-    /// of it, and nothing of a reply that begins like a bare JSON call (Llama 3).
-    fn push(&mut self, piece: &str) -> &str {
-        const TAG: &str = "<tool_call>";
-        self.text.push_str(piece);
-        let begin = self.text.trim_start();
-        if begin.is_empty() || begin.starts_with(['{', '`']) {
-            return "";
-        }
-        let end = self.text.find(TAG).unwrap_or_else(|| {
-            let open = (1..TAG.len()).rev().find(|&n| self.text.ends_with(&TAG[..n])).unwrap_or(0);
-            self.text.len() - open
-        });
-        let from = self.sent.min(end);
-        self.sent = self.sent.max(end);
-        &self.text[from..end]
-    }
-}
-
 fn handle_openai_chat(
     stream: &mut TcpStream,
     body: &str,
@@ -2701,7 +2681,6 @@ fn handle_openai_chat(
     let tools = request_tools(body);
     let json_mode = json_output_mode(body);
     let mut messages = messages;
-    add_output_instructions(&mut messages, &tools, json_mode.as_ref());
 
     let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(msg) = st.ensure_model_loaded(req_model.as_deref()) {
@@ -2712,6 +2691,7 @@ fn handle_openai_chat(
         resolve_endpoint_sampling(body, &st.default_sampling, ApiEndpoint::OpenAi, st.temp_explicit);
     let max_t = max_tokens.unwrap_or(st.default_max_tokens);
     let model_name = st.model_name.clone();
+    add_output_instructions(&mut messages, st.chat_family(), &tools, json_mode.as_ref());
     let prompt_ids = match prepare_chat_prompt_ids(
         &mut st,
         &messages,
@@ -2727,7 +2707,7 @@ fn handle_openai_chat(
 
     if !tools.is_empty() || json_mode.is_some() {
         // Tool calls and JSON output are only known once the whole reply exists. Text before a tool call can go out at once.
-        let mut early = BeforeCalls::default();
+        let mut early = crate::tool_calls::BeforeCalls::default();
         let live = want_stream && json_mode.is_none();
         if live {
             write_stream_headers(stream, "text/event-stream", true, cors_origin)?;
@@ -2751,6 +2731,8 @@ fn handle_openai_chat(
             // Only what has not gone out yet.
             reply.content = if reply.tool_calls.is_empty() { early.text[early.sent..].to_string() } else { String::new() };
         }
+        let whole = [&early.text[..early.sent], &reply.content].concat();
+        remember_form(&mut st, &res.text, &whole, &reply.tool_calls, !tools.is_empty());
         let (finish, msg_fields) = if reply.tool_calls.is_empty() {
             (finish, format!("\"content\":\"{}\"", json_escape(&reply.content)))
         } else {
@@ -2932,7 +2914,6 @@ fn handle_ollama_chat(
     }
     let tools = request_tools(body);
     let json_mode = json_output_mode(body);
-    add_output_instructions(&mut messages, &tools, json_mode.as_ref());
     let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(msg) = st.ensure_model_loaded(req_model.as_deref()).and_then(|_| st.apply_num_ctx(body)) {
         return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
@@ -2942,6 +2923,7 @@ fn handle_ollama_chat(
         resolve_endpoint_sampling(body, &st.default_sampling, ApiEndpoint::Ollama, st.temp_explicit);
     let max_t = json_get_usize(body, "num_predict").unwrap_or(st.default_max_tokens);
     let model_name = st.model_name.clone();
+    add_output_instructions(&mut messages, st.chat_family(), &tools, json_mode.as_ref());
     let prompt_ids = match prepare_chat_prompt_ids(
         &mut st,
         &messages,
@@ -2958,6 +2940,7 @@ fn handle_ollama_chat(
         let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
         let finish = finish_reason(&res);
         let reply = shape_reply(&res.text, &tools, json_mode.is_some());
+        remember_form(&mut st, &res.text, &reply.content, &reply.tool_calls, !tools.is_empty());
         let calls = if reply.tool_calls.is_empty() {
             String::new()
         } else {
@@ -3056,7 +3039,7 @@ fn handle_ollama_generate(
             msgs.push(("system".to_string(), sys));
         }
         msgs.push(("user".to_string(), prompt));
-        add_output_instructions(&mut msgs, &[], json_mode.as_ref());
+        add_output_instructions(&mut msgs, st.chat_family(), &[], json_mode.as_ref());
         let mut f = st.tokenizer.format_chat_messages(&st.engine.cfg.arch, &msgs);
         if json_mode.is_some() || thinking_off(body) {
             skip_reasoning(&mut f);
@@ -3322,7 +3305,7 @@ fn parse_json_str_at(bytes: &[u8], start: usize) -> Option<(String, usize)> {
 }
 
 /// Index just past the JSON value that starts at `i` (string, object, array or literal).
-fn skip_json_value(b: &[u8], mut i: usize) -> Option<usize> {
+pub(crate) fn skip_json_value(b: &[u8], mut i: usize) -> Option<usize> {
     match *b.get(i)? {
         b'"' => {
             i += 1;
@@ -3443,7 +3426,7 @@ fn json_raw_to_string(raw: &str) -> Option<String> {
 
 /// Re-spaces raw JSON like Python's `json.dumps` (`{"a": 1, "b": 2}`), the form chat
 /// templates render tools in.
-fn spaced_json(raw: &str) -> String {
+pub(crate) fn spaced_json(raw: &str) -> String {
     let compact = compact_json(raw);
     let mut out = String::with_capacity(compact.len() + compact.len() / 8);
     let mut in_str = false;
@@ -3621,25 +3604,17 @@ fn parse_chat_message(obj: &str) -> (String, String) {
         return ("user".to_string(), format!("<tool_response>\n{content}\n</tool_response>"));
     }
     if let Some(calls) = json_get_top_raw(obj, "tool_calls") {
-        for call in json_array_items_raw(calls) {
+        let calls = json_array_items_raw(calls).into_iter().filter_map(|call| {
             let func = json_get_top_raw(call, "function").unwrap_or(call);
-            let Some(name) = json_get_top_raw(func, "name").and_then(json_raw_to_string) else {
-                continue;
-            };
+            let name = json_get_top_raw(func, "name").and_then(json_raw_to_string)?;
             let args = match json_get_top_raw(func, "arguments") {
                 Some(a) if a.starts_with('"') => json_raw_to_string(a).unwrap_or_else(|| "{}".into()),
                 Some(a) => a.to_string(),
                 None => "{}".to_string(),
             };
-            if !content.is_empty() {
-                content.push('\n');
-            }
-            content.push_str(&format!(
-                "<tool_call>\n{{\"name\": \"{}\", \"arguments\": {}}}\n</tool_call>",
-                json_escape(&name),
-                spaced_json(&args)
-            ));
-        }
+            Some(ToolCall { name, args })
+        });
+        content = crate::tool_calls::written(&content, &calls.collect::<Vec<_>>());
     }
     (role, content)
 }
@@ -3653,16 +3628,6 @@ fn request_tools(body: &str) -> Vec<String> {
     json_get_top_raw(body, "tools")
         .map(|raw| json_array_items_raw(raw).into_iter().map(spaced_json).collect())
         .unwrap_or_default()
-}
-
-fn tool_names(tools: &[String]) -> Vec<String> {
-    tools
-        .iter()
-        .filter_map(|t| {
-            let f = json_get_top_raw(t, "function").unwrap_or(t);
-            json_get_top_raw(f, "name").and_then(json_raw_to_string)
-        })
-        .collect()
 }
 
 /// `Some(schema)` when the client asked for JSON output: OpenAI `response_format`
@@ -3687,27 +3652,16 @@ fn json_output_mode(body: &str) -> Option<Option<String>> {
     }
 }
 
-/// Adds the tool list (Hermes / Qwen format) and the JSON-output rule to the system prompt.
+/// Adds the tool list in the form of the model and the JSON-output rule to the system prompt.
 fn add_output_instructions(
     messages: &mut Vec<(String, String)>,
+    family: ChatTemplateFamily,
     tools: &[String],
     json_mode: Option<&Option<String>>,
 ) {
     let mut extra = String::new();
     if !tools.is_empty() {
-        extra.push_str(
-            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
-             You are provided with function signatures within <tools></tools> XML tags:\n<tools>",
-        );
-        for t in tools {
-            extra.push('\n');
-            extra.push_str(t);
-        }
-        extra.push_str(
-            "\n</tools>\n\nFor each function call, return a json object with function name and \
-             arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n\
-             {\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
-        );
+        extra = crate::tool_calls::instructions(family, tools);
     }
     if let Some(schema) = json_mode {
         if !extra.is_empty() {
@@ -3731,12 +3685,6 @@ fn add_output_instructions(
     }
 }
 
-struct ToolCall {
-    name: String,
-    /// Arguments as a JSON object text.
-    args: String,
-}
-
 struct ShapedReply {
     content: String,
     tool_calls: Vec<ToolCall>,
@@ -3749,57 +3697,6 @@ fn strip_code_fence(s: &str) -> &str {
         .or_else(|| t.strip_prefix("```"))
         .unwrap_or(t);
     t.strip_suffix("```").unwrap_or(t).trim()
-}
-
-fn parse_tool_call_json(s: &str) -> Option<ToolCall> {
-    let t = strip_code_fence(s);
-    if !t.starts_with('{') {
-        return None;
-    }
-    let end = skip_json_value(t.as_bytes(), 0)?;
-    if !t[end..].trim().is_empty() {
-        return None;
-    }
-    let obj = &t[..end];
-    crate::mcp::parse_json(obj).ok()?;
-    let name = json_get_top_raw(obj, "name").and_then(json_raw_to_string)?;
-    let args = match json_get_top_raw(obj, "arguments").or_else(|| json_get_top_raw(obj, "parameters")) {
-        Some(a) if a.starts_with('"') => json_raw_to_string(a)
-            .filter(|x| x.trim_start().starts_with('{') && crate::mcp::parse_json(x).is_ok())
-            .map(|x| compact_json(&x))
-            .unwrap_or_else(|| "{}".to_string()),
-        Some(a) if a.starts_with('{') => compact_json(a),
-        _ => "{}".to_string(),
-    };
-    Some(ToolCall { name, args })
-}
-
-/// Splits `<tool_call>{...}</tool_call>` blocks out of the reply. A reply that is only a bare
-/// `{"name": ..., "parameters": ...}` object naming an offered tool (Llama 3 style) also counts.
-fn extract_tool_calls(text: &str, names: &[String]) -> ShapedReply {
-    let mut calls = Vec::new();
-    let mut rest = String::new();
-    let mut s = text;
-    while let Some(start) = s.find("<tool_call>") {
-        rest.push_str(&s[..start]);
-        let after = &s[start + "<tool_call>".len()..];
-        let (inner, next) = match after.find("</tool_call>") {
-            Some(e) => (&after[..e], &after[e + "</tool_call>".len()..]),
-            None => (after, ""),
-        };
-        match parse_tool_call_json(inner) {
-            Some(c) => calls.push(c),
-            None => rest.push_str(inner),
-        }
-        s = next;
-    }
-    rest.push_str(s);
-    if calls.is_empty() {
-        if let Some(c) = parse_tool_call_json(text).filter(|c| names.contains(&c.name)) {
-            return ShapedReply { content: String::new(), tool_calls: vec![c] };
-        }
-    }
-    ShapedReply { content: rest.trim().to_string(), tool_calls: calls }
 }
 
 /// First complete, valid JSON object/array in the reply (drops prose and code fences around it).
@@ -3823,11 +3720,24 @@ fn extract_json_reply(text: &str) -> Option<String> {
     None
 }
 
+/// Tells the text cache how the client will send this reply back, so the next question does not read it again.
+fn remember_form(st: &mut ServerState, raw: &str, content: &str, calls: &[ToolCall], tools: bool) {
+    if raw.contains("</think>") {
+        return;
+    }
+    let mut text = crate::tool_calls::written(content, calls);
+    if tools && st.chat_family() == ChatTemplateFamily::Muse {
+        text = crate::tokenizer::muse_reply(&text).0;
+    }
+    st.radix_kv.said.also(&text);
+}
+
 fn shape_reply(text: &str, tools: &[String], json_mode: bool) -> ShapedReply {
     let mut reply = if tools.is_empty() {
         ShapedReply { content: text.to_string(), tool_calls: Vec::new() }
     } else {
-        extract_tool_calls(text, &tool_names(tools))
+        let (content, tool_calls) = crate::tool_calls::extract(text, tools);
+        ShapedReply { content, tool_calls }
     };
     if json_mode && reply.tool_calls.is_empty() {
         if let Some(j) = extract_json_reply(&reply.content) {
@@ -3914,18 +3824,6 @@ mod api_json_tests {
 
     #[test]
     fn tool_call_and_json_extraction() {
-        let names = vec!["get_weather".to_string()];
-        let r = extract_tool_calls(
-            "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\"}}\n</tool_call>",
-            &names,
-        );
-        assert_eq!(r.tool_calls.len(), 1);
-        assert_eq!(r.tool_calls[0].args, r#"{"city":"Tokyo"}"#);
-        assert!(r.content.is_empty());
-        // Llama-3 style bare object, only when it names an offered tool.
-        let bare = r#"{"name": "get_weather", "parameters": {"city": "Oslo"}}"#;
-        assert_eq!(extract_tool_calls(bare, &names).tool_calls.len(), 1);
-        assert!(extract_tool_calls(bare, &[]).tool_calls.is_empty());
         assert_eq!(
             extract_json_reply("Sure!\n```json\n{\"a\": [1, 2]}\n```").as_deref(),
             Some("{\"a\": [1, 2]}")
@@ -4008,20 +3906,6 @@ mod context_tests {
         });
         assert!(dropped > 900 && len(&chat) <= 1000);
         assert!(counted.get() <= 3 * total, "{} counted for a chat of {total}", counted.get());
-    }
-
-    #[test]
-    fn text_before_a_tool_call_goes_out_at_once() {
-        let run = |pieces: &[&str]| {
-            let mut b = BeforeCalls::default();
-            let out: Vec<String> = pieces.iter().map(|p| b.push(p).to_string()).collect();
-            (out, b.text[b.sent..].to_string())
-        };
-        assert_eq!(run(&["Let me ", "look. <to", "ol_call>\n{", "}</tool_call>"]).0, ["Let me ", "look. ", "", ""]);
-        assert_eq!(run(&["a < b", " and <", "p>"]), (vec!["a < b".into(), " and ".into(), "<p>".into()], String::new()));
-        assert_eq!(run(&["ends <tool"]).1, "<tool");
-        assert!(run(&["\n", "{\"name\"", ": \"x\"}"]).0.iter().all(String::is_empty));
-        assert_eq!(run(&["ə", "<", "ş"]).0, ["ə", "", "<ş"]);
     }
 
     #[test]

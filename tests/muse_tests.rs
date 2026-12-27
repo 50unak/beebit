@@ -322,6 +322,19 @@ fn muse_tokenizer_chat_and_reply_headers() {
     assert!(chat.contains("\n\nBe brief.\n\nReasoning strength: 8.\n\nUse the appropriate"));
     assert!(chat.ends_with("\"user\".<|eot|><|start|>user<|message|>Hi < |eot|><|eot|><|start|>assistant to=user<|message|>Hello<|eot|><|start|>user<|message|>Bye<|eot|><|start|>assistant to=user<|message|>"));
 
+    // With tools: its own form for calls and results, and it picks the recipient itself.
+    let tools = [r#"{"type":"function","function":{"name":"count","description":"How many","parameters":{"type":"object"}}}"#.to_string()];
+    let sys = beebit::tool_calls::instructions(beebit::tokenizer::ChatTemplateFamily::Muse, &tools);
+    let call = |n: u32| format!("<tool_call>\n{{\"name\": \"count\", \"arguments\": {{\"item\": \"a\", \"n\": {n}}}}}\n</tool_call>");
+    let calls = format!("Let me look.\n{}\n{}", call(1), call(2));
+    let result = |t: &str| msg("user", &format!("<tool_response>\n{t}\n</tool_response>"));
+    let chat = tk.format_chat_messages("muse-glimmer", &[msg("system", &sys), msg("user", "Hi"), msg("assistant", &calls), result("7"), result("8"), msg("assistant", "15")]);
+    let want = |n: u32| format!("<|start|>assistant to=count<|message|><atem:function_calls>\n<atem:invoke name=\"count\">\n<atem:parameter name=\"item\">a</atem:parameter>\n<atem:parameter name=\"n\">{n}</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
+    let back = |t: &str| format!("<|start|>tool count<|message|><tool_output name=\"count\">\n{t}\n</tool_output><|eot|>");
+    assert!(chat.contains("- \"tool\" or \"[tool name]\": the name of the tool to call.\n- \"user\"") && chat.contains("\"commentary\", \"[func_name] (e.g., count)\", \"user\".<|eot|>"));
+    let end = format!("<|start|>user<|message|>Hi<|eot|><|start|>assistant to=commentary<|message|>Let me look.<|eom|>{}<|eom|>{}<|eot|>{}{}<|start|>assistant to=user<|message|>15<|eot|><|start|>assistant", want(1), want(2), back("7"), back("8"));
+    assert!(chat.ends_with(&end), "{chat}");
+
     let read = |parts: &[&str]| {
         let mut s = Utf8Stream::new();
         let mut out: String = parts.iter().map(|p| s.push_tokens(&tk, &[id(p)])).collect();

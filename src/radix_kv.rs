@@ -48,6 +48,8 @@ pub struct SaidTexts {
     said: VecDeque<(String, Vec<u32>)>,
     /// The prompt being answered.
     prompt: (String, Vec<u32>),
+    /// Length of the prompt in the newest entry of `said`, until the next prompt.
+    answered: Option<usize>,
 }
 
 impl SaidTexts {
@@ -63,6 +65,7 @@ impl SaidTexts {
 
     pub fn start(&mut self, prompt: &str, ids: &[u32]) {
         self.prompt = (prompt.to_string(), ids.to_vec());
+        self.answered = None;
     }
 
     /// `ids` are the prompt given to `start` and the reply `text`.
@@ -71,12 +74,26 @@ impl SaidTexts {
         if prompt_ids.is_empty() || !ids.starts_with(&prompt_ids) {
             return;
         }
+        self.answered = Some(all.len());
         all.push_str(text);
-        self.said.retain(|(t, _)| *t != all);
+        self.keep(all, ids.to_vec());
+    }
+
+    /// The chat will repeat the last reply as `text`: a tool call in the form of the prompt, JSON without what was around it.
+    pub fn also(&mut self, text: &str) {
+        let (Some(at), Some((all, ids))) = (self.answered, self.said.back()) else { return };
+        if &all[at..] != text {
+            let (other, ids) = ([&all[..at], text].concat(), ids.clone());
+            self.keep(other, ids);
+        }
+    }
+
+    fn keep(&mut self, text: String, ids: Vec<u32>) {
+        self.said.retain(|(t, _)| *t != text);
         if self.said.len() == MAX_SAID {
             self.said.pop_front();
         }
-        self.said.push_back((all, ids.to_vec()));
+        self.said.push_back((text, ids));
     }
 }
 
@@ -549,6 +566,12 @@ mod tests {
         s.finish("ok", &ran2);
         assert_eq!(ask(&s, "|a|word|b|ok|c|"), [ran2, encode("|c|")].concat());
         assert_eq!(ask(&s, "|a|word|z|"), [ran, encode("|z|")].concat());
+        // The same reply in the form the chat repeats it, until another prompt is asked.
+        s.also("OK.");
+        assert_eq!(ask(&s, "|a|word|b|OK.|c|"), ask(&s, "|a|word|b|ok|").into_iter().take(9).chain(encode("|c|")).collect::<Vec<_>>());
+        s.start("|y|", &encode("|y|"));
+        s.also("no");
+        assert_eq!(ask(&s, "|y|no|"), encode("|y|no|"));
         // A reply to a prompt that was not announced, or to another one, is not remembered.
         s.finish("ok", &[1, 2]);
         s.start("|q|", &encode("|q|"));

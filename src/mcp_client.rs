@@ -352,6 +352,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn long_answers_are_read_fast() {
+        let text = "ə line\\n".repeat(400_000);
+        let start = Instant::now();
+        let v = parse_json(&format!("{{\"text\":\"{text}\"}}")).unwrap();
+        assert_eq!(v.get("text").and_then(JsonValue::as_str), Some("ə line\n".repeat(400_000).as_str()));
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    }
+
+    #[test]
     fn config_of_other_programs() {
         let text = "\u{feff}{\"mcpServers\": {\"files\": {\"command\": \"npx\", \"args\": [\"-y\", \"x\", 7], \"env\": {\"A\": \"b\", \"N\": 1}},
             \"web\": {\"url\": \"http://x\"}, \"off\": {\"command\": \"y\", \"disabled\": true}, \"bad\": {\"command\": \"z\", \"args\": \"a\"}, \"none\": {}}}";

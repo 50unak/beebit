@@ -260,11 +260,11 @@ impl<'a> JsonParser<'a> {
             } else if b < 0x20 {
                 return Err("Unescaped control byte in JSON string".to_string());
             } else {
-                let s = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| "Invalid UTF-8 in JSON string".to_string())?;
-                let ch = s.chars().next().ok_or_else(|| "Unexpected EOF".to_string())?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                // All up to the next byte with a meaning; looking at the whole rest for every letter takes minutes for 1 MB.
+                let rest = &self.bytes[self.pos..];
+                let run = rest.iter().position(|&b| b == b'"' || b == b'\\' || b < 0x20).unwrap_or(rest.len());
+                out.push_str(std::str::from_utf8(&rest[..run]).map_err(|_| "Invalid UTF-8 in JSON string".to_string())?);
+                self.pos += run;
             }
         }
         Err("Unterminated JSON string".to_string())

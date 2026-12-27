@@ -266,6 +266,9 @@ impl BpeTokenizer {
             "<｜end▁of▁sentence｜>",
             "<|end|>",
             "</s>",
+            "<eos>",
+            // Gemma 4 ends its calls with it and waits for the results.
+            "<|tool_response>",
         ] {
             if let Some(&id) = token_to_id.get(cand) {
                 if !stop_tokens.contains(&id) {
@@ -464,7 +467,7 @@ impl BpeTokenizer {
             }
             ChatTemplateFamily::Muse => {
                 // A `<|` in the text must not become a control token.
-                let safe = |s: &str| s.replace("<|", "< |");
+                let safe = muse_safe;
                 let mut rest = messages;
                 let mut system = String::new();
                 if let Some((role, content)) = messages.first() {
@@ -473,7 +476,11 @@ impl BpeTokenizer {
                         rest = &messages[1..];
                     }
                 }
-                out.push_str(&format!("<|begin_of_text|><|start|>system<|message|>{MUSE_ABOUT}\n\n{system}{MUSE_NO_THINKING}\n\n{MUSE_RECIPIENTS}<|eot|>"));
+                // The name of the first tool, when there are any.
+                let tool = system.split_once("\n// Function schemas\n{\"name\":\"").and_then(|(_, t)| t.split('"').next()).map(str::to_string);
+                let to = muse_recipients(tool.as_deref());
+                out.push_str(&format!("<|begin_of_text|><|start|>system<|message|>{MUSE_ABOUT}\n\n{system}{MUSE_NO_THINKING}\n\n{to}<|eot|>"));
+                let mut called = Vec::new();
                 for (role, content) in rest {
                     if role.eq_ignore_ascii_case("assistant") {
                         // Earlier thinking is not shown back to the model.
@@ -481,13 +488,24 @@ impl BpeTokenizer {
                             Some(e) if content.trim_start().starts_with("<think>") => content[e + "</think>".len()..].trim_start(),
                             _ => content.as_str(),
                         };
-                        out.push_str(&format!("<|start|>assistant{MUSE_TO_USER}{}<|eot|>", safe(answer)));
+                        let text = if tool.is_some() {
+                            let (text, names) = muse_reply(answer);
+                            called = names;
+                            text
+                        } else {
+                            format!("{MUSE_TO_USER}{}", safe(answer))
+                        };
+                        out.push_str(&format!("<|start|>assistant{text}<|eot|>"));
+                    } else if let (Some(_), Some(result)) = (&tool, content.strip_prefix("<tool_response>\n").and_then(|c| c.strip_suffix("\n</tool_response>"))) {
+                        let name = if called.is_empty() { "tool".to_string() } else { safe(&called.remove(0)) };
+                        out.push_str(&format!("<|start|>tool {name}<|message|><tool_output name=\"{name}\">\n{}\n</tool_output><|eot|>", safe(result)));
                     } else {
                         let r = if role.eq_ignore_ascii_case("system") { "system" } else { "user" };
                         out.push_str(&format!("<|start|>{r}<|message|>{}<|eot|>", safe(content)));
                     }
                 }
-                out.push_str(&format!("<|start|>assistant{MUSE_TO_USER}"));
+                // With tools it picks the recipient itself: a tool, the user, or `self` to think.
+                out.push_str(&format!("<|start|>assistant{}", if tool.is_some() { "" } else { MUSE_TO_USER }));
             }
             ChatTemplateFamily::Gemma4 => {
                 out.push_str("<bos>");
@@ -965,11 +983,36 @@ pub(crate) const MUSE_NO_THINKING: &str = "Reasoning strength: 8.";
 pub(crate) const MUSE_THINKING: &str = "Reasoning strength: 32.";
 /// Message header of an answer; a reply that begins with it does not think first.
 pub(crate) const MUSE_TO_USER: &str = " to=user<|message|>";
-const MUSE_RECIPIENTS: &str = "Use the appropriate recipient for each message:\n\n\
-- \"self\": private reasoning and tool planning.\n\
-- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n\
-- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n\
-# Valid recipients: \"self\", \"commentary\", \"user\".";
+fn muse_safe(s: &str) -> String {
+    s.replace("<|", "< |")
+}
+
+/// An earlier reply with tools, after `<|start|>assistant`: a message for the text and one for every call; and the names called.
+pub(crate) fn muse_reply(answer: &str) -> (String, Vec<String>) {
+    let (said, calls) = crate::tool_calls::extract(answer, &[]);
+    if calls.is_empty() {
+        return (format!("{MUSE_TO_USER}{}", muse_safe(answer)), Vec::new());
+    }
+    let mut parts = Vec::new();
+    if !said.is_empty() {
+        parts.push(format!(" to=commentary<|message|>{}", muse_safe(&said)));
+    }
+    parts.extend(calls.iter().map(|c| format!(" to={}<|message|>{}", muse_safe(&c.name), muse_safe(&crate::tool_calls::atem(c)))));
+    (parts.join("<|eom|><|start|>assistant"), calls.into_iter().map(|c| c.name).collect())
+}
+
+/// `tool`: the name of one, when the model has tools.
+fn muse_recipients(tool: Option<&str>) -> String {
+    let line = if tool.is_some() { "- \"tool\" or \"[tool name]\": the name of the tool to call.\n" } else { "" };
+    let name = tool.map_or(String::new(), |t| format!("\"[func_name] (e.g., {t})\", "));
+    format!(
+        "Use the appropriate recipient for each message:\n\n\
+         - \"self\": private reasoning and tool planning.\n\
+         - \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n\
+         {line}- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n\
+         # Valid recipients: \"self\", \"commentary\", {name}\"user\"."
+    )
+}
 
 /// Empty thinking channel of the larger Gemma 4 models: the reply starts at once.
 pub(crate) const GEMMA4_NO_THINKING: &str = "<|channel>thought\n<channel|>";

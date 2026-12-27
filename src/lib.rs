@@ -24,6 +24,7 @@ pub mod speculative;
 pub mod threadpool;
 pub mod tmac;
 pub mod tokenizer;
+pub mod tool_calls;
 pub mod tui;
 pub mod unicode_tables;
 
