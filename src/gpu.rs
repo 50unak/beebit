@@ -585,13 +585,19 @@ impl HeadWeights {
 struct DotKernels {
     program: ClProgram,
     quant: ClKernel,
-    /// One token, by `GpuMatKind::index`; null for formats that stay with the float kernels.
-    gemv: [ClKernel; N_KINDS],
+    /// One token and a few, by `GpuMatKind::index` and as in `FEW_TOKENS`; null for formats that stay with the float kernels.
+    few: [[ClKernel; 4]; N_KINDS],
     /// Many tokens at once, by group size as in `DOT_TOKENS`.
     gemm: [[ClKernel; 2]; N_KINDS],
     /// The same for tokens grouped by expert: one token, and up to `EXPERT_TOKENS` of one expert.
     expert: [[ClKernel; 2]; N_KINDS],
 }
+
+/// Tokens that `DOT_SRC` takes. Whatever is computed for `FEW` tokens or less has the same bits as one by one.
+const FEW_TOKENS: [usize; 4] = [1, 2, 4, 8];
+
+/// Most tokens of a step that checks guesses.
+pub const FEW: usize = 8;
 
 /// Tokens in one group of `DOT_MANY_SRC`.
 const DOT_TOKENS: [usize; 2] = [64, 16];
@@ -653,7 +659,7 @@ impl GpuKernels {
         .into_iter()
         .chain(self.gemv)
         .chain(self.gemm)
-        .chain(self.dot.iter().flat_map(|d| d.gemm.into_iter().chain(d.expert).flatten().chain(d.gemv).chain([d.quant])))
+        .chain(self.dot.iter().flat_map(|d| d.gemm.into_iter().chain(d.expert).flatten().chain(d.few.into_iter().flatten()).chain([d.quant])))
         .chain(self.moe.iter().flat_map(|m| m.gemm.into_iter().chain([m.route_one, m.route_many, m.select, m.group, m.sum, m.add])))
         {
             if !k.is_null() {
@@ -985,7 +991,7 @@ impl GpuEngine {
         let buf_gate = alloc_rw(&api, ctx, init_cap * m_pad * 4, &mut vram_used)?;
         let buf_up = alloc_rw(&api, ctx, init_cap * m_pad * 4, &mut vram_used)?;
         let buf_tok_ids = alloc_rw(&api, ctx, init_cap * 4, &mut vram_used)?;
-        let buf_parts = alloc_rw(&api, ctx, ATTN_SEGS * (cfg.q_dim + 2 * cfg.num_heads) * 4, &mut vram_used)?;
+        let buf_parts = alloc_rw(&api, ctx, FEW * ATTN_SEGS * (cfg.q_dim + 2 * cfg.num_heads) * 4, &mut vram_used)?;
         let buf_quant = alloc_quant(&api, ctx, init_cap, d_pad.max(q_pad).max(m_pad), &mut vram_used)?;
         let moe = match moe {
             Some(p) => Some((p.clone(), MoeBufs::new(&api, ctx, p, cfg.hidden_size, init_cap, &mut vram_used)?)),
@@ -1449,9 +1455,9 @@ impl GpuEngine {
             }
         };
         let g_norm = alloc_copy_f32(&self.api, self.ctx, output_norm, &mut used)?;
-        let logits = alloc_rw(&self.api, self.ctx, head.rows * 4, &mut used)?;
-        let partial_ids = alloc_rw(&self.api, self.ctx, n_groups * 4, &mut used)?;
-        let partial_vals = alloc_rw(&self.api, self.ctx, n_groups * 4, &mut used)?;
+        let logits = alloc_rw(&self.api, self.ctx, FEW * head.rows * 4, &mut used)?;
+        let partial_ids = alloc_rw(&self.api, self.ctx, FEW * n_groups * 4, &mut used)?;
+        let partial_vals = alloc_rw(&self.api, self.ctx, FEW * n_groups * 4, &mut used)?;
         self.vram_used_bytes += used;
         self.lm_head = Some(GpuLmHead {
             vocab_size: head.rows,
@@ -1607,42 +1613,39 @@ impl GpuEngine {
         self.gpu_argmax_at(eval_idx)
     }
 
-    /// Runs `B` tokens on GPU (tied embeddings + all layers), then evaluates exact GPU argmax
-    /// for each token `0..B` — used by greedy speculative verification (`B = 2..8`).
-    pub fn forward_tied_gpu_verify_batch(
-        &mut self,
-        tokens: &[u32],
-        start_pos: usize,
-        drafts: &[u32],
-        pool: &SubCorePool,
-    ) -> Vec<u32> {
-        let b = tokens.len();
-        self.begin_batch(b);
-        self.write(self.buf_tok_ids.mem, tokens);
-        self.enqueue_embed_lookup(b);
-        self.run_all_layers(b, start_pos, pool);
-
-        let mut accepted = Vec::with_capacity(b);
-        for idx in 0..b {
-            let (pred, _) = self.gpu_argmax_at(idx);
-            accepted.push(pred);
-            if idx < drafts.len() && pred != drafts[idx] {
-                break;
-            }
-        }
-        accepted
+    /// Whether a step over up to `FEW` tokens gives every one of them the same bits as a step of its own: all kernels in use
+    /// must have the variant for a few tokens, which only cards with whole-number products have.
+    pub fn few_like_one(&self) -> bool {
+        let Some(dot) = &self.kernels.dot else { return false };
+        let whole = |m: &GpuMatrix| !dot.few[m.kind.index()][0].is_null();
+        !self.kernels.attn_one.is_null()
+            && matches!(&self.lm_head, Some(h) if match &h.weights { HeadWeights::Rows(_) => true, HeadWeights::Tiles(m) => whole(m) })
+            && self.layers.iter().all(|l| {
+                [&l.wq, &l.wk, &l.wv, &l.wo].into_iter().all(whole)
+                    && match &l.ffn {
+                        Some(GpuFfn::Dense(m)) => m.iter().all(whole),
+                        Some(GpuFfn::Experts(e)) => e.mats.iter().all(|m| !dot.expert[m.kind.index()][0].is_null()),
+                        _ => true,
+                    }
+            })
     }
 
     /// The scores of the whole vocabulary after token `tok_idx`, which is already in `self.buf_x`.
     pub fn read_logits_at(&self, tok_idx: usize, logits: &mut Vec<f32>) {
-        self.enqueue_logits(tok_idx);
-        let head = self.lm_head.as_ref().expect("GPU lm_head not uploaded");
-        logits.resize(head.vocab_size, 0.0);
-        self.read([(head.logits.mem, 0)], [&mut logits[..]]);
+        self.enqueue_logits(tok_idx, 1);
+        self.read_logits_row(0, logits);
     }
 
-    /// `output_norm` and the head for one token of `buf_x`, into `head.logits`.
-    fn enqueue_logits(&self, tok_idx: usize) {
+    /// The scores that `enqueue_logits` made for its token `row`.
+    pub fn read_logits_row(&self, row: usize, logits: &mut Vec<f32>) {
+        let head = self.lm_head.as_ref().expect("GPU lm_head not uploaded");
+        logits.resize(head.vocab_size, 0.0);
+        self.read([(head.logits.mem, row * head.vocab_size * 4)], [&mut logits[..]]);
+    }
+
+    /// `output_norm` and the head for `b` tokens of `buf_x`, `FEW` at most, into the rows of `head.logits`.
+    pub fn enqueue_logits(&self, tok_idx: usize, b: usize) {
+        assert!(b <= FEW);
         let head = self.lm_head.as_ref().expect("GPU lm_head not uploaded");
         let d = self.cfg.hidden_size;
         let eps = self.cfg.rms_eps;
@@ -1661,10 +1664,10 @@ impl GpuEngine {
             set_arg(&self.api, k, 7, &(d as u32));
             set_arg(&self.api, k, 8, &(d_pad as u32));
             let wg = 128usize.min(self.device.max_wg_size);
-            enqueue_1d(&self.api, self.queue, k, wg, wg);
+            enqueue_2d(&self.api, self.queue, k, wg, b, wg, 1);
 
             match &head.weights {
-                HeadWeights::Tiles(m) => self.enqueue_mats(&self.buf_x_norm, 1, &[(m, &head.logits, 0, head.vocab_size)]),
+                HeadWeights::Tiles(m) => self.enqueue_mats(&self.buf_x_norm, b, &[(m, &head.logits, 0, head.vocab_size)]),
                 HeadWeights::Rows(w) => {
                     let k = self.kernels.logits_q8;
                     set_arg(&self.api, k, 0, &w.mem);
@@ -1675,8 +1678,12 @@ impl GpuEngine {
                     set_arg(&self.api, k, 5, &(head.row_bytes as u32));
                     let smem_bytes = if d <= 4096 { d * 4 } else { 4 };
                     let _ = (self.api.clSetKernelArg)(k, 6, smem_bytes, ptr::null());
-                    // 16 rows in a group, 8 threads for a row
-                    enqueue_1d(&self.api, self.queue, k, head.n_groups * 128, 128);
+                    for tok in 0..b {
+                        set_arg(&self.api, k, 7, &((tok * d_pad) as u32));
+                        set_arg(&self.api, k, 8, &((tok * head.vocab_size) as u32));
+                        // 16 rows in a group, 8 threads for a row
+                        enqueue_1d(&self.api, self.queue, k, head.n_groups * 128, 128);
+                    }
                 }
             }
         }
@@ -1684,38 +1691,33 @@ impl GpuEngine {
 
     /// The best next word after token `tok_idx`, which is already in `self.buf_x`, and its score.
     pub fn gpu_argmax_at(&self, tok_idx: usize) -> (u32, f32) {
-        self.enqueue_logits(tok_idx);
+        self.gpu_argmax_few(tok_idx, 1)[0]
+    }
+
+    /// The same for `b` tokens from `tok_idx` on, `FEW` at most.
+    pub fn gpu_argmax_few(&self, tok_idx: usize, b: usize) -> Vec<(u32, f32)> {
+        self.enqueue_logits(tok_idx, b);
         let head = self.lm_head.as_ref().expect("GPU lm_head not uploaded");
-        let d = self.cfg.hidden_size;
+        let (ak, n) = (self.kernels.argmax, head.n_groups);
+        // SAFETY: the buffers hold `FEW` rows.
         unsafe {
-            let ak = self.kernels.argmax;
             set_arg(&self.api, ak, 0, &head.logits.mem);
             set_arg(&self.api, ak, 1, &head.partial_ids.mem);
             set_arg(&self.api, ak, 2, &head.partial_vals.mem);
             set_arg(&self.api, ak, 3, &(head.vocab_size as u32));
-            enqueue_1d(&self.api, self.queue, ak, head.n_groups * 32, 32);
-
-            let prof = gpu_profile_enabled();
-            let t0 = if prof { Some(std::time::Instant::now()) } else { None };
-            // 3. Read back ONLY partial winners (`2-4 KB`)!
-            let mut ids = [0u32; 512];
-            let n = head.n_groups;
-            // Words and scores have the same size.
-            let mut bits = [0u32; 512];
-            self.read([(head.partial_ids.mem, 0), (head.partial_vals.mem, 0)], [&mut ids[..n], &mut bits[..n]]);
-            if let Some(t0) = t0 {
-                eprintln!("[GPU PROF] lm_head_argmax (vocab={}, d={}): {:.2} ms", head.vocab_size, d, t0.elapsed().as_secs_f64() * 1000.0);
-            }
-            let mut best_id = 0u32;
-            let mut best_val = f32::NEG_INFINITY;
-            for i in 0..n {
-                if f32::from_bits(bits[i]) > best_val {
-                    best_val = f32::from_bits(bits[i]);
-                    best_id = ids[i];
-                }
-            }
-            (best_id, best_val)
+            enqueue_2d(&self.api, self.queue, ak, n * 32, b, 32, 1);
         }
+        let t0 = gpu_profile_enabled().then(Instant::now);
+        // Only the best of every group comes back. Words and scores have the same size.
+        let (mut ids, mut bits) = (vec![0u32; n * b], vec![0u32; n * b]);
+        self.read([(head.partial_ids.mem, 0), (head.partial_vals.mem, 0)], [&mut ids[..], &mut bits[..]]);
+        if let Some(t0) = t0 {
+            eprintln!("[GPU PROF] lm_head_argmax (vocab={}, d={}): {:.2} ms", head.vocab_size, self.cfg.hidden_size, t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let best = |(ids, bits): (&[u32], &[u32])| {
+            ids.iter().zip(bits).fold((0, f32::NEG_INFINITY), |best, (&id, &v)| if f32::from_bits(v) > best.1 { (id, f32::from_bits(v)) } else { best })
+        };
+        ids.chunks(n).zip(bits.chunks(n)).map(best).collect()
     }
 
     fn enqueue_embed_lookup(&self, b: usize) {
@@ -1836,10 +1838,11 @@ impl GpuEngine {
                 // 4. Online Flash GQA Attention (directly over GPU F16 KV-Cache!)
                 let ts = std::time::Instant::now();
                 let many = b > 1 && !self.kernels.attn_batch.is_null();
-                let one = b == 1 && !self.kernels.attn_one.is_null();
+                // Small steps have the same bits as one by one, where the matrices have them too.
+                let one = (b == 1 || (b <= FEW && self.kernels.dot.is_some())) && !self.kernels.attn_one.is_null();
                 if one {
                     let bufs = [&self.buf_q, &layer.kv_k, &layer.kv_v, &self.buf_parts, &self.buf_attn];
-                    enqueue_attn_one(&self.api, self.queue, &self.kernels, bufs, self.cfg.num_heads, kv_dim, hd, start_pos + 1, q_pad);
+                    enqueue_attn_one(&self.api, self.queue, &self.kernels, bufs, self.cfg.num_heads, kv_dim, hd, start_pos + 1, q_pad, b);
                 } else {
                     let bufs = [&self.buf_q, &layer.kv_k, &layer.kv_v, &self.buf_attn];
                     let f = if many { enqueue_attn_batch } else { enqueue_attn_plain };
@@ -1928,8 +1931,11 @@ impl GpuEngine {
         let (Some((p, bufs)), Some(k)) = (&self.moe, &self.kernels.moe) else { unreachable!("experts without their kernels") };
         let (d, ne, nu) = (self.cfg.hidden_size, p.n_expert, p.n_used);
         let (slots, ff_pad) = (b * nu, p.n_ff.next_multiple_of(256));
+        let whole = |m: &GpuMatrix, size: usize| self.kernels.dot.as_ref().map(|d| (d, d.expert[m.kind.index()][size])).filter(|k| !k.1.is_null());
+        // A few tokens rarely share an expert: each takes its own, with the same bits as alone.
+        let alone = b == 1 || (b <= FEW && e.mats.iter().all(|m| whole(m, 0).is_some()));
         // Every expert has at most one group that is not full.
-        let n_tasks = slots.min(ne + slots / EXPERT_TOKENS);
+        let n_tasks = if alone { slots } else { slots.min(ne + slots / EXPERT_TOKENS) };
         let mut start = Instant::now();
         let mut lap = |i: usize| {
             if let Some(t) = times.as_deref_mut() {
@@ -1939,11 +1945,11 @@ impl GpuEngine {
             }
         };
         let bpr = d.div_ceil(256);
-        let r = if b < 8 { k.route_one } else { k.route_many };
+        let r = if b <= FEW { k.route_one } else { k.route_many };
         set_arg(api, r, 0, &e.router.mem);
         set_arg(api, r, 1, &self.buf_x_norm.mem);
         set_arg(api, r, 2, &bufs.logits.mem);
-        if b < 8 {
+        if b <= FEW {
             set_arg(api, r, 3, &(bpr as u32));
             enqueue_2d(api, self.queue, r, ne * 32, b, 32, 1);
         } else {
@@ -1956,12 +1962,12 @@ impl GpuEngine {
         for (i, m) in [&bufs.logits, &bufs.chosen, &bufs.weights, &bufs.token_of, &bufs.slot_of, &bufs.tasks].into_iter().enumerate() {
             set_arg(api, k.select, i as u32, &m.mem);
         }
-        for (i, v) in [ne, nu, usize::from(p.norm_topk), usize::from(p.gating == MoeGating::Sigmoid), usize::from(b == 1)].into_iter().enumerate() {
+        for (i, v) in [ne, nu, usize::from(p.norm_topk), usize::from(p.gating == MoeGating::Sigmoid), usize::from(alone)].into_iter().enumerate() {
             set_arg(api, k.select, 6 + i as u32, &(v as u32));
         }
         set_arg(api, k.select, 11, &p.scale);
         enqueue_1d(api, self.queue, k.select, b * 64, 64);
-        if b > 1 {
+        if !alone {
             for (i, m) in [&bufs.chosen, &bufs.token_of, &bufs.slot_of, &bufs.tasks].into_iter().enumerate() {
                 set_arg(api, k.group, i as u32, &m.mem);
             }
@@ -1974,15 +1980,14 @@ impl GpuEngine {
         lap(0);
 
         let run = |x: &GpuBuf, inputs: usize, tokens: &GpuBuf, jobs: &[(&GpuMatrix, &GpuBuf, usize)]| {
-            let size = usize::from(b > 1);
-            let whole = |m: &GpuMatrix| self.kernels.dot.as_ref().map(|d| (d, d.expert[m.kind.index()][size])).filter(|k| !k.1.is_null());
-            if let Some((dot, _)) = jobs.iter().find_map(|j| whole(j.0)) {
+            let (size, toks) = if alone { (0, 1) } else { (1, b) };
+            if let Some((dot, _)) = jobs.iter().find_map(|j| whole(j.0, size)) {
                 enqueue_quant(api, self.queue, dot, x, &self.buf_quant, jobs[0].0.bpr, inputs);
             }
             for &(mat, out, stride) in jobs {
-                match whole(mat) {
-                    Some((_, k)) => enqueue_expert_dot(api, self.queue, k, mat, &self.buf_quant, out, stride, tokens, &bufs.tasks, n_tasks, b),
-                    None => enqueue_expert_float(api, self.queue, k, mat, x, out, stride, tokens, &bufs.tasks, n_tasks, b),
+                match whole(mat, size) {
+                    Some((_, k)) => enqueue_expert_dot(api, self.queue, k, mat, &self.buf_quant, out, stride, tokens, &bufs.tasks, n_tasks, toks),
+                    None => enqueue_expert_float(api, self.queue, k, mat, x, out, stride, tokens, &bufs.tasks, n_tasks, toks),
                 }
             }
         };
@@ -2065,7 +2070,7 @@ impl GpuEngine {
 
     /// Multiplies the matrices of `jobs` (matrix, result, add to the result, stride of the result) by the same input.
     unsafe fn enqueue_mats(&self, x: &GpuBuf, b: usize, jobs: &[(&GpuMatrix, &GpuBuf, u32, usize)]) {
-        let fits = |m: &GpuMatrix| self.kernels.dot.as_ref().filter(|d| !d.gemv[m.kind.index()].is_null());
+        let fits = |m: &GpuMatrix| self.kernels.dot.as_ref().filter(|d| !d.few[m.kind.index()][0].is_null());
         if let Some(d) = jobs.iter().find_map(|j| fits(j.0)) {
             enqueue_quant(&self.api, self.queue, d, x, &self.buf_quant, jobs[0].0.bpr, b);
         }
@@ -2249,23 +2254,31 @@ unsafe fn enqueue_attn_one(
     hd: usize,
     end: usize,
     out_stride: usize,
+    b: usize,
 ) {
-    let (keys, segs) = attn_stretch(end);
     let (k, j) = (kernels.attn_one, kernels.attn_join);
     for (i, b) in bufs[..4].iter().enumerate() {
         set_arg(api, k, i as u32, &b.mem);
     }
-    for (i, v) in [heads, kv_dim, end, keys].into_iter().enumerate() {
-        set_arg(api, k, 4 + i as u32, &(v as u32));
-    }
     set_arg(api, k, 8, &(1.0f32 / (hd as f32).sqrt()));
-    enqueue_2d(api, queue, k, kv_dim / hd * (hd / 2), segs, hd / 2, 1);
     set_arg(api, j, 0, &bufs[3].mem);
     set_arg(api, j, 1, &bufs[4].mem);
-    for (i, v) in [heads, segs, out_stride].into_iter().enumerate() {
-        set_arg(api, j, 2 + i as u32, &(v as u32));
+    let mut first = 0;
+    while first < b {
+        // Tokens whose past is cut the same way go together.
+        let (keys, segs) = attn_stretch(end + first);
+        let toks = (first..b).take_while(|t| attn_stretch(end + t) == (keys, segs)).count();
+        for (i, v) in [heads, kv_dim, end + first, keys].into_iter().enumerate() {
+            set_arg(api, k, 4 + i as u32, &(v as u32));
+        }
+        set_arg(api, k, 9, &(first as u32));
+        enqueue(api, queue, k, [kv_dim / hd * (hd / 2), segs, toks], [hd / 2, 1, 1]);
+        for (i, v) in [heads, segs, out_stride, first].into_iter().enumerate() {
+            set_arg(api, j, 2 + i as u32, &(v as u32));
+        }
+        enqueue_2d(api, queue, j, out_stride.next_multiple_of(64), toks, 64, 1);
+        first += toks;
     }
-    enqueue_1d(api, queue, j, out_stride.next_multiple_of(64), 64);
 }
 
 /// Attention of `b` tokens; `bufs`: queries, keys, values, the result.
@@ -2344,7 +2357,10 @@ unsafe fn enqueue_dot(
 ) {
     let kind = mat.kind.index();
     let size = usize::from(b <= DOT_TOKENS[1]);
-    let k = if b == 1 { dot.gemv[kind] } else { dot.gemm[kind][size] };
+    let k = match FEW_TOKENS.iter().position(|&t| b <= t) {
+        Some(i) => dot.few[kind][i],
+        None => dot.gemm[kind][size],
+    };
     set_arg(api, k, 0, &mat.buf.mem);
     for (i, q) in quant.iter().enumerate() {
         set_arg(api, k, 1 + i as u32, &q.mem);
@@ -2353,9 +2369,9 @@ unsafe fn enqueue_dot(
     for (i, v) in [mat.bpr, mat.rows, mat.tile_stride, b, add_res as usize, out_stride].into_iter().enumerate() {
         set_arg(api, k, 5 + i as u32, &(v as u32));
     }
-    if b == 1 {
-        // 32 threads make 4 rows.
-        enqueue_1d(api, queue, k, mat.rows.div_ceil(4) * 32, 32);
+    if b <= FEW {
+        // 128 threads make 16 rows.
+        enqueue_1d(api, queue, k, mat.rows.div_ceil(16) * 128, 128);
         return;
     }
     let toks = DOT_TOKENS[size];
@@ -2387,8 +2403,8 @@ unsafe fn enqueue_expert_dot(
     }
     set_arg(api, k, 11, &tokens.mem);
     set_arg(api, k, 12, &tasks.mem);
-    let rows = if b == 1 { mat.rows.div_ceil(4) } else { mat.rows.div_ceil(64) };
-    enqueue_2d(api, queue, k, rows * 32, n_tasks, 32, 1);
+    let (rows, threads) = if b == 1 { (16, 128) } else { (64, 32) };
+    enqueue_2d(api, queue, k, mat.rows.div_ceil(rows) * threads, n_tasks, threads, 1);
 }
 
 /// `enqueue_matmul` for tokens grouped by expert.
@@ -2449,22 +2465,14 @@ unsafe fn enqueue_2d(
     lx: usize,
     ly: usize,
 ) {
+    enqueue(api, q, k, [gx, gy], [lx, ly]);
+}
+
+unsafe fn enqueue<const N: usize>(api: &OpenClApi, q: ClCommandQueue, k: ClKernel, global: [usize; N], local: [usize; N]) {
     if api.stopped() {
         return;
     }
-    let g = [gx, gy];
-    let l = [lx, ly];
-    let err = (api.clEnqueueNDRangeKernel)(
-        q,
-        k,
-        2,
-        ptr::null(),
-        g.as_ptr(),
-        l.as_ptr(),
-        0,
-        ptr::null(),
-        ptr::null_mut(),
-    );
+    let err = (api.clEnqueueNDRangeKernel)(q, k, N as _, ptr::null(), global.as_ptr(), local.as_ptr(), 0, ptr::null(), ptr::null_mut());
     api.check(err);
 }
 
@@ -2642,17 +2650,19 @@ unsafe fn dot_kernels(api: &OpenClApi, ctx: ClContext, dev: ClDeviceId, moe: boo
         };
         src.push_str(&table_text(f.name));
         src.push_str(&fill(f.src));
-        src.push_str(&fill(&all_tokens(DOT_SRC)));
+        for toks in FEW_TOKENS {
+            src.push_str(&fill(&all_tokens(DOT_SRC).replace("$TOKS", &toks.to_string())));
+        }
         for toks in DOT_TOKENS {
             src.push_str(&fill(&all_tokens(DOT_MANY_SRC).replace("$TOKS", &toks.to_string())));
         }
         if moe {
-            src.push_str(&fill(&by_expert(DOT_SRC)));
+            src.push_str(&fill(&by_expert(DOT_SRC).replace("$TOKS", "1")));
             src.push_str(&fill(&by_expert(DOT_MANY_SRC).replace("$TOKS", &EXPERT_TOKENS.to_string())));
         }
     }
     let program = build_program(api, ctx, dev, &src, "-cl-fast-relaxed-math").ok()?;
-    let mut kernels = DotKernels { program, quant: ptr::null_mut(), gemv: [ptr::null_mut(); N_KINDS], gemm: [[ptr::null_mut(); 2]; N_KINDS], expert: [[ptr::null_mut(); 2]; N_KINDS] };
+    let mut kernels = DotKernels { program, quant: ptr::null_mut(), few: [[ptr::null_mut(); 4]; N_KINDS], gemm: [[ptr::null_mut(); 2]; N_KINDS], expert: [[ptr::null_mut(); 2]; N_KINDS] };
     let make = |name: &str| {
         let mut err: ClInt = 0;
         let name = CString::new(name).unwrap();
@@ -2660,10 +2670,10 @@ unsafe fn dot_kernels(api: &OpenClApi, ctx: ClContext, dev: ClDeviceId, moe: boo
     };
     kernels.quant = make("quant8");
     for DotFormat { kind, name, .. } in DOT_FORMATS.into_iter().filter(|f| used[f.kind]) {
-        kernels.gemv[kind] = make(&format!("dotv_{name}"));
+        kernels.few[kind] = FEW_TOKENS.map(|toks| make(&format!("dotv{toks}_{name}")));
         kernels.gemm[kind] = DOT_TOKENS.map(|toks| make(&format!("dot{toks}_{name}")));
         if moe {
-            kernels.expert[kind] = [make(&format!("dotv_x_{name}")), make(&format!("dot{EXPERT_TOKENS}_x_{name}"))];
+            kernels.expert[kind] = [make(&format!("dotv1_x_{name}")), make(&format!("dot{EXPERT_TOKENS}_x_{name}"))];
         }
     }
     Some(kernels)
@@ -3029,8 +3039,8 @@ __kernel void moe_route(const __global float4* w, const __global float4* x, __gl
     }
 }
 
-// The best experts of a token and their weights, one group for a token. A single token needs no sorting by expert, so
-// its tasks are written here.
+// The best experts of a token and their weights, one group for a token. One or a few tokens need no sorting by
+// expert, so their tasks are written here.
 __kernel void moe_select(
     const __global float* logits,
     __global uint* chosen,
@@ -3090,11 +3100,12 @@ __kernel void moe_select(
         if (lid == 0u) {
             chosen[tok * k + j] = id;
             if (single != 0u) {
-                token_of[j] = 0u;
-                slot_of[j] = j;
-                tasks[j * 3u] = id;
-                tasks[j * 3u + 1u] = j;
-                tasks[j * 3u + 2u] = 1u;
+                uint slot = tok * k + j;
+                token_of[slot] = tok;
+                slot_of[slot] = slot;
+                tasks[slot * 3u] = id;
+                tasks[slot * 3u + 1u] = slot;
+                tasks[slot * 3u + 2u] = 1u;
             }
         }
     }
@@ -3281,10 +3292,15 @@ __kernel __attribute__((reqd_work_group_size(HD / 2, 1, 1))) void attn_one(
     uint kv_dim,
     uint end,
     uint seg_keys,
-    float inv_sqrt_hd
+    float inv_sqrt_hd,
+    uint first
 ) {
-    uint lid = get_local_id(0), hkv = get_group_id(0), seg = get_global_id(1);
+    uint lid = get_local_id(0), hkv = get_group_id(0), seg = get_global_id(1), tok = get_global_id(2);
     uint w = lid % HD4, side = lid / HD4, q_dim = num_heads * HD;
+    // Every token sees one key more than the one before.
+    end += tok;
+    q += (first + tok) * q_dim;
+    parts += tok * get_global_size(1) * (q_dim + 2u * num_heads);
     __local float part[KR * GQ][HD4];
     __local float ls[KR * GQ];
     __local float4 la[2 * HD4];
@@ -3347,9 +3363,11 @@ __kernel __attribute__((reqd_work_group_size(HD / 2, 1, 1))) void attn_one(
     }
 }
 
-__kernel void attn_join(const __global float* parts, __global float* out, uint num_heads, uint segs, uint out_stride) {
+__kernel void attn_join(const __global float* parts, __global float* out, uint num_heads, uint segs, uint out_stride, uint first) {
     uint i = get_global_id(0), q_dim = num_heads * HD, hq = i / HD, step = q_dim + 2u * num_heads;
     if (i >= out_stride) return;
+    parts += get_global_id(1) * segs * step;
+    out += (first + get_global_id(1)) * out_stride;
     float top = -1e30f, sum = 0.0f, acc = 0.0f;
     if (i < q_dim) {
         const __global float* s = parts + q_dim + hq * 2u;
@@ -3730,8 +3748,14 @@ __kernel void quant8(const __global float* x, __global char* xq, __global float*
 
 /// One token in whole numbers, as the CPU does it: inputs in 8 bits, four products in one instruction.
 const DOT_SRC: &str = r#"
-// One token. 8 threads share a row, each takes 32 of every 256 columns.
-__kernel void dotv_$X$NAME(
+// Up to TOKS tokens. 8 threads share a row, each takes 32 of every 256 columns: it reads its weights once and goes through
+// the tokens one after another, so every token gets the same bits as alone. The 16 rows of a group read the tokens
+// together, BL blocks of 256 columns at a time.
+#undef TOKS
+#undef BL
+#define TOKS $TOKS
+#define BL (16 / TOKS)
+__kernel __attribute__((reqd_work_group_size(128, 1, 1))) void dotv$TOKS_$X$NAME(
     const __global uchar* tiles,
     const __global uint4* xq,
     const __global float* xs,
@@ -3744,9 +3768,14 @@ __kernel void dotv_$X$NAME(
     uint add_res,
     uint out_stride$MORE
 ) {
-    uint lid = get_local_id(0), rg = get_group_id(0);
-    uint r = lid >> 3, s = lid & 7u, p = s >> 1, h = s & 1u, row = rg * 4u + r;$TASK_ONE
-    __local float red[32];
+    uint lid = get_local_id(0), rg = get_group_id(0) * 4u + (lid >> 5);
+    uint r = (lid >> 3) & 3u, s = lid & 7u, p = s >> 1, h = s & 1u, row = rg * 4u + r;$TASK_ONE
+    __local float red[TOKS][128];
+    __local uint4 lx[256];
+    __local float lf[16];
+#if $MIN == 1
+    __local int ls[128];
+#endif
 #if $LUT
     // Local memory gives the values several times faster than the constant table; it is filled 16 bytes at a time.
     __local uint4 tab16[$LUT / 8];
@@ -3754,37 +3783,74 @@ __kernel void dotv_$X$NAME(
     for (uint i = lid; i < $LUT / 8; i += (uint)get_local_size(0)) tab16[i] = ((__constant uint4*)T_$NAME)[i];
     barrier(CLK_LOCAL_MEM_FENCE);
 #endif
-    float acc = 0.0f;
-    if (row < rows) {
-        const __global uchar* t = tiles + (ulong)(rg * bpr) * (ulong)stride;
-        const __global uint4* x = xq + p * 4u + h;
-        for (uint b = 0; b < bpr; ++b, t += stride, x += 16) {
-            uint8 w = opened_$NAME(raw_$NAME(t, r, p, h), p$ARGS_ONE);
-            uint4 e = x[0], o = x[2];
-            int a = dp(w.s0, e.s0, dp(w.s1, e.s1, dp(w.s2, e.s2, dp(w.s3, e.s3, 0))));
-            int c = dp(w.s4, o.s0, dp(w.s5, o.s1, dp(w.s6, o.s2, dp(w.s7, o.s3, 0))));
+    float acc[TOKS];
+    uint at[TOKS];
+    #pragma unroll
+    for (uint k = 0; k < TOKS; ++k) {
+        acc[k] = 0.0f;
+        at[k] = (TOKS > 1) ? min(k, b_cnt - 1u) * bpr : 0u;
+    }
+    const __global uchar* t = tiles + (ulong)(rg * bpr) * (ulong)stride;
+    for (uint b0 = 0; b0 < bpr; b0 += BL) {
+        uint n = min((uint)BL, bpr - b0);
+        // Place in local memory: block, token, part.
+        #pragma unroll
+        for (uint i = lid; i < 256u; i += 128u) {
+            uint b = i / (16u * TOKS);
+            if (b < n) lx[i] = xq[(at[(i >> 4) % TOKS] + b0 + b) * 16u + (i & 15u)];
+        }
+        if (lid < 16u && lid / TOKS < n) lf[lid] = xs[at[lid % TOKS] + b0 + lid / TOKS];
+#if $MIN == 1
+        if (lid / (8u * TOKS) < n) ls[lid] = sums[(at[(lid >> 3) % TOKS] + b0 + lid / (8u * TOKS)) * 8u + (lid & 7u)];
+#endif
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (row < rows) for (uint b = 0; b < n; ++b, t += stride) {
+            uint8 raw = raw_$NAME(t, r, p, h);
+            uint8 w = opened_$NAME(raw, p$ARGS_ONE);
             int sa = sq_$NAME(t, r, p * 2u, h), sc = sq_$NAME(t, r, p * 2u + 1u, h);
-#if $MIN == 2
-            // Scale and minimum of 16 values in one byte.
-            int ea = dp(ONES, e.s0, dp(ONES, e.s1, dp(ONES, e.s2, dp(ONES, e.s3, 0))));
-            int oa = dp(ONES, o.s0, dp(ONES, o.s1, dp(ONES, o.s2, dp(ONES, o.s3, 0))));
-            float f = vload_half(r, (const __global half*)t) * (float)((sa & 15) * a + (sc & 15) * c);
-            f -= vload_half(r, (const __global half*)(t + 8u)) * (float)((sa >> 4) * ea + (sc >> 4) * oa);
-#else
-            float f = vload_half(r, (const __global half*)t) * $D * (float)(sa * a + sc * c);
+            float d = vload_half(r, (const __global half*)t);
+#if $MIN
+            float dm = vload_half(r, (const __global half*)(t + 8u));
 #endif
 #if $MIN == 1
-            f -= vload_half(r, (const __global half*)(t + 8u)) * (float)((int)t[48u + lid] * sums[b * 8u + s]);
+            int mn = (int)t[48u + (lid & 31u)];
 #endif
-            acc = fma(f, xs[b], acc);
+            #pragma unroll
+            for (uint k = 0; k < TOKS; ++k) {
+                if (TOKS > 2 && k >= b_cnt) break;
+                uint in = (b * TOKS + k) * 16u + p * 4u + h;
+                uint4 e = lx[in], o = lx[in + 2u];
+                int a = dp(w.s0, e.s0, dp(w.s1, e.s1, dp(w.s2, e.s2, dp(w.s3, e.s3, 0))));
+                int c = dp(w.s4, o.s0, dp(w.s5, o.s1, dp(w.s6, o.s2, dp(w.s7, o.s3, 0))));
+#if $MIN == 2
+                // Scale and minimum of 16 values in one byte.
+                int ea = dp(ONES, e.s0, dp(ONES, e.s1, dp(ONES, e.s2, dp(ONES, e.s3, 0))));
+                int oa = dp(ONES, o.s0, dp(ONES, o.s1, dp(ONES, o.s2, dp(ONES, o.s3, 0))));
+                float f = d * (float)((sa & 15) * a + (sc & 15) * c);
+                f -= dm * (float)((sa >> 4) * ea + (sc >> 4) * oa);
+#else
+                float f = d * $D * (float)(sa * a + sc * c);
+#endif
+#if $MIN == 1
+                f -= dm * (float)(mn * ls[(b * TOKS + k) * 8u + s]);
+#endif
+                acc[k] = fma(f, lf[b * TOKS + k], acc[k]);
+            }
         }
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
-    red[lid] = acc;
+    #pragma unroll
+    for (uint k = 0; k < TOKS; ++k) red[k][lid] = acc[k];
     barrier(CLK_LOCAL_MEM_FENCE);
     if (s == 0u && row < rows) {
-        float v = 0.0f;
-        for (uint i = 0; i < 8u; ++i) v += red[lid + i];
-        out[row] = (add_res != 0u) ? out[row] + v : v;
+        #pragma unroll
+        for (uint k = 0; k < TOKS; ++k) {
+            if (TOKS > 1 && k >= b_cnt) break;
+            float v = 0.0f;
+            for (uint i = 0; i < 8u; ++i) v += red[k][lid + i];
+            __global float* to = out + k * out_stride + row;
+            *to = (add_res != 0u) ? *to + v : v;
+        }
     }
 }
 "#;
@@ -4818,7 +4884,8 @@ __kernel void embed_lookup_q6(
 
 // Best of every group's share of the vocabulary; the processor picks the best of the groups.
 __kernel void argmax(const __global float* v, __global uint* ids, __global float* vals, uint n) {
-    uint lid = get_local_id(0), step = (uint)get_global_size(0);
+    uint lid = get_local_id(0), step = (uint)get_global_size(0), tok = get_global_id(1), at = tok * get_num_groups(0) + get_group_id(0);
+    v += tok * n;
     __local float lv[32];
     __local uint li[32];
     float best = -3.4e38f;
@@ -4832,8 +4899,8 @@ __kernel void argmax(const __global float* v, __global uint* ids, __global float
     barrier(CLK_LOCAL_MEM_FENCE);
     if (lid == 0u) {
         for (uint i = 1u; i < 32u; ++i) if (lv[i] > best) { best = lv[i]; id = li[i]; }
-        vals[get_group_id(0)] = best;
-        ids[get_group_id(0)] = id;
+        vals[at] = best;
+        ids[at] = id;
     }
 }
 
@@ -4845,8 +4912,12 @@ __kernel void logits_q8_0(
     uint vocab_size,
     uint d,
     uint row_bytes,
-    __local float* x_smem
+    __local float* x_smem,
+    uint x_at,
+    uint out_at
 ) {
+    x += x_at;
+    logits += out_at;
     uint lid = get_local_id(0);
     uint sub = lid >> 3;
     uint l8  = lid & 7u;
@@ -5105,7 +5176,7 @@ mod tests {
                 want.extend(read(api, q, &one, rows));
             }
             let xb = alloc_copy_f32(api, ctx, &x, &mut used).unwrap();
-            let dot = kernels.dot.as_ref().filter(|d| !d.gemv[kind.index()].is_null());
+            let dot = kernels.dot.as_ref().filter(|d| !d.few[kind.index()][0].is_null());
             for (b, whole) in [1usize, 2, 9, 40, 64, 70].into_iter().flat_map(|b| [(b, false), (b, true)]) {
                 match dot {
                     Some(d) if whole => {
@@ -5127,23 +5198,59 @@ mod tests {
             }
         }
 
+        // A few tokens: the same bits as each alone.
+        let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let x: Vec<f32> = (0..FEW * bpr * 256).map(|_| rng.float() * 3.0).collect();
+        let xb = alloc_copy_f32(api, ctx, &x, &mut used).unwrap();
+        let quant = alloc_quant(api, ctx, FEW, bpr * 256, &mut used).unwrap();
+        for (d, (kind, stride, scales)) in FORMATS.into_iter().filter_map(|f| kernels.dot.as_ref().filter(|d| !d.few[f.0.index()][0].is_null()).map(|d| (d, f))) {
+            let tiles = random_tiles(&mut rng, rows.div_ceil(4) * bpr, stride, scales);
+            let mat = GpuMatrix { kind, rows, bpr, tile_stride: stride, buf: alloc_copy_bytes(api, ctx, &tiles, &mut used).unwrap() };
+            let out = alloc_rw(api, ctx, FEW * 160 * 4, &mut used).unwrap();
+            let run = |x: &GpuBuf, b: usize| {
+                enqueue_quant(api, q, d, x, &quant, bpr, b);
+                enqueue_dot(api, q, d, &mat, &quant, &out, b, 0, 160);
+                enqueue_dot(api, q, d, &mat, &quant, &out, b, 1, 160);
+                read(api, q, &out, b * 160)
+            };
+            let alone: Vec<Vec<f32>> = x.chunks(bpr * 256).map(|x| run(&alloc_copy_f32(api, ctx, x, &mut 0).unwrap(), 1)[..rows].to_vec()).collect();
+            for b in 2..=FEW {
+                for (tok, got) in run(&xb, b).chunks(160).enumerate() {
+                    assert_eq!(bits(&got[..rows]), bits(&alone[tok]), "{name}, {}, token {tok} of {b}", GPU_FORMATS[kind.index()].0);
+                }
+            }
+        }
+
         let (heads, kv_heads, start) = (4usize, 2usize, 300usize);
         let (q_dim, kv_dim, stride) = (heads * hd, kv_heads * hd, heads * hd + 32);
         let queries: Vec<f32> = (0..70 * q_dim).map(|_| rng.float() * 3.0).collect();
         let halves = |rng: &mut Rng| -> Vec<u8> {
-            (0..(start + 70) * kv_dim).flat_map(|_| ((0x3800u16 + (rng.next() % 0x800) as u16) | ((rng.next() & 1) << 15) as u16).to_le_bytes()).collect()
+            (0..400 * kv_dim).flat_map(|_| ((0x3800u16 + (rng.next() % 0x800) as u16) | ((rng.next() & 1) << 15) as u16).to_le_bytes()).collect()
         };
         let qb = alloc_copy_f32(api, ctx, &queries, &mut used).unwrap();
         let kb = alloc_copy_bytes(api, ctx, &halves(&mut rng), &mut used).unwrap();
         let vb = alloc_copy_bytes(api, ctx, &halves(&mut rng), &mut used).unwrap();
         assert!(!kernels.attn_batch.is_null());
+        // The past of 384 keys is cut in 3 stretches, one of 385 in 4.
+        let few = |first: usize, b: usize| {
+            let mut n = 0;
+            let qb = alloc_copy_f32(api, ctx, &queries[first * q_dim..(first + b) * q_dim], &mut n).unwrap();
+            let out = alloc_rw(api, ctx, b * stride * 4, &mut n).unwrap();
+            let parts = alloc_rw(api, ctx, b * ATTN_SEGS * (q_dim + 2 * heads) * 4, &mut n).unwrap();
+            enqueue_attn_one(api, q, &kernels, [&qb, &kb, &vb, &parts, &out], heads, kv_dim, hd, 381 + first, stride, b);
+            read(api, q, &out, b * stride)
+        };
+        let alone: Vec<f32> = (0..FEW).flat_map(|t| few(t, 1)).collect();
+        for b in 2..=FEW {
+            assert_eq!(bits(&few(0, b)), bits(&alone[..b * stride]), "{name}, attention, {b} tokens in a small step");
+        }
         for b in [1usize, 2, 33, 70] {
             let run = |k: ClKernel| {
                 let mut n = 0;
                 let out = alloc_rw(api, ctx, b * stride * 4, &mut n).unwrap();
                 if k == kernels.attn_one {
                     let parts = alloc_rw(api, ctx, ATTN_SEGS * (q_dim + 2 * heads) * 4, &mut n).unwrap();
-                    enqueue_attn_one(api, q, &kernels, [&qb, &kb, &vb, &parts, &out], heads, kv_dim, hd, start + 1, stride);
+                    enqueue_attn_one(api, q, &kernels, [&qb, &kb, &vb, &parts, &out], heads, kv_dim, hd, start + 1, stride, b);
                     return read(api, q, &out, stride);
                 }
                 let f = if k == kernels.attn_batch { enqueue_attn_batch } else { enqueue_attn_plain };

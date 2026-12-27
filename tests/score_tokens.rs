@@ -94,3 +94,47 @@ fn gpu_reading() {
         println!("Q {name}: PPL {:.4}, KL {:.6}, same best word {same} of {n}", (nll / nf).exp(), kl / nf);
     }
 }
+
+/// What a step over several tokens costs, in one-token steps, and whether it finds the same words:
+/// `BEEBIT_SCORE_MODEL=<gguf> BEEBIT_SCORE_TEXT=<file> cargo test --release --test score_tokens guess_steps -- --ignored --nocapture`
+/// Every guess is right, so this is the most that guessing can bring. `BEEBIT_SCORE_READ` is the number of tokens before.
+#[test]
+#[ignore]
+fn guess_steps() {
+    use beebit::gpu::GpuLayersMode;
+    let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+    let gguf = GgufFile::open(var("BEEBIT_SCORE_MODEL")).unwrap();
+    let tok = beebit::tokenizer::BpeTokenizer::from_gguf(&gguf).unwrap();
+    let read = std::env::var("BEEBIT_SCORE_READ").ok().and_then(|v| v.parse().ok()).unwrap_or(200usize);
+    let ids: Vec<u32> = tok.encode(&std::fs::read_to_string(var("BEEBIT_SCORE_TEXT")).unwrap()).into_iter().cycle().take(read).collect();
+    let pool = SubCorePool::new(4);
+    let eng = Engine::load_with_gpu(&gguf, &pool, EngineMode::Turbo, read + 160, None, GpuLayersMode::All, None).unwrap();
+    let (mut sc, mut kv) = (eng.new_scratch(&pool), eng.new_kv_cache());
+    let head = beebit::fast_head::LmHeadStrategy::CertifiedExact;
+    eng.prefill_hidden_only(&ids[..read - 1], 0, &mut kv, &mut sc, &pool, EngineMode::Turbo);
+    let mut words = vec![ids[read - 1]];
+    let mut one = 0.0;
+    for n in [1usize, 2, 3, 4, 6, 8] {
+        let (mut wrong, mut secs) = (0, Vec::new());
+        for at in (0..=words.len().max(145) - 1 - n).step_by(n) {
+            let t0 = std::time::Instant::now();
+            let got = if n == 1 {
+                vec![eng.forward_token_greedy(words[at], read - 1 + at, &mut kv, &mut sc, &pool, EngineMode::Turbo, head).0]
+            } else {
+                eng.speculative_verify_greedy(words[at], &words[at + 1..at + n], read - 1 + at, &mut kv, &mut sc, &pool, head)
+            };
+            secs.push(t0.elapsed().as_secs_f64() * 1e3);
+            if n == 1 {
+                words.push(got[0]);
+            } else {
+                wrong += usize::from(got != words[at + 1..at + n + 1]);
+            }
+        }
+        secs.sort_by(f64::total_cmp);
+        let ms = secs[secs.len() / 2];
+        if n == 1 {
+            one = ms;
+        }
+        println!("G {n} tokens: {ms:.2} ms, {:.2} steps of one, {:.1} tok/s, other words in {wrong} of {} steps", ms / one, n as f64 * 1e3 / ms, secs.len());
+    }
+}

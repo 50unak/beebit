@@ -12,7 +12,7 @@
 
 use crate::fast_head::{FastLmHead, LmHeadStrategy};
 use crate::gguf::{f16_to_f32, f32_to_f16, GgmlType, GgufFile, MetadataValue};
-use crate::gpu::{GpuEngine, GpuLayersMode};
+use crate::gpu::{GpuEngine, GpuLayersMode, FEW};
 use crate::memory::{ChunkDescriptor, MiniChunkRing};
 use crate::moe::{ExpertSource, ExpertStore, MoeFfn, MoeParams, MoeScratch};
 use crate::simd::{
@@ -2399,6 +2399,27 @@ impl Engine {
         !self.is_full_gpu() || card < all
     }
 
+    /// Whether the whole model is on a card that gives a step over a few tokens the same bits as single steps.
+    pub fn card_checks_guesses(&self) -> bool {
+        self.is_full_gpu() && self.gpu.as_ref().is_some_and(|g| g.lock().unwrap_or_else(|e| e.into_inner()).few_like_one())
+    }
+
+    /// Runs `tokens` through all layers on the card. `tied`: it looks up the words in its own head.
+    fn run_on_card(&self, g: &mut GpuEngine, tokens: &[u32], pos: usize, tied: bool, scratch: &mut DecodeScratch, pool: &SubCorePool) {
+        g.note_tokens(tokens, pos);
+        if tied {
+            return g.forward_tied_gpu_hidden_only(tokens, pos, pool);
+        }
+        let (b, d) = (tokens.len(), self.cfg.hidden_size);
+        scratch.batch.ensure_capacity(&self.cfg, b, false, false);
+        // SAFETY: the buffer holds `b` rows of `d` floats after the call above.
+        let xs = unsafe { std::slice::from_raw_parts_mut(scratch.batch.xs.as_mut_ptr(), b * d) };
+        for (&t, x) in tokens.iter().zip(xs.chunks_exact_mut(d)) {
+            self.token_embd_q8.dequantize_row(t as usize, x);
+        }
+        g.forward_layers_batch(xs, b, pos, false, pool);
+    }
+
     /// The engine that does the work: this one, or its copy on the processor after the card stopped.
     pub fn active(&self) -> &Engine {
         self.on_cpu.get().map_or(self, |e| e)
@@ -2872,6 +2893,33 @@ impl Engine {
             return cpu.speculative_verify_sampled(cur_token, drafts, pos, kv, scratch, pool, head_strategy, sampler, history);
         }
         let mut logits = Vec::new();
+        if let (true, false, Some(g_mtx)) = (self.card_checks_guesses(), drafts.is_empty() || drafts.len() >= FEW, &self.gpu) {
+            let seq: Vec<u32> = std::iter::once(cur_token).chain(drafts.iter().copied()).collect();
+            let mut hist = history.to_vec();
+            let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
+            self.run_on_card(&mut g, &seq, pos, false, scratch, pool);
+            g.enqueue_logits(0, seq.len());
+            for idx in 0..seq.len() {
+                g.read_logits_row(idx, &mut logits);
+                if g.stop_reason().is_some() {
+                    break;
+                }
+                logits.iter_mut().for_each(|z| *z = self.softcap(*z));
+                let (tok, _) = sampler.sample(&mut logits, &hist);
+                hist.push(tok);
+                if drafts.get(idx) != Some(&tok) {
+                    break;
+                }
+            }
+            drop(g);
+            let accepted = hist.split_off(history.len());
+            // With words already drawn, the next step finds that the card has stopped.
+            if accepted.is_empty() {
+                let cpu = self.after_stop(pos, kv, scratch, pool).expect("no word from a card that works");
+                return cpu.speculative_verify_sampled(cur_token, drafts, pos, kv, scratch, pool, head_strategy, sampler, history);
+            }
+            return accepted;
+        }
         let layers = match self.layers {
             LayerBackend::InMemory(ref layers) if !drafts.is_empty() && self.gpu_layers == 0 => layers,
             _ => {
@@ -3160,41 +3208,24 @@ impl Engine {
             &seq_vec
         };
 
-        // Full-GPU batched speculative verification (all `K+1` tokens in one GPU batch!)
-        if self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head {
-            if let Some(ref g_mtx) = self.gpu {
-                let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
-                g.note_tokens(seq, pos);
-                let accepted = if self.lm_head_q8.is_none() {
-                    g.forward_tied_gpu_verify_batch(seq, pos, drafts, pool)
-                } else {
-                    let b = seq.len();
-                    let d = self.cfg.hidden_size;
-                    scratch.batch.ensure_capacity(&self.cfg, b, false, false);
-                    let xs_mut = unsafe {
-                        std::slice::from_raw_parts_mut(scratch.batch.xs.as_mut_ptr(), b * d)
-                    };
-                    for (bi, &tok) in seq.iter().enumerate() {
-                        self.token_embd_q8
-                            .dequantize_row(tok as usize, &mut xs_mut[bi * d..(bi + 1) * d]);
+        // All tokens on the card in one go.
+        if let (true, Some(g_mtx)) = (self.is_full_gpu(), &self.gpu) {
+            let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
+            self.run_on_card(&mut g, seq, pos, self.lm_head_q8.is_none(), scratch, pool);
+            let mut accepted = Vec::with_capacity(seq.len());
+            'all: for at in (0..seq.len()).step_by(FEW) {
+                for (pred, _) in g.gpu_argmax_few(at, FEW.min(seq.len() - at)) {
+                    accepted.push(pred);
+                    if drafts.get(accepted.len() - 1) != Some(&pred) {
+                        break 'all;
                     }
-                    g.forward_layers_batch(xs_mut, b, pos, false, pool);
-                    let mut accepted = Vec::with_capacity(b);
-                    for idx in 0..b {
-                        let (pred, _) = g.gpu_argmax_at(idx);
-                        accepted.push(pred);
-                        if idx < drafts.len() && pred != drafts[idx] {
-                            break;
-                        }
-                    }
-                    accepted
-                };
-                drop(g);
-                return match self.after_stop(pos, kv, scratch, pool) {
-                    Some(cpu) => cpu.speculative_verify_greedy(cur_token, drafts, pos, kv, scratch, pool, head_strategy),
-                    None => accepted,
-                };
+                }
             }
+            drop(g);
+            return match self.after_stop(pos, kv, scratch, pool) {
+                Some(cpu) => cpu.speculative_verify_greedy(cur_token, drafts, pos, kv, scratch, pool, head_strategy),
+                None => accepted,
+            };
         }
 
         self.forward_hidden_batch_into_scratch(layers, seq, pos, kv, scratch, pool);

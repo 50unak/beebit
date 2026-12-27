@@ -173,20 +173,20 @@ fn guess_len(cost: &StepCost, odds: &CopyOdds, matched: usize, avail: usize) -> 
     best
 }
 
-/// Whether replies may be generated in speculative steps. On the CPU this needs no second model:
+/// Whether replies may be generated in speculative steps. This needs no second model:
 /// guesses are copied from earlier text (`BEEBIT_LOOKUP=0` turns that off). `opted_in` is
 /// `--mode speculative` or a draft model. Recurrent models cannot take back a wrong guess, streamed
-/// layers have no batched path, and sampled replies on the GPU decode token by token.
+/// layers have no batched path, and on the GPU all layers must be there, with kernels that give a few tokens the bits of one.
 pub fn can_speculate(engine: &Engine, is_greedy: bool, opted_in: bool) -> bool {
     let engine = engine.active();
     if engine.cfg.gdn.is_some() {
         return false;
     }
-    if engine.gpu_layers > 0 {
-        return is_greedy && opted_in;
-    }
     static LOOKUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let lookup = *LOOKUP.get_or_init(|| std::env::var("BEEBIT_LOOKUP").map_or(true, |v| v != "0"));
+    if engine.gpu_layers > 0 {
+        return (is_greedy && opted_in) || (lookup && engine.card_checks_guesses());
+    }
     opted_in || (lookup && engine.layers_in_memory())
 }
 
@@ -416,7 +416,8 @@ pub fn step_speculative(
         let known = d.iter().position(|&t| t >= vocab).unwrap_or(d.len());
         d.truncate(target.cfg.max_seq_len.saturating_sub(pos + 3).min(known));
     };
-    let (mut copied, matched) = propose_prompt_lookup(history, LOOKUP_MAX);
+    let most = if target.active().gpu_layers > 0 { crate::gpu::FEW - 1 } else { LOOKUP_MAX };
+    let (mut copied, matched) = propose_prompt_lookup(history, most);
     usable(&mut copied);
     let plain = target_scratch.step_cost.needs_one();
     let k = if plain { 0 } else { guess_len(&target_scratch.step_cost, &stats.odds, matched, copied.len()) };
