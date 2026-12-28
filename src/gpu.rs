@@ -18,7 +18,7 @@ use crate::simd::{
     TiledMatrix,
 };
 use crate::threadpool::SubCorePool;
-use crate::tmac::Tile4x256I2S;
+use crate::tmac::{gemv_tile4_i2s_w158a8, ActI8, Tile4x256I2S};
 #[cfg(all(unix, not(target_env = "musl")))]
 use std::ffi::c_int;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -1187,7 +1187,7 @@ impl GpuEngine {
         // The number of its units says little: with the whole-number kernels a card with two writes twice as fast as a laptop CPU.
         if mode == GpuLayersMode::Auto {
             let (gpu_gbs, cpu_gbs) =
-                benchmark_gpu_vs_cpu_q4_probe(&api, ctx, queue, &kernels, pool);
+                benchmark_gpu_vs_cpu_probe(&api, ctx, queue, &kernels, pool, formats.contains(&GgmlType::I2S));
             if gpu_profile_enabled() {
                 eprintln!("[GPU PROF] probe of {}: {gpu_gbs:.1} GB/s, processor {cpu_gbs:.1} GB/s", device.name);
             }
@@ -2634,48 +2634,55 @@ impl GpuEngine {
 // OPENCL LOW-LEVEL HELPERS
 // ============================================================================
 
-/// Multiplies a 14 MiB `Tile4x256Q4` matrix (larger than a laptop's cache) by one token on the GPU, with the kernel
-/// that writes, and on the CPU: `(gpu_gb_per_s, cpu_gb_per_s)`. Takes about 0.1 s, most of it to wake the card.
-fn benchmark_gpu_vs_cpu_q4_probe(
+/// Multiplies a 14 MiB matrix (larger than a laptop's cache) by one token on the GPU, with the kernel that writes, and
+/// on the CPU: `(gpu_gb_per_s, cpu_gb_per_s)`. Takes about 0.1 s, most of it to wake the card.
+/// The matrix is Q4, or that of BitNet (`ternary`): there the card has no whole-number kernel, and the CPU needs few steps.
+fn benchmark_gpu_vs_cpu_probe(
     api: &OpenClApi,
     ctx: ClContext,
     queue: ClCommandQueue,
     kernels: &GpuKernels,
     pool: &SubCorePool,
+    ternary: bool,
 ) -> (f64, f64) {
     let rows = 4096usize;
-    let bpr = 24usize; // cols = 6144 -> 1024 * 24 * 592 = 14.55 MiB (exceeds laptop L3 cache)
+    let (kind, tile_stride, bpr) = if ternary {
+        (GpuMatKind::I2S { scale: 1.0 }, std::mem::size_of::<Tile4x256I2S>(), 54usize)
+    } else {
+        (GpuMatKind::Q4, std::mem::size_of::<Tile4x256Q4>(), 24usize)
+    };
     let cols = bpr * 256;
     let n_rg = rows / 4;
-    let tile_stride = std::mem::size_of::<Tile4x256Q4>();
     let n_tiles = n_rg * bpr;
     let total_bytes = n_tiles * tile_stride;
 
-    let tiles = vec![
-        Tile4x256Q4 {
-            d_f16: [0x3C00; 4],
-            dmin_f16: [0; 4],
-            sc: [[1; 4]; 8],
-            mn: [[0; 8]; 4],
-            qs: [[[0x11; 32]; 4]; 4],
-        };
-        n_tiles
-    ];
+    let q4 = Tile4x256Q4 {
+        d_f16: [0x3C00; 4],
+        dmin_f16: [0; 4],
+        sc: [[1; 4]; 8],
+        mn: [[0; 8]; 4],
+        qs: [[[0x11; 32]; 4]; 4],
+    };
+    let tiles_q4 = vec![q4; if ternary { 0 } else { n_tiles }];
+    let tiles_i2s = vec![Tile4x256I2S { qs: [[[0x99; 32]; 4]; 2] }; if ternary { n_tiles } else { 0 }];
     let x_f32 = vec![0.25f32; cols];
     let mut act = vec![Q8KBlock::default(); bpr];
     quantize_f32_to_q8k(&x_f32, &mut act);
+    let mut act_i8 = ActI8::new(cols);
+    act_i8.quantize_from_f32(&x_f32);
 
     let iters = 4usize;
     let bytes_total = (total_bytes * iters) as f64;
 
-    // 1. CPU Q4 GEMV probe (warm up 1 pass, time `iters` passes)
+    // 1. CPU GEMV probe (warm up 1 pass, time `iters` passes)
     let run_cpu_pass = || {
         pool.parallel_for(n_rg / 16, |_tid, t_idx| {
             let gs = t_idx * 16;
             let ge = (gs + 16).min(n_rg);
             let mut sink = 0.0f32;
             for g in gs..ge {
-                let v = gemv_tile4_q4(&tiles[g * bpr..(g + 1) * bpr], &act);
+                let row = g * bpr..(g + 1) * bpr;
+                let v = if ternary { gemv_tile4_i2s_w158a8(&tiles_i2s[row], &act_i8, 1.0) } else { gemv_tile4_q4(&tiles_q4[row], &act) };
                 sink += v[0];
             }
             std::hint::black_box(sink);
@@ -2691,9 +2698,10 @@ fn benchmark_gpu_vs_cpu_q4_probe(
     pool.exit_burst();
     let cpu_gbs = (bytes_total / 1e9) / cpu_s;
 
-    // 2. GPU Q4 GEMV probe
+    // 2. GPU GEMV probe
     let mut used = 0usize;
-    let tile_bytes = unsafe { std::slice::from_raw_parts(tiles.as_ptr() as *const u8, total_bytes) };
+    let first = if ternary { tiles_i2s.as_ptr() as *const u8 } else { tiles_q4.as_ptr() as *const u8 };
+    let tile_bytes = unsafe { std::slice::from_raw_parts(first, total_bytes) };
     let Ok(g_tiles) = alloc_copy_bytes(api, ctx, tile_bytes, &mut used) else {
         return (0.0, cpu_gbs);
     };
@@ -2709,7 +2717,7 @@ fn benchmark_gpu_vs_cpu_q4_probe(
         return (0.0, cpu_gbs);
     };
 
-    let whole = kernels.dot.as_ref().filter(|d| !d.few[GpuMatKind::Q4.index()][0].is_null());
+    let whole = kernels.dot.as_ref().filter(|d| !d.few[kind.index()][0].is_null());
     let quant = match whole.map(|_| alloc_quant(api, ctx, 1, cols, &mut used)) {
         Some(Err(_)) => {
             unsafe {
@@ -2722,7 +2730,7 @@ fn benchmark_gpu_vs_cpu_q4_probe(
         Some(Ok(q)) => Some(q),
         None => None,
     };
-    let mat = GpuMatrix { kind: GpuMatKind::Q4, rows, bpr, tile_stride, buf: g_tiles };
+    let mat = GpuMatrix { kind, rows, bpr, tile_stride, buf: g_tiles };
     let gpu_s = unsafe {
         let passes = || {
             let t = std::time::Instant::now();
@@ -6110,6 +6118,29 @@ mod tests {
             }
             for (kind, (a, b)) in ["one", "many", "plain"].iter().zip(got[0].iter().zip(&got[1])) {
                 assert_near(a, b, 2e-5, &format!("{name}, attention {kind}, past in 8 bits"));
+            }
+        }
+    }
+
+    /// The measurement of `auto` runs in both of its formats on every card (0 would mean that the card failed).
+    #[test]
+    fn speed_probe_gives_numbers() {
+        let Some(api) = OpenClApi::load() else { return };
+        let pool = SubCorePool::new(2);
+        for dev in list_gpu_devices_with_api(&api) {
+            unsafe {
+                let mut used = [false; N_KINDS];
+                used[GpuMatKind::Q4.index()] = true;
+                used[GpuMatKind::I2S { scale: 1.0 }.index()] = true;
+                let (ctx, q, program, kernels) = init_opencl_context(&api, dev.device_id, &[(64, 2, None)], false, false, &used).unwrap();
+                for ternary in [false, true] {
+                    let (card, cpu) = benchmark_gpu_vs_cpu_probe(&api, ctx, q, &kernels, &pool, ternary);
+                    assert!(card > 0.0 && cpu > 0.0, "{}, ternary {ternary}: card {card} GB/s, processor {cpu} GB/s", dev.name);
+                }
+                kernels.release(&api);
+                let _ = (api.clReleaseProgram)(program);
+                let _ = (api.clReleaseCommandQueue)(q);
+                let _ = (api.clReleaseContext)(ctx);
             }
         }
     }
