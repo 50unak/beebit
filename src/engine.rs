@@ -1868,6 +1868,7 @@ impl Engine {
     ) -> io::Result<Self> {
         let auto = max_seq_len == AUTO_CONTEXT;
         let mut cfg = ModelConfig::from_gguf(gguf, if auto { MIN_AUTO_CONTEXT } else { max_seq_len })?;
+        check_shapes(gguf, &cfg)?;
         // q8 KV needs whole 32-value groups per head.
         cfg.kv_q8 = kv_q8_requested() && cfg.head_dim % KV_Q8_GROUP == 0;
         cfg.turbo_q4 = matches!(mode, EngineMode::TurboQ4);
@@ -1940,6 +1941,9 @@ impl Engine {
         } else {
             None
         };
+        if rope_freqs.as_ref().is_some_and(|f| f.len() < cfg.rope_n_rot / 2) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "too few RoPE factors in the file"));
+        }
         let is_norm_rope = matches!(cfg.arch.as_str(), "llama" | "mistral3" | "muse-glimmer");
         let linear_factors = (cfg.rope_linear_scale != 1.0).then(|| vec![cfg.rope_linear_scale; cfg.rope_n_rot / 2]);
         let mut rope = RopeTables::with_rot(
@@ -5465,6 +5469,55 @@ fn read_layer_norms(
         post_attn_norm,
         post_ffn_norm,
     })
+}
+
+/// Compares the matrices of the file with the sizes its header names: the kernels trust those, so a broken file would
+/// end the program or read past a buffer. Gated DeltaNet layers, experts and Qwen4 are checked where they are loaded.
+fn check_shapes(gguf: &GgufFile, cfg: &ModelConfig) -> io::Result<()> {
+    let bad = |why: String| Err(io::Error::new(io::ErrorKind::InvalidData, why));
+    let shape = |name: &str| gguf.tensors.get(name).map(|t| (t.rows(), t.cols()));
+    // A matrix that is missing is reported by whoever needs it.
+    let is = |name: String, rows: usize, cols: usize| match shape(&name) {
+        Some(s) if s != (rows, cols) => bad(format!("{name}: shape {}x{}, expected {rows}x{cols}", s.0, s.1)),
+        _ => Ok(()),
+    };
+    let d = cfg.hidden_size;
+    is("output.weight".into(), cfg.vocab_size, d)?;
+    if let Some(MetadataValue::ArrayString(tokens)) = gguf.metadata.get("tokenizer.ggml.tokens") {
+        if tokens.len() > cfg.vocab_size {
+            return bad(format!("{} tokens, but token_embd.weight has {} rows", tokens.len(), cfg.vocab_size));
+        }
+    }
+    for t in gguf.tensors.values().filter(|t| t.rows() > 1) {
+        // Every row begins with a block of its own.
+        t.ggml_type.checked_byte_size(t.cols()).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", t.name)))?;
+    }
+    if cfg.qwen4.is_some() {
+        return Ok(());
+    }
+    for l in 0..cfg.num_layers {
+        let ld = cfg.ld(l);
+        let n = |s: &str| format!("blk.{l}.{s}.weight");
+        let (q, kv) = (ld.q_dim(), ld.kv_dim());
+        if !ld.recurrent {
+            let own_gate = gguf.tensors.contains_key(&n("attn_gate"));
+            is(n("attn_gate"), q, d)?;
+            is(n("attn_q"), if cfg.attn_out_gate && !own_gate { 2 * q } else { q }, d)?;
+            if ld.kv_src == l {
+                is(n("attn_k"), kv, d)?;
+                is(n("attn_v"), kv, d)?;
+                is(n("attn_qkv"), q + 2 * kv, d)?;
+            }
+            is(n("attn_output"), d, q)?;
+        }
+        if !MoeFfn::layer_is_moe(gguf, l) {
+            let fused = !gguf.tensors.contains_key(&n("ffn_gate"));
+            is(n("ffn_gate"), ld.ffn, d)?;
+            is(n("ffn_up"), if fused { 2 * ld.ffn } else { ld.ffn }, d)?;
+            is(n("ffn_down"), d, ld.ffn)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn load_tiled(

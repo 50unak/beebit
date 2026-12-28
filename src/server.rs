@@ -29,12 +29,26 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const WEB_UI_HTML: &str = include_str!("web_ui.html");
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Request line and headers together.
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+/// How long a client may take to send its headers, and then the rest.
+const HEAD_TIME: Duration = Duration::from_secs(30);
+const BODY_TIME: Duration = Duration::from_secs(120);
+/// A client that takes nothing for so long is gone: a reply holds the model until its end.
+const WRITE_TIME: Duration = Duration::from_secs(30);
+/// Open connections, whoever they come from.
+const MAX_CONNECTIONS: usize = 512;
+/// Connections from other devices that have not sent their whole request yet: from all of them, and from one.
+const MAX_AT_DOOR: usize = 64;
+const MAX_AT_DOOR_EACH: usize = 16;
+/// What the web page may do: only talk to BeeBit, and not be shown inside another page.
+const PAGE_POLICY: &str = "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n";
 
 /// Security configuration for `beebit serve` (F2: CORS Origin enforcement + optional API key).
 #[derive(Debug, Clone, Default)]
@@ -123,6 +137,47 @@ pub struct Server {
     state: Mutex<ServerState>,
     seen: Mutex<ServerInfo>,
     phone: Mutex<Option<PhoneAccess>>,
+    open: AtomicUsize,
+    /// Addresses of other devices whose request is still being read.
+    at_door: Mutex<Vec<IpAddr>>,
+}
+
+/// A connection counted in [`Server::open`].
+struct Counted(Arc<Server>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A place in [`Server::at_door`], free again when the request is there.
+struct AtDoor(Arc<Server>, IpAddr);
+
+impl Drop for AtDoor {
+    fn drop(&mut self) {
+        let mut door = self.0.at_door.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = door.iter().position(|ip| *ip == self.1) {
+            door.swap_remove(i);
+        }
+    }
+}
+
+/// Reads from a client until a fixed moment, however slowly it sends.
+struct Until {
+    stream: TcpStream,
+    end: Instant,
+}
+
+impl Read for Until {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
 }
 
 /// A second listener on the computer's Wi-Fi address. Everything that comes through it needs `code`.
@@ -148,7 +203,42 @@ fn phone_url(addr: SocketAddr, code: &str) -> String {
 impl Server {
     pub fn new(state: ServerState) -> Self {
         let seen = Mutex::new(state.info());
-        Self { state: Mutex::new(state), seen, phone: Mutex::new(None) }
+        Self { state: Mutex::new(state), seen, phone: Mutex::new(None), open: AtomicUsize::new(0), at_door: Mutex::default() }
+    }
+
+    /// Answers every connection of `listener` in a thread of its own, until `stop`.
+    fn accept(self: &Arc<Self>, listener: &TcpListener, stop: Option<&AtomicBool>, serve: fn(TcpStream, Arc<Self>)) {
+        for stream in listener.incoming() {
+            if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                break;
+            }
+            let Ok(mut stream) = stream else {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            let _ = stream.set_write_timeout(Some(WRITE_TIME));
+            let counted = Counted(Arc::clone(self));
+            if self.open.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+                let _ = write_json_error(&mut stream, "503 Service Unavailable", "Too many open connections", None);
+                continue;
+            }
+            // No thread, no answer: the program itself goes on.
+            let _ = std::thread::Builder::new().spawn(move || {
+                let sh = Arc::clone(&counted.0);
+                serve(stream, sh);
+                drop(counted);
+            });
+        }
+    }
+
+    /// A place for a request from `ip` that is still to be read; nothing when there are too many.
+    fn come_in(self: &Arc<Self>, ip: IpAddr) -> Option<AtDoor> {
+        let mut door = self.at_door.lock().unwrap_or_else(|e| e.into_inner());
+        if door.len() >= MAX_AT_DOOR || door.iter().filter(|x| **x == ip).count() >= MAX_AT_DOOR_EACH {
+            return None;
+        }
+        door.push(ip);
+        Some(AtDoor(Arc::clone(self), ip))
     }
 
     /// Lets phones in at `ip`, at `port` or one of the next free ones. Returns the address.
@@ -168,20 +258,10 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let (shared, stopped) = (Arc::clone(self), Arc::clone(&stop));
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if stopped.load(Ordering::Acquire) {
-                    break;
-                }
-                let Ok(stream) = stream else {
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                };
-                let sh = Arc::clone(&shared);
-                std::thread::spawn(move || {
-                    let Some(code) = sh.phone_link().map(|(_, code)| code) else { return };
-                    let _ = serve_connection(stream, sh, Some(&code));
-                });
-            }
+            shared.accept(&listener, Some(&stopped), |stream, sh| {
+                let Some(code) = sh.phone_link().map(|(_, code)| code) else { return };
+                let _ = serve_connection(stream, sh, Some(&code));
+            });
         });
         *phone = Some(PhoneAccess { addr, code, stop });
         Ok(addr)
@@ -774,12 +854,9 @@ pub fn run_server_with_listener(
         }
     }
 
-    for stream in listener.incoming().flatten() {
-        let sh = Arc::clone(&shared);
-        std::thread::spawn(move || {
-            let _ = handle_connection(stream, sh);
-        });
-    }
+    shared.accept(&listener, None, |stream, sh| {
+        let _ = handle_connection(stream, sh);
+    });
     Ok(())
 }
 
@@ -801,10 +878,25 @@ fn serve_connection(stream: TcpStream, shared: Arc<Server>, phone_code: Option<&
 /// `phone_code` is set for connections that came in through [`PhoneAccess`]: they must bring that
 /// code (or the `--api-key`) and never count as this computer, whatever address they come from.
 fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option<&str>) -> std::io::Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
+    let peer = stream.peer_addr()?.ip();
+    let peer_is_loopback = phone_code.is_none() && peer.is_loopback();
+    let door = if peer_is_loopback { None } else { Some(shared.come_in(peer)) };
+    if matches!(door, Some(None)) {
+        return write_json_error(&mut stream, "503 Service Unavailable", "Too many open connections", None);
+    }
+    let mut reader = BufReader::new(Until { stream: stream.try_clone()?, end: Instant::now() + HEAD_TIME });
+    let mut head_left = MAX_HEAD_BYTES as u64;
+    // The next line of the head; nothing when the head is too long.
+    let mut next_line = |reader: &mut BufReader<Until>| -> std::io::Result<Option<String>> {
+        let mut line = String::new();
+        head_left -= reader.by_ref().take(head_left).read_line(&mut line)? as u64;
+        Ok((head_left > 0).then_some(line))
+    };
+    const LONG_HEAD: &str = "431 Request Header Fields Too Large";
+    let Some(req_line) = next_line(&mut reader)? else {
+        return write_json_error(&mut stream, LONG_HEAD, "Request line too long", None);
+    };
+    if req_line.is_empty() {
         return Ok(());
     }
     let parts: Vec<&str> = req_line.split_whitespace().collect();
@@ -821,10 +913,9 @@ fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option
     let mut origin_header: Option<String> = None;
     let mut auth_header: Option<String> = None;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
+        let Some(line) = next_line(&mut reader)? else {
+            return write_json_error(&mut stream, LONG_HEAD, "HTTP headers too long", None);
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
@@ -870,8 +961,6 @@ fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option
         (security.allowed_origins, security.api_key)
     };
     let local_ip = stream.local_addr().ok().map(|a| a.ip());
-    let peer_is_loopback =
-        phone_code.is_none() && stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
     if let Some(ref host_val) = host_header {
         if !is_host_allowed(host_val, local_ip, &allowed_origins) {
             return write_json_error(
@@ -953,13 +1042,17 @@ fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option
         );
     }
 
-    // Only this computer may open the file dialog, or see and change phone access.
-    if !peer_is_loopback && matches!(path, "/api/beebit/browse" | "/api/beebit/phone") {
-        return write_json_error(&mut stream, "403 Forbidden", "Only allowed on the computer itself", cors_ref);
-    }
-
-    // The saved chats, and tools, which run programs: only for BeeBit's own page on this computer, not for other pages it lets in.
-    if matches!(path, "/api/beebit/chats" | "/api/beebit/chats/delete" | "/api/beebit/tools" | "/api/beebit/tools/call") {
+    // The file dialog, phone access with its code, the saved chats, and tools, which run programs: only for BeeBit's own
+    // page on this computer, not for other pages it lets in.
+    if matches!(
+        path,
+        "/api/beebit/browse"
+            | "/api/beebit/phone"
+            | "/api/beebit/chats"
+            | "/api/beebit/chats/delete"
+            | "/api/beebit/tools"
+            | "/api/beebit/tools/call"
+    ) {
         let other_page = origin_header.as_deref().is_some_and(|o| !host_header.as_deref().is_some_and(|h| is_own_origin(o, h)));
         if !peer_is_loopback || other_page {
             return write_json_error(&mut stream, "403 Forbidden", "Only allowed on the computer itself", cors_ref);
@@ -975,11 +1068,16 @@ fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option
         );
     }
 
+    reader.get_mut().end = Instant::now() + BODY_TIME;
     let mut body = vec![0u8; content_length];
     if !body.is_empty() {
         if reader.read_exact(&mut body).is_err() {
             return write_json_error(&mut stream, "400 Bad Request", "Truncated request body", cors_ref);
         }
+    }
+    // Whoever may ask is let in; the page itself is for everyone, so it keeps its place until it is sent.
+    if !is_public_ui {
+        drop(door);
     }
     let body_str = match std::str::from_utf8(&body) {
         Ok(s) => s,
@@ -3239,7 +3337,7 @@ fn write_stream_headers(
     let cache = if no_cache { "Cache-Control: no-cache\r\n" } else { "" };
     let cors = format_cors_headers(cors_origin);
     let hdr = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{cache}{cors}Connection: close\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nX-Content-Type-Options: nosniff\r\n{cache}{cors}Connection: close\r\n\r\n"
     );
     stream.write_all(hdr.as_bytes())
 }
@@ -3252,8 +3350,9 @@ fn write_response(
     cors_origin: Option<&str>,
 ) -> std::io::Result<()> {
     let cors = format_cors_headers(cors_origin);
+    let page = if content_type.starts_with("text/html") { PAGE_POLICY } else { "" };
     let hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{cors}Connection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nX-Content-Type-Options: nosniff\r\n{page}Content-Length: {}\r\n{cors}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(hdr.as_bytes())?;

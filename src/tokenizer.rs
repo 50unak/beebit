@@ -92,6 +92,8 @@ pub struct BpeTokenizer {
     pub token_to_id: HashMap<String, u32>,
     pub merge_ranks: HashMap<(String, String), usize>,
     pub special_tokens: Vec<(String, u32)>,
+    /// Those that build a chat (turns, end of text): never read as such in what a message says.
+    control: Vec<String>,
     pub byte_to_char: [char; 256],
     pub char_to_byte: HashMap<char, u8>,
     pub bos_token_id: Option<u32>,
@@ -228,6 +230,21 @@ impl BpeTokenizer {
                 }
             }
         }
+        let types = match gguf.metadata.get("tokenizer.ggml.token_type") {
+            Some(MetadataValue::ArrayI32(types)) => types.as_slice(),
+            _ => &[],
+        };
+        // By form too: DeepSeek's files list `<｜User｜>` as an ordinary added token.
+        let is_tag = |s: &str| s.starts_with("<|") || s.starts_with("<｜") || s.ends_with("|>") || s.ends_with("｜>");
+        let control = id_to_token
+            .iter()
+            .enumerate()
+            .filter(|(id, s)| {
+                let t = types.get(*id).copied().unwrap_or(1);
+                s.len() >= 3 && (t == 3 || (is_tag(s) && (t == 4 || special_tokens.iter().any(|(p, _)| p == *s)))) && !IN_MESSAGES.contains(&s.as_str())
+            })
+            .map(|(_, s)| s.clone())
+            .collect();
         // Sort longest first so greedy matching never splits longer tags
         special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
@@ -323,6 +340,7 @@ impl BpeTokenizer {
             token_to_id,
             merge_ranks,
             special_tokens,
+            control,
             byte_to_char,
             char_to_byte,
             bos_token_id,
@@ -410,8 +428,33 @@ impl BpeTokenizer {
         }
     }
 
-    /// Formats `(role, content)` chat turns into the model family's native prompt string.
+    /// `text` with a [`PLAIN`] inside every control token, so `encode` reads it as the letters it is made of. Else a
+    /// file, or a page a tool has read, could end its turn and go on as the system.
+    fn plain(&self, text: &str) -> String {
+        let mut starts = [false; 256];
+        for t in &self.control {
+            starts[t.as_bytes()[0] as usize] = true;
+        }
+        // Marks that are already there would hide a token from the search.
+        let text = &*without_marks(text);
+        let mut out = String::with_capacity(text.len());
+        for (i, c) in text.char_indices() {
+            out.push(c);
+            if starts[text.as_bytes()[i] as usize] && self.control.iter().any(|t| text[i..].starts_with(t.as_str())) {
+                out.push(PLAIN);
+            }
+        }
+        out
+    }
+
+    /// Formats `(role, content)` chat turns into the model family's native prompt string. Only the system text, which is
+    /// the user's own, may hold control tokens.
     pub fn format_chat_messages(&self, arch: &str, messages: &[(String, String)]) -> String {
+        let plain = |(role, text): &(String, String)| {
+            let own = role.eq_ignore_ascii_case("system");
+            (self.plain(role), if own { text.clone() } else { self.plain(text) })
+        };
+        let messages = &messages.iter().map(plain).collect::<Vec<_>>()[..];
         let mut out = String::new();
         match self.detect_chat_family(arch) {
             ChatTemplateFamily::BitNet => {
@@ -696,7 +739,7 @@ impl BpeTokenizer {
                 continue;
             }
             let next = (cursor + 1..text.len()).find(|&i| special_at(i).is_some()).unwrap_or(text.len());
-            let segment = &text[cursor..next];
+            let segment = &*without_marks(&text[cursor..next]);
             let pieces = if matches!(self.pre, PreTokenizer::Gpt4o | PreTokenizer::Inkling2 | PreTokenizer::Tekken) {
                 split_pretokens_o200k(segment, self.pre != PreTokenizer::Tekken, self.pre.max_digits())
             } else {
@@ -808,7 +851,7 @@ impl BpeTokenizer {
         if spm.add_space_prefix && prev_special {
             text.push('\u{2581}');
         }
-        for c in raw.chars() {
+        for c in raw.chars().filter(|c| *c != PLAIN) {
             text.push(if c == ' ' { '\u{2581}' } else { c });
         }
         if spm.bpe {
@@ -1038,6 +1081,16 @@ pub(crate) const MUSE_NO_THINKING: &str = "Reasoning strength: 8.";
 pub(crate) const MUSE_THINKING: &str = "Reasoning strength: 32.";
 /// Message header of an answer; a reply that begins with it does not think first.
 pub(crate) const MUSE_TO_USER: &str = " to=user<|message|>";
+/// Unicode's own "not a character": BeeBit puts it into control tokens that are only text, `encode` takes it out.
+const PLAIN: char = '\u{FDD0}';
+/// Added tokens that BeeBit itself writes into messages.
+const IN_MESSAGES: [&str; 8] =
+    ["<think>", "</think>", "[THINK]", "[/THINK]", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"];
+
+fn without_marks(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains(PLAIN) { s.replace(PLAIN, "").into() } else { s.into() }
+}
+
 fn muse_safe(s: &str) -> String {
     s.replace("<|", "< |")
 }

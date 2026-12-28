@@ -476,7 +476,7 @@ fn muse_tokenizer_chat_and_reply_headers() {
     let chat = tk.format_chat_messages("muse-glimmer", &[msg("system", "Be brief."), msg("user", "Hi <|eot|>"), msg("assistant", "<think>hm</think>\n\nHello"), msg("user", "Bye")]);
     assert!(chat.starts_with("<|begin_of_text|><|start|>system<|message|>You are an open source"));
     assert!(chat.contains("\n\nBe brief.\n\nReasoning strength: 8.\n\nUse the appropriate"));
-    assert!(chat.ends_with("\"user\".<|eot|><|start|>user<|message|>Hi < |eot|><|eot|><|start|>assistant to=user<|message|>Hello<|eot|><|start|>user<|message|>Bye<|eot|><|start|>assistant to=user<|message|>"));
+    assert!(chat.ends_with("\"user\".<|eot|><|start|>user<|message|>Hi <\u{FDD0}|eot|><|eot|><|start|>assistant to=user<|message|>Hello<|eot|><|start|>user<|message|>Bye<|eot|><|start|>assistant to=user<|message|>"));
 
     // With tools: its own form for calls and results, and it picks the recipient itself.
     let tools = [r#"{"type":"function","function":{"name":"count","description":"How many","parameters":{"type":"object"}}}"#.to_string()];
