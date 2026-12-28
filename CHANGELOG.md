@@ -29,6 +29,7 @@ Speeds are tokens per second, v0.9.6 -> now unless it says otherwise.
 - Text that repeats what the chat already holds, such as a changed file, is written faster on NVIDIA cards: Qwen3-8B 31.5 -> 65.7.
 - **ARM: long texts are read 3 times and written twice as fast.** Qwen3-1.7B `Q4_K_M` after 884 tokens on a 2-core server (Neoverse-N2): reads 17.5 -> 51.9, writes 7.1 -> 14.8.
 - **AVX-512: long texts are read 4 to 25% and answered 4 to 15% faster** (Qwen3-1.7B after 2000 tokens, four AMD and Intel servers).
+- **Small graphics cards are used by themselves when they are faster than the processor.** Before, `auto` skipped every card with fewer than 4 units; now a short measurement decides. MX230 (2 GB) in a laptop, Qwen3-1.7B: reads 69 -> 255, writes 12 -> 25.
 - A reply without a length limit from the client is no longer cut at 128 tokens.
 - The program file grew to about 3.3 MB (Qwen4, more model families on the card, tools); the size limit checked in CI is now 4 MiB instead of 3.
 - When a chat is longer than the context, the last question and the newest tool results always stay, and the app says what was left out.

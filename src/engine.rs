@@ -1992,6 +1992,10 @@ impl Engine {
         if asked && cards.is_empty() && crate::gpu::list_gpu_devices().is_empty() {
             eprintln!("[BeeBit] {}. The processor does all the work.", crate::gpu::no_card_reason());
         }
+        if auto && gpu_mode == GpuLayersMode::Auto && cards.is_empty() && !crate::gpu::rooms_on_cards(gpu_mode, gpu_device).is_empty() {
+            // The card is too slow: the length of the context was chosen for its memory.
+            return Self::load_with_gpu(gguf, pool, mode, AUTO_CONTEXT, ram_budget_mb, GpuLayersMode::CpuOnly, None);
+        }
         let max_gpu_layers = match gpu_mode {
             GpuLayersMode::CpuOnly => 0,
             GpuLayersMode::Auto | GpuLayersMode::All => num_layers,

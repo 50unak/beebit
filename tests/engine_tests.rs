@@ -1624,13 +1624,11 @@ fn test_opencl_gpu_full_and_hybrid_parity_vs_cpu() {
         let (hyb_toks, hyb_gl, hyb_head) = run_seq(GpuLayersMode::Exact(8));
         let (gpu_toks, gpu_gl, gpu_head) = run_seq(GpuLayersMode::All);
 
-        // Verify Auto mode never chooses a low-CU (< 4 CU) mobile GPU slower than CPU!
-        if devs.iter().filter(|d| !d.is_unified_memory).all(|d| d.compute_units < 4) {
-            let eng_auto = Engine::load_with_gpu(
-                &gguf, &pool, EngineMode::Turbo, 256, None, GpuLayersMode::Auto, None,
-            ).unwrap();
-            assert_eq!(eng_auto.gpu_layers, 0, "Auto mode must skip <4 CU GPU slower than CPU");
-        }
+        // Auto: a card with its own memory gets the whole model or, when it is slower than the processor, nothing.
+        let (auto_toks, auto_gl, auto_head) = run_seq(GpuLayersMode::Auto);
+        let own = devs.iter().any(|d| !d.is_unified_memory);
+        assert!(auto_gl == 0 || (own && auto_gl == 28 && auto_head), "auto took {auto_gl} layers");
+        assert_eq!(auto_toks, if auto_gl == 0 { cpu_toks.clone() } else { gpu_toks.clone() });
 
         assert_eq!(cpu_gl, 0);
         assert_eq!(hyb_gl, 8);

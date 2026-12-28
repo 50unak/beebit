@@ -341,8 +341,6 @@ fn cmd_gpu() {
             d.max_wg_size,
             if d.is_unified_memory {
                 "Integrated/Shared RAM (manual: --gpu-layers all|N)"
-            } else if d.compute_units < 4 {
-                "Dedicated VRAM, low-CU (auto skips for CPU speed; use --gpu-layers all for 0 MiB CPU RAM)"
             } else {
                 "Dedicated VRAM (auto-probed vs CPU)"
             }

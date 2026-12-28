@@ -2,7 +2,7 @@
 //!
 //! Dynamically loads `OpenCL.dll` (Windows) / `libOpenCL.so.1` (Linux) at runtime without an SDK
 //! or bundled DLLs. Supports hybrid GPU + CPU layer offload (`--gpu-layers auto|all|0|N`).
-//! In `auto` mode, low-CU or slower GPUs are skipped automatically so CPU speed is never regressed.
+//! In `auto` mode, a card that a short measurement finds slower than the CPU is skipped automatically so CPU speed is never regressed.
 //!
 //! Each BeeBit `Tile4x256*` super-tile (`Q4`, `I2S`, `Q6`, `Q8`) stores 32 contiguous elements per
 //! row for coalesced 32-lane warp/wavefront loads without repacking.
@@ -1073,7 +1073,7 @@ pub fn rooms_on_cards(mode: GpuLayersMode, device: Option<usize>) -> Vec<u64> {
     if let Some(i) = device {
         return named(&i).map(|d| sum(&[d])).into_iter().collect();
     }
-    let mut own: Vec<_> = devs.iter().filter(|d| !d.is_unified_memory && (mode == GpuLayersMode::All || d.compute_units >= 4)).collect();
+    let mut own: Vec<_> = devs.iter().filter(|d| !d.is_unified_memory).collect();
     own.sort_by_key(|d| std::cmp::Reverse(d.vram_bytes.saturating_mul(d.compute_units as u64)));
     if own.is_empty() { Vec::new() } else { vec![sum(&own[..1]), sum(&own)] }
 }
@@ -1126,7 +1126,7 @@ impl GpuEngine {
 
     /// Initializes an OpenCL GPU runtime for `cfg` + `rope` if a suitable GPU is present.
     /// Returns `Ok(None)` when `mode == CpuOnly`, no OpenCL driver exists, or `Auto` determines
-    /// the GPU is integrated/low-CU/slower than CPU (so `auto` never regresses below CPU speed).
+    /// the GPU is integrated or slower than the CPU (so `auto` never regresses below CPU speed).
     pub fn try_init(
         cfg: &ModelConfig,
         rope: &RopeTables,
@@ -1176,15 +1176,6 @@ impl GpuEngine {
             return Ok(None);
         }
 
-        // In Auto mode, never choose an entry-level mobile GPU (< 4 CUs) that throttles below AVX2 CPU.
-        if mode == GpuLayersMode::Auto && device.compute_units < 4 {
-            eprintln!(
-                "[BeeBit GPU] Auto-mode skipped {} ({} CUs — slower than CPU; use --gpu-layers all for 0 MiB CPU RAM).",
-                device.name, device.compute_units
-            );
-            return Ok(None);
-        }
-
         // Building the kernels takes seconds on some cards: only the formats of the file, and those of the head and the probe.
         let mut used = [false; N_KINDS];
         used[GpuMatKind::Q4.index()] = true;
@@ -1192,11 +1183,14 @@ impl GpuEngine {
         formats.iter().filter_map(|t| kind_of(*t)).for_each(|k| used[k.index()] = true);
         let (ctx, queue, program, kernels) = unsafe { init_opencl_context(&api, device.device_id, &attn_shapes(cfg), cfg.has_windows(), moe.is_some(), &used)? };
 
-        // In Auto mode, run a quick (~15 ms) 14 MiB Q4 GEMV probe comparing GPU vs CPU throughput.
-        // Only engage GPU when it is measurably faster (>= 1.15x) than this machine's CPU!
+        // In Auto mode, only take the card when it is measurably faster (>= 1.15x) than this machine's CPU.
+        // The number of its units says little: with the whole-number kernels a card with two writes twice as fast as a laptop CPU.
         if mode == GpuLayersMode::Auto {
             let (gpu_gbs, cpu_gbs) =
-                benchmark_gpu_vs_cpu_q4_probe(&api, ctx, queue, kernels.gemv[0], pool);
+                benchmark_gpu_vs_cpu_q4_probe(&api, ctx, queue, &kernels, pool);
+            if gpu_profile_enabled() {
+                eprintln!("[GPU PROF] probe of {}: {gpu_gbs:.1} GB/s, processor {cpu_gbs:.1} GB/s", device.name);
+            }
             if gpu_gbs < cpu_gbs * 1.15 {
                 eprintln!(
                     "[BeeBit GPU] Auto-mode skipped {} (probe: GPU {:.1} GB/s vs CPU {:.1} GB/s; use --gpu-layers all to force VRAM offload).",
@@ -2640,13 +2634,13 @@ impl GpuEngine {
 // OPENCL LOW-LEVEL HELPERS
 // ============================================================================
 
-/// Runs a ~15 ms L3-exceeding (~14 MiB) `Tile4x256Q4` GEMV probe on GPU vs CPU and returns
-/// `(gpu_gb_per_s, cpu_gb_per_s)` so `GpuLayersMode::Auto` never picks a GPU slower than CPU.
+/// Multiplies a 14 MiB `Tile4x256Q4` matrix (larger than a laptop's cache) by one token on the GPU, with the kernel
+/// that writes, and on the CPU: `(gpu_gb_per_s, cpu_gb_per_s)`. Takes about 0.1 s, most of it to wake the card.
 fn benchmark_gpu_vs_cpu_q4_probe(
     api: &OpenClApi,
     ctx: ClContext,
     queue: ClCommandQueue,
-    gemv_q4: ClKernel,
+    kernels: &GpuKernels,
     pool: &SubCorePool,
 ) -> (f64, f64) {
     let rows = 4096usize;
@@ -2715,31 +2709,45 @@ fn benchmark_gpu_vs_cpu_q4_probe(
         return (0.0, cpu_gbs);
     };
 
-    let n_rg_pad = (n_rg + 3) & !3;
-    let global_x = n_rg_pad * 32;
-    let local_x = 128usize;
-    let add_res = 0u32;
-    let gpu_s = unsafe {
-        set_arg(api, gemv_q4, 0, &g_tiles.mem);
-        set_arg(api, gemv_q4, 1, &g_x.mem);
-        set_arg(api, gemv_q4, 2, &g_out.mem);
-        set_arg(api, gemv_q4, 3, &(bpr as u32));
-        set_arg(api, gemv_q4, 4, &(rows as u32));
-        set_arg(api, gemv_q4, 5, &(tile_stride as u32));
-        set_arg(api, gemv_q4, 6, &add_res);
-        // 1 warmup + `iters` timed
-        enqueue_1d(api, queue, gemv_q4, global_x, local_x);
-        let _ = (api.clFinish)(queue);
-        let t_gpu = std::time::Instant::now();
-        for _ in 0..iters {
-            enqueue_1d(api, queue, gemv_q4, global_x, local_x);
+    let whole = kernels.dot.as_ref().filter(|d| !d.few[GpuMatKind::Q4.index()][0].is_null());
+    let quant = match whole.map(|_| alloc_quant(api, ctx, 1, cols, &mut used)) {
+        Some(Err(_)) => {
+            unsafe {
+                for b in [&g_tiles, &g_x, &g_out] {
+                    let _ = (api.clReleaseMemObject)(b.mem);
+                }
+            }
+            return (0.0, cpu_gbs);
         }
-        let _ = (api.clFinish)(queue);
-        let dt = t_gpu.elapsed().as_secs_f64().max(1e-6);
-        let _ = (api.clReleaseMemObject)(g_tiles.mem);
-        let _ = (api.clReleaseMemObject)(g_x.mem);
-        let _ = (api.clReleaseMemObject)(g_out.mem);
-        dt
+        Some(Ok(q)) => Some(q),
+        None => None,
+    };
+    let mat = GpuMatrix { kind: GpuMatKind::Q4, rows, bpr, tile_stride, buf: g_tiles };
+    let gpu_s = unsafe {
+        let passes = || {
+            let t = std::time::Instant::now();
+            for _ in 0..iters {
+                match (whole, &quant) {
+                    (Some(d), Some(q)) => {
+                        enqueue_quant(api, queue, d, &g_x, q, bpr, 1);
+                        enqueue_dot(api, queue, d, &mat, q, &g_out, 1, 0, rows);
+                    }
+                    _ => enqueue_matmul(api, queue, kernels, &mat, &g_x, &g_out, 1, 0, rows),
+                }
+            }
+            let _ = (api.clFinish)(queue);
+            t.elapsed().as_secs_f64().max(1e-6)
+        };
+        // A sleeping card needs some time to reach its clock.
+        let start = std::time::Instant::now();
+        let mut best = passes();
+        while start.elapsed() < Duration::from_millis(80) {
+            best = best.min(passes());
+        }
+        for b in [&mat.buf, &g_x, &g_out].into_iter().chain(quant.iter().flatten()) {
+            let _ = (api.clReleaseMemObject)(b.mem);
+        }
+        best
     };
     let gpu_gbs = (bytes_total / 1e9) / gpu_s;
     (gpu_gbs, cpu_gbs)
