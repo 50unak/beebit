@@ -122,6 +122,31 @@ impl Tile4x256IQ4XS {
     }
 }
 
+impl Tile4x256Q8_0 {
+    /// Bytes 0: scales `[sub-block][row]`, 64: values `[sub-block][row]`.
+    pub fn for_gpu(&self) -> [u8; 1088] {
+        let mut out = [0u8; 1088];
+        for (s, d) in self.d_f16.iter().enumerate() {
+            put_halves(&mut out[8 * s..8 * s + 8], d);
+        }
+        if BY_LANE {
+            // 4 bytes at a time: `[e / 4][s % 4][row]` of a half becomes `[s % 4][row][e / 4]`.
+            let (from, to) = (self.qs.as_flattened().as_flattened(), &mut out[64..]);
+            for (half, to) in from.chunks_exact(512).zip(to.chunks_exact_mut(512)) {
+                for (i, v) in half.chunks_exact(4).enumerate() {
+                    let at = 32 * (i % 16) + 4 * (i / 16);
+                    to[at..at + 4].copy_from_slice(&[v[0] as u8, v[1] as u8, v[2] as u8, v[3] as u8]);
+                }
+            }
+            return out;
+        }
+        for (i, o) in out[64..].iter_mut().enumerate() {
+            *o = self.q(i / 128, i / 32 % 4, i % 32) as u8;
+        }
+        out
+    }
+}
+
 /// The packed `IQ2` and `IQ3` tiles keep the table places and signs of the file. In front are `d` (bytes 0..8) and one byte
 /// of scales `[sub-block of 32][row]`, from byte 40 on 16 bytes `[pair of sub-blocks][row]`.
 fn put_word(out: &mut [u8], at: usize, v: u32) {

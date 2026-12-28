@@ -7,13 +7,14 @@
 //! Each BeeBit `Tile4x256*` super-tile (`Q4`, `I2S`, `Q6`, `Q8`) stores 32 contiguous elements per
 //! row for coalesced 32-lane warp/wavefront loads without repacking.
 
-use crate::engine::{KvCache, ModelConfig, RopeTables};
+use crate::engine::{KvCache, LayerDims, ModelConfig, RopeTables};
+use crate::gdn::{GdnDims, GdnLayer};
 use crate::gguf::{GgmlType, KVALUES_IQ4NL};
 use crate::memory::AlignedBytes;
 use crate::moe::{ExpertSource, MoeFfn, MoeGating, MoeParams, MoeScratch};
 use crate::simd::{
     gemv_tile4_q4, quantize_f32_to_q8k, tiles_from_bytes, Q8KBlock, RowFormat, KV_Q8_GROUP, RowMatrixQ8, TileFormat, Tile4x256Q4,
-    Tile4x256Q4_0, Tile4x256Q4_1, Tile4x256Q5K, Tile4x256Q5_0, Tile4x256Q6, Tile4x256Q8, Tile4x256IQ2S, Tile4x256IQ2XS, Tile4x256IQ2XXS, Tile4x256IQ3S, Tile4x256IQ3XXS, Tile4x256IQ4XS, Tile4x256Q2K, Tile4x256Q3K,
+    Tile4x256Q4_0, Tile4x256Q4_1, Tile4x256Q5K, Tile4x256Q5_0, Tile4x256Q6, Tile4x256Q8, Tile4x256Q8_0, Tile4x256IQ2S, Tile4x256IQ2XS, Tile4x256IQ2XXS, Tile4x256IQ3S, Tile4x256IQ3XXS, Tile4x256IQ4NL, Tile4x256IQ4XS, Tile4x256Q2K, Tile4x256Q3K,
     TiledMatrix,
 };
 use crate::threadpool::SubCorePool;
@@ -480,10 +481,13 @@ enum GpuMatKind {
     IQ2S,
     IQ3XXS,
     IQ3S,
+    Q8_0,
+    Q5_1,
+    IQ4NL,
 }
 
 /// Number of `GpuMatKind`s.
-const N_KINDS: usize = 16;
+const N_KINDS: usize = 19;
 
 impl GpuMatKind {
     /// Place in `GpuKernels::gemv` and `gemm`, the same as in `GPU_FORMATS`.
@@ -505,6 +509,9 @@ impl GpuMatKind {
             GpuMatKind::IQ2S => 13,
             GpuMatKind::IQ3XXS => 14,
             GpuMatKind::IQ3S => 15,
+            GpuMatKind::Q8_0 => 16,
+            GpuMatKind::Q5_1 => 17,
+            GpuMatKind::IQ4NL => 18,
         }
     }
 }
@@ -532,6 +539,85 @@ struct GpuExperts {
     router: GpuBuf,
     /// Gate, up and down: the experts one after another, `rows` is the number of rows of one.
     mats: [GpuMatrix; 3],
+    /// The expert that every token uses (Qwen3.5), and the weights of the score that scales it.
+    shared: Option<([GpuMatrix; 3], Option<GpuBuf>)>,
+    gemma4: Option<GpuGemma4>,
+}
+
+/// See `Gemma4Moe`.
+struct GpuGemma4 {
+    router_norm: GpuBuf,
+    expert_norm: GpuBuf,
+    shared_post: GpuBuf,
+    routed_post: GpuBuf,
+    expert_scale: GpuBuf,
+}
+
+impl GpuGemma4 {
+    fn all(&self) -> [&GpuBuf; 5] {
+        [&self.router_norm, &self.expert_norm, &self.shared_post, &self.routed_post, &self.expert_scale]
+    }
+}
+
+/// The first half of a layer.
+enum GpuMixer {
+    Attention { wq: GpuMatrix, wk: GpuMatrix, wv: GpuMatrix, kv_k: GpuBuf, kv_v: GpuBuf },
+    Gdn(Box<GpuGdn>),
+}
+
+/// A Gated DeltaNet layer (Qwen3.5), see `gdn.rs`.
+struct GpuGdn {
+    /// `W_qkv`, `W_z`, `W_alpha` and `W_beta`.
+    mats: [GpuMatrix; 4],
+    conv_w: GpuBuf,
+    dt_bias: GpuBuf,
+    a: GpuBuf,
+    norm: GpuBuf,
+    /// The recurrent state, laid out as in `KvCache::rs`.
+    state: GpuBuf,
+}
+
+impl GpuGdn {
+    fn bufs(&self) -> [&GpuBuf; 9] {
+        let [qkv, z, alpha, beta] = &self.mats;
+        [&qkv.buf, &z.buf, &alpha.buf, &beta.buf, &self.conv_w, &self.dt_bias, &self.a, &self.norm, &self.state]
+    }
+}
+
+struct GdnKernels {
+    program: ClProgram,
+    conv: ClKernel,
+    keep: ClKernel,
+    delta: ClKernel,
+    out: ClKernel,
+    /// Rows of the state in one group of `delta`.
+    rows: usize,
+}
+
+/// Buffers for a batch of tokens in a Gated DeltaNet layer.
+struct GdnBufs {
+    /// Results of the four matrices.
+    parts: [GpuBuf; 4],
+    /// `qkv` after the convolution.
+    conv: GpuBuf,
+    /// Input of `W_out`.
+    o: GpuBuf,
+}
+
+impl GdnBufs {
+    fn new(api: &OpenClApi, ctx: ClContext, g: &GdnDims, b: usize, used: &mut usize) -> Result<Self, String> {
+        let mut new = |n: usize| alloc_rw(api, ctx, b * n * 4, used);
+        Ok(Self {
+            parts: [new(g.conv_dim())?, new(g.value_dim())?, new(g.n_v)?, new(g.n_v)?],
+            conv: new(g.conv_dim())?,
+            o: new(g.value_dim())?,
+        })
+    }
+
+    fn all(&self) -> [&GpuBuf; 6] {
+        let [qkv, z, alpha, beta] = &self.parts;
+        [qkv, z, alpha, beta, &self.conv, &self.o]
+    }
 }
 
 struct GpuLayer {
@@ -544,14 +630,21 @@ struct GpuLayer {
     attn_sub_norm: Option<GpuBuf>,
     ffn_norm: GpuBuf,
     ffn_sub_norm: Option<GpuBuf>,
-    wq: GpuMatrix,
-    wk: GpuMatrix,
-    wv: GpuMatrix,
+    /// Norms of what attention and the feed-forward half give, before it is added (Muse).
+    post_attn_norm: Option<GpuBuf>,
+    post_ffn_norm: Option<GpuBuf>,
+    /// The result of attention is multiplied by the sigmoid of its product (Muse).
+    attn_gate: Option<GpuMatrix>,
+    mixer: GpuMixer,
+    /// The matrix after attention or the Gated DeltaNet.
     wo: GpuMatrix,
     /// `None` only while the layer is being loaded.
     ffn: Option<GpuFfn>,
-    kv_k: GpuBuf,
-    kv_v: GpuBuf,
+    dims: LayerDims,
+    /// Place of its kernels in `GpuKernels::attn`.
+    attn: usize,
+    /// Factor on the hidden state after the layer (Gemma 4).
+    gain: f32,
 }
 
 struct GpuLmHead {
@@ -613,8 +706,41 @@ struct MoeKernels {
     group: ClKernel,
     sum: ClKernel,
     add: ClKernel,
+    scale: ClKernel,
     /// `GpuKernels::gemm` for tokens grouped by expert.
     gemm: [ClKernel; N_KINDS],
+}
+
+/// Attention for one shape of heads: a program of its own, because the shape is fixed when it is built.
+struct AttnKernels {
+    program: ClProgram,
+    qk_rope_kv: ClKernel,
+    gqa_attn: ClKernel,
+    /// Attention of many tokens at once; null when the head size or the local memory does not allow it.
+    attn_batch: ClKernel,
+    /// The same for one token, see `ATTN_ONE_SRC`.
+    attn_one: ClKernel,
+    attn_join: ClKernel,
+    /// Queries in one group of `attn_batch`.
+    attn_nq: usize,
+}
+
+/// Head size, queries that share a head of the past, and with a past in 8 bits the place of its scales.
+type HeadShape = (usize, usize, Option<usize>);
+
+fn head_shape(cfg: &ModelConfig, ld: &LayerDims) -> HeadShape {
+    (ld.head_dim, ld.num_heads / ld.num_kv_heads.max(1), cfg.kv_q8.then_some(cfg.max_seq_len * ld.kv_dim()))
+}
+
+/// The different shapes of the model. Gemma 4 has two, the others one.
+fn attn_shapes(cfg: &ModelConfig) -> Vec<HeadShape> {
+    let mut all = Vec::new();
+    for s in cfg.layer_dims.iter().filter(|ld| !ld.recurrent).map(|ld| head_shape(cfg, ld)) {
+        if !all.contains(&s) {
+            all.push(s);
+        }
+    }
+    all
 }
 
 struct GpuKernels {
@@ -625,15 +751,8 @@ struct GpuKernels {
     gemv: [ClKernel; N_KINDS],
     /// Many tokens at once.
     gemm: [ClKernel; N_KINDS],
-    qk_rope_kv: ClKernel,
-    gqa_attn: ClKernel,
-    /// Attention of many tokens at once; null when the head size or the local memory does not allow it.
-    attn_batch: ClKernel,
-    /// The same for one token, see `ATTN_ONE_SRC`.
-    attn_one: ClKernel,
-    attn_join: ClKernel,
-    /// Queries in one group of `attn_batch`.
-    attn_nq: usize,
+    /// By shape of the heads, see `attn_shapes`.
+    attn: Vec<AttnKernels>,
     act_mul: ClKernel,
     embed_q8: ClKernel,
     embed_q6: ClKernel,
@@ -645,11 +764,6 @@ impl GpuKernels {
     unsafe fn release(&self, api: &OpenClApi) {
         for k in [
             self.rmsnorm,
-            self.qk_rope_kv,
-            self.gqa_attn,
-            self.attn_batch,
-            self.attn_one,
-            self.attn_join,
             self.act_mul,
             self.embed_q8,
             self.embed_q6,
@@ -659,15 +773,16 @@ impl GpuKernels {
         .into_iter()
         .chain(self.gemv)
         .chain(self.gemm)
+        .chain(self.attn.iter().flat_map(|a| [a.qk_rope_kv, a.gqa_attn, a.attn_batch, a.attn_one, a.attn_join]))
         .chain(self.dot.iter().flat_map(|d| d.gemm.into_iter().chain(d.expert).flatten().chain(d.few.into_iter().flatten()).chain([d.quant])))
-        .chain(self.moe.iter().flat_map(|m| m.gemm.into_iter().chain([m.route_one, m.route_many, m.select, m.group, m.sum, m.add])))
+        .chain(self.moe.iter().flat_map(|m| m.gemm.into_iter().chain([m.route_one, m.route_many, m.select, m.group, m.sum, m.add, m.scale])))
         {
             if !k.is_null() {
                 let _ = (api.clReleaseKernel)(k);
             }
         }
-        if let Some(ref d) = self.dot {
-            let _ = (api.clReleaseProgram)(d.program);
+        for p in self.dot.iter().map(|d| d.program).chain(self.attn.iter().map(|a| a.program)) {
+            let _ = (api.clReleaseProgram)(p);
         }
     }
 }
@@ -688,6 +803,8 @@ struct MoeBufs {
     tasks: GpuBuf,
     /// Results of the slots.
     y: GpuBuf,
+    /// Shared and routed experts together, before their norm (Gemma 4).
+    both: Option<GpuBuf>,
 }
 
 impl MoeBufs {
@@ -703,18 +820,27 @@ impl MoeBufs {
             same: alloc_copy_bytes(api, ctx, &same, used)?,
             tasks: alloc_rw(api, ctx, slots * 12, used)?,
             y: alloc_rw(api, ctx, slots * d * 4, used)?,
+            both: p.gemma4.then(|| alloc_rw(api, ctx, b * d * 4, used)).transpose()?,
         })
     }
 
-    fn all(&self) -> [&GpuBuf; 8] {
-        [&self.logits, &self.chosen, &self.weights, &self.token_of, &self.slot_of, &self.same, &self.tasks, &self.y]
+    fn all(&self) -> impl Iterator<Item = &GpuBuf> {
+        [&self.logits, &self.chosen, &self.weights, &self.token_of, &self.slot_of, &self.same, &self.tasks, &self.y].into_iter().chain(&self.both)
     }
 }
 
 /// Width of the feed-forward buffers for one token: a dense layer, or all experts of a token.
 fn ffn_width(cfg: &ModelConfig, moe: Option<&MoeParams>) -> usize {
-    let dense = cfg.intermediate_size.next_multiple_of(256);
+    // The gate of the attention output waits in the same buffer.
+    let gate = if cfg.attn_out_gate { cfg.q_dim.next_multiple_of(256) } else { 0 };
+    let widest = cfg.layer_dims.iter().map(|ld| ld.ffn).max().unwrap_or(0).max(cfg.intermediate_size);
+    let dense = widest.next_multiple_of(256).max(gate);
     dense.max(moe.map_or(0, |p| p.n_used * p.n_ff.next_multiple_of(256)))
+}
+
+/// Longest input of a matrix.
+fn quant_width(cfg: &ModelConfig, ffn: usize) -> usize {
+    [cfg.hidden_size, cfg.q_dim, ffn, cfg.gdn.map_or(0, |g| g.value_dim())].iter().map(|n| n.next_multiple_of(256)).max().unwrap_or(0)
 }
 
 /// The kernels for a format of the file.
@@ -736,6 +862,9 @@ fn kind_of(t: GgmlType) -> Option<GpuMatKind> {
         GgmlType::IQ2S => GpuMatKind::IQ2S,
         GgmlType::IQ3XXS => GpuMatKind::IQ3XXS,
         GgmlType::IQ3S => GpuMatKind::IQ3S,
+        GgmlType::Q8_0 => GpuMatKind::Q8_0,
+        GgmlType::Q5_1 => GpuMatKind::Q5_1,
+        GgmlType::IQ4NL => GpuMatKind::IQ4NL,
         _ => return None,
     })
 }
@@ -746,6 +875,7 @@ pub fn card_bytes(t: GgmlType, rows: usize, cols: usize, prefer_q4: bool) -> Opt
         GgmlType::Q4_0 => std::mem::size_of::<Tile4x256Q4_0>(),
         GgmlType::Q4_1 => std::mem::size_of::<Tile4x256Q4_1>(),
         GgmlType::Q5_0 => std::mem::size_of::<Tile4x256Q5_0>(),
+        GgmlType::Q5_1 => std::mem::size_of::<Tile4x256Q5_0>() + 64,
         GgmlType::Q4K => std::mem::size_of::<Tile4x256Q4>(),
         GgmlType::Q3K if cols % 256 == 0 => std::mem::size_of::<Tile4x256Q3K>(),
         GgmlType::Q2K if cols % 256 == 0 => std::mem::size_of::<Tile4x256Q2K>(),
@@ -756,6 +886,8 @@ pub fn card_bytes(t: GgmlType, rows: usize, cols: usize, prefer_q4: bool) -> Opt
         GgmlType::IQ3XXS if cols % 256 == 0 => 424,
         GgmlType::IQ3S if cols % 256 == 0 => 456,
         _ if prefer_q4 => return None,
+        GgmlType::IQ4NL => std::mem::size_of::<Tile4x256IQ4NL>(),
+        GgmlType::Q8_0 => std::mem::size_of::<Tile4x256Q8_0>(),
         GgmlType::Q5K if cols % 256 == 0 => std::mem::size_of::<Tile4x256Q5K>(),
         GgmlType::Q6K if cols % 256 == 0 => std::mem::size_of::<Tile4x256Q6>(),
         GgmlType::F16 | GgmlType::BF16 | GgmlType::F32 => std::mem::size_of::<Tile4x256Q8>(),
@@ -776,6 +908,8 @@ pub struct GpuEngine {
     is_norm_rope: bool,
     rope_cos: GpuBuf,
     rope_sin: GpuBuf,
+    /// Cosines and sines of the layers with a window, when they have their own.
+    rope_swa: Option<[GpuBuf; 2]>,
     layers: Vec<GpuLayer>,
     lm_head: Option<GpuLmHead>,
     /// Reusable GPU activation scratch buffers (dynamically resized up to `batch_cap`)
@@ -795,7 +929,9 @@ pub struct GpuEngine {
     buf_quant: [GpuBuf; 3],
     /// Mixture-of-experts models: the sizes, the buffers, and what the processor needs for its share.
     moe: Option<(MoeParams, MoeBufs)>,
-    host_scratch: RefCell<(MoeScratch, Vec<f32>)>,
+    /// Models with Gated DeltaNet layers.
+    gdn: Option<(GdnDims, GdnKernels, GdnBufs)>,
+    host_scratch: RefCell<(MoeScratch, Vec<f32>, Vec<f32>)>,
     pub vram_used_bytes: usize,
     /// Commands the card has not finished, oldest first, with the bytes a write takes from us.
     pending: RefCell<VecDeque<(ClEvent, Vec<u8>)>>,
@@ -833,6 +969,7 @@ impl Drop for GpuEngine {
             };
             rel(self.rope_cos.mem);
             rel(self.rope_sin.mem);
+            self.rope_swa.iter().flatten().for_each(|b| rel(b.mem));
             rel(self.buf_x.mem);
             rel(self.buf_x_norm.mem);
             rel(self.buf_q.mem);
@@ -845,6 +982,13 @@ impl Drop for GpuEngine {
             self.buf_quant.iter().for_each(|b| rel(b.mem));
             self.moe.iter().flat_map(|m| m.1.all()).for_each(|b| rel(b.mem));
             rel(self.buf_parts.mem);
+            if let Some((_, ref k, ref bufs)) = self.gdn {
+                bufs.all().iter().for_each(|b| rel(b.mem));
+                for k in [k.conv, k.keep, k.delta, k.out] {
+                    let _ = (self.api.clReleaseKernel)(k);
+                }
+                let _ = (self.api.clReleaseProgram)(k.program);
+            }
             for l in &self.layers {
                 rel(l.attn_norm.mem);
                 if let Some(ref b) = l.q_norm { rel(b.mem); }
@@ -855,20 +999,28 @@ impl Drop for GpuEngine {
                 if let Some(ref b) = l.attn_sub_norm { rel(b.mem); }
                 rel(l.ffn_norm.mem);
                 if let Some(ref b) = l.ffn_sub_norm { rel(b.mem); }
-                rel(l.wq.buf.mem);
-                rel(l.wk.buf.mem);
-                rel(l.wv.buf.mem);
+                if let Some(ref b) = l.post_attn_norm { rel(b.mem); }
+                if let Some(ref b) = l.post_ffn_norm { rel(b.mem); }
+                if let Some(ref m) = l.attn_gate { rel(m.buf.mem); }
+                match l.mixer {
+                    GpuMixer::Attention { ref wq, ref wk, ref wv, ref kv_k, ref kv_v } => {
+                        [&wq.buf, &wk.buf, &wv.buf, kv_k, kv_v].iter().for_each(|b| rel(b.mem));
+                    }
+                    GpuMixer::Gdn(ref g) => g.bufs().iter().for_each(|b| rel(b.mem)),
+                }
                 rel(l.wo.buf.mem);
                 match l.ffn {
                     Some(GpuFfn::Dense(ref m)) => m.iter().for_each(|m| rel(m.buf.mem)),
                     Some(GpuFfn::Experts(ref e)) => {
                         rel(e.router.mem);
                         e.mats.iter().for_each(|m| rel(m.buf.mem));
+                        if let Some((ref m, ref score)) = e.shared {
+                            m.iter().map(|m| &m.buf).chain(score).for_each(|b| rel(b.mem));
+                        }
+                        e.gemma4.iter().flat_map(GpuGemma4::all).for_each(|b| rel(b.mem));
                     }
                     Some(GpuFfn::Host(_)) | None => {}
                 }
-                rel(l.kv_k.mem);
-                rel(l.kv_v.mem);
             }
             if let Some(ref h) = self.lm_head {
                 rel(h.weights.mem());
@@ -894,6 +1046,27 @@ impl Drop for GpuEngine {
 /// `BEEBIT_GPU_CARDS=0,1`: use exactly these cards, whatever fits where (for tests and measuring).
 pub fn fixed_cards() -> Vec<usize> {
     std::env::var("BEEBIT_GPU_CARDS").map_or(Vec::new(), |v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+}
+
+/// Bytes a model may take on the card that `mode` and `device` choose, then on all cards it may be shared among.
+/// Empty when it stays on the processor or the number of layers is given.
+pub fn rooms_on_cards(mode: GpuLayersMode, device: Option<usize>) -> Vec<u64> {
+    if !matches!(mode, GpuLayersMode::Auto | GpuLayersMode::All) {
+        return Vec::new();
+    }
+    let devs = list_gpu_devices();
+    let sum = |d: &[&GpuDeviceInfo]| d.iter().map(|d| d.safe_vram_budget() as u64).sum::<u64>();
+    let named = |i: &usize| devs.iter().find(|d| d.index == *i);
+    let fixed: Vec<_> = fixed_cards().iter().filter_map(named).collect();
+    if !fixed.is_empty() {
+        return vec![sum(&fixed)];
+    }
+    if let Some(i) = device {
+        return named(&i).map(|d| sum(&[d])).into_iter().collect();
+    }
+    let mut own: Vec<_> = devs.iter().filter(|d| !d.is_unified_memory && (mode == GpuLayersMode::All || d.compute_units >= 4)).collect();
+    own.sort_by_key(|d| std::cmp::Reverse(d.vram_bytes.saturating_mul(d.compute_units as u64)));
+    if own.is_empty() { Vec::new() } else { vec![sum(&own[..1]), sum(&own)] }
 }
 
 impl GpuEngine {
@@ -948,6 +1121,7 @@ impl GpuEngine {
     pub fn try_init(
         cfg: &ModelConfig,
         rope: &RopeTables,
+        rope_swa: Option<&RopeTables>,
         moe: Option<&MoeParams>,
         formats: &[GgmlType],
         mode: GpuLayersMode,
@@ -1007,7 +1181,7 @@ impl GpuEngine {
         used[GpuMatKind::Q4.index()] = true;
         used[GpuMatKind::Q6.index()] = true;
         formats.iter().filter_map(|t| kind_of(*t)).for_each(|k| used[k.index()] = true);
-        let (ctx, queue, program, kernels) = unsafe { init_opencl_context(&api, device.device_id, cfg.head_dim, cfg.num_heads / cfg.num_kv_heads, cfg.kv_q8.then_some(cfg.max_seq_len * cfg.kv_dim), moe.is_some(), &used)? };
+        let (ctx, queue, program, kernels) = unsafe { init_opencl_context(&api, device.device_id, &attn_shapes(cfg), cfg.has_windows(), moe.is_some(), &used)? };
 
         // In Auto mode, run a quick (~15 ms) 14 MiB Q4 GEMV probe comparing GPU vs CPU throughput.
         // Only engage GPU when it is measurably faster (>= 1.15x) than this machine's CPU!
@@ -1032,6 +1206,10 @@ impl GpuEngine {
         let mut vram_used = 0usize;
         let rope_cos = alloc_copy_f32(&api, ctx, &rope.cos, &mut vram_used)?;
         let rope_sin = alloc_copy_f32(&api, ctx, &rope.sin, &mut vram_used)?;
+        let rope_swa = match rope_swa {
+            Some(r) => Some([alloc_copy_f32(&api, ctx, &r.cos, &mut vram_used)?, alloc_copy_f32(&api, ctx, &r.sin, &mut vram_used)?]),
+            None => None,
+        };
 
         let init_cap = device.batch_tokens();
         let d_pad = ((cfg.hidden_size + 255) / 256) * 256;
@@ -1047,7 +1225,12 @@ impl GpuEngine {
         let buf_up = alloc_rw(&api, ctx, init_cap * m_pad * 4, &mut vram_used)?;
         let buf_tok_ids = alloc_rw(&api, ctx, init_cap * 4, &mut vram_used)?;
         let buf_parts = alloc_rw(&api, ctx, FEW * ATTN_SEGS * (cfg.q_dim + 2 * cfg.num_heads) * 4, &mut vram_used)?;
-        let buf_quant = alloc_quant(&api, ctx, init_cap, d_pad.max(q_pad).max(m_pad), &mut vram_used)?;
+        let gdn = match cfg.gdn {
+            // SAFETY: the context and the device are alive.
+            Some(g) => Some((g, unsafe { gdn_kernels(&api, ctx, device.device_id, g.d)? }, GdnBufs::new(&api, ctx, &g, init_cap, &mut vram_used)?)),
+            None => None,
+        };
+        let buf_quant = alloc_quant(&api, ctx, init_cap, quant_width(cfg, m_pad), &mut vram_used)?;
         let moe = match moe {
             Some(p) => Some((p.clone(), MoeBufs::new(&api, ctx, p, cfg.hidden_size, init_cap, &mut vram_used)?)),
             None => None,
@@ -1064,6 +1247,7 @@ impl GpuEngine {
             is_norm_rope: rope.is_norm_rope,
             rope_cos,
             rope_sin,
+            rope_swa,
             layers: Vec::new(),
             lm_head: None,
             batch_cap: init_cap,
@@ -1079,6 +1263,7 @@ impl GpuEngine {
             buf_parts,
             buf_quant,
             moe,
+            gdn,
             host_scratch: RefCell::default(),
             vram_used_bytes: vram_used,
             pending: RefCell::default(),
@@ -1276,6 +1461,8 @@ impl GpuEngine {
     #[allow(clippy::too_many_arguments)]
     pub fn try_push_layer(
         &mut self,
+        l: usize,
+        gain: f32,
         attn_norm: &[f32],
         q_norm: Option<&[f32]>,
         k_norm: Option<&[f32]>,
@@ -1285,15 +1472,36 @@ impl GpuEngine {
         attn_sub_norm: Option<&[f32]>,
         ffn_norm: &[f32],
         ffn_sub_norm: Option<&[f32]>,
+        post_norms: [Option<&[f32]>; 2],
+        attn_gate: Option<&TiledMatrix>,
         wq: &TiledMatrix,
         wk: &TiledMatrix,
         wv: &TiledMatrix,
         wo: &TiledMatrix,
+        gdn: Option<&GdnLayer>,
         ffn: Option<[&TiledMatrix; 3]>,
     ) -> Result<bool, String> {
-        let kv_values = self.cfg.max_seq_len * self.cfg.kv_dim;
-        let kv_bytes_each = if self.cfg.kv_q8 { kv_values + kv_values / KV_Q8_GROUP * 4 } else { kv_values * 2 };
-        let mats = || [wq, wk, wv, wo].into_iter().chain(ffn.into_iter().flatten());
+        let dims = *self.cfg.ld(l);
+        let shape = head_shape(&self.cfg, &dims);
+        let attn = attn_shapes(&self.cfg).iter().position(|s| *s == shape).unwrap_or(0);
+        if gain != 1.0 && post_norms[1].is_none() {
+            return Err("a factor on the layer without a norm before it".to_string());
+        }
+        let kv_values = self.cfg.max_seq_len * dims.kv_dim();
+        // A Gated DeltaNet layer has one state instead of keys and values.
+        let past_bytes = match self.cfg.gdn.filter(|_| gdn.is_some()) {
+            Some(g) => [g.state_len() * 4, 0],
+            None if self.cfg.kv_q8 => [kv_values + kv_values / KV_Q8_GROUP * 4; 2],
+            None => [kv_values * 2; 2],
+        };
+        let wo = gdn.map_or(wo, |g| &g.w_out);
+        let mats = || {
+            let first = match gdn {
+                Some(g) => [&g.w_qkv, &g.w_z, &g.w_alpha, &g.w_beta],
+                None => [wq, wk, wv, wo],
+            };
+            first.into_iter().chain(gdn.map(|_| wo)).chain(attn_gate).chain(ffn.into_iter().flatten())
+        };
         let weight_bytes: usize = mats().map(TiledMatrix::byte_len).sum();
         let norm_bytes = (attn_norm.len()
             + ffn_norm.len()
@@ -1303,13 +1511,15 @@ impl GpuEngine {
             + k_bias.map_or(0, |s| s.len())
             + v_bias.map_or(0, |s| s.len())
             + attn_sub_norm.map_or(0, |s| s.len())
-            + ffn_sub_norm.map_or(0, |s| s.len()))
+            + ffn_sub_norm.map_or(0, |s| s.len())
+            + post_norms.iter().flatten().map(|s| s.len()).sum::<usize>()
+            + gdn.map_or(0, |g| g.conv_w.len() + g.dt_bias.len() + g.a.len() + g.norm.len()))
             * 4;
-        let need_total = weight_bytes + norm_bytes + 2 * kv_bytes_each;
+        let need_total = weight_bytes + norm_bytes + past_bytes.iter().sum::<usize>();
         let max_alloc = self.device.max_alloc_bytes as usize;
 
         if need_total > self.remaining_vram_budget()
-            || kv_bytes_each > max_alloc
+            || past_bytes[0] > max_alloc
             || mats().any(|m| m.byte_len() > max_alloc)
         {
             return Ok(false);
@@ -1347,9 +1557,27 @@ impl GpuEngine {
             None => None,
         };
 
-        let g_wq = upload_tiled_matrix(&self.api, self.ctx, &self.kernels, wq, &mut used)?;
-        let g_wk = upload_tiled_matrix(&self.api, self.ctx, &self.kernels, wk, &mut used)?;
-        let g_wv = upload_tiled_matrix(&self.api, self.ctx, &self.kernels, wv, &mut used)?;
+        let [post_attn_norm, post_ffn_norm] = post_norms.map(|n| n.map(|s| alloc_copy_f32(&self.api, self.ctx, s, &mut used)));
+        let attn_gate = attn_gate.map(|m| upload_tiled_matrix(&self.api, self.ctx, &self.kernels, m, &mut used)).transpose()?;
+
+        let mixer = {
+            let mut mat = |m: &TiledMatrix| upload_tiled_matrix(&self.api, self.ctx, &self.kernels, m, &mut used);
+            match gdn {
+                Some(g) => {
+                    let mats = [mat(&g.w_qkv)?, mat(&g.w_z)?, mat(&g.w_alpha)?, mat(&g.w_beta)?];
+                    let mut vec = |v: &[f32]| alloc_copy_f32(&self.api, self.ctx, v, &mut used);
+                    let (conv_w, dt_bias, a, norm) = (vec(&g.conv_w)?, vec(&g.dt_bias)?, vec(&g.a)?, vec(&g.norm)?);
+                    let state = alloc_rw(&self.api, self.ctx, past_bytes[0], &mut used)?;
+                    GpuMixer::Gdn(Box::new(GpuGdn { mats, conv_w, dt_bias, a, norm, state }))
+                }
+                None => {
+                    let (wq, wk, wv) = (mat(wq)?, mat(wk)?, mat(wv)?);
+                    let kv_k = alloc_rw(&self.api, self.ctx, past_bytes[0], &mut used)?;
+                    let kv_v = alloc_rw(&self.api, self.ctx, past_bytes[1], &mut used)?;
+                    GpuMixer::Attention { wq, wk, wv, kv_k, kv_v }
+                }
+            }
+        };
         let g_wo = upload_tiled_matrix(&self.api, self.ctx, &self.kernels, wo, &mut used)?;
         let g_ffn = match ffn {
             Some([gate, up, down]) => Some(GpuFfn::Dense([
@@ -1359,9 +1587,6 @@ impl GpuEngine {
             ])),
             None => None,
         };
-
-        let kv_k = alloc_rw(&self.api, self.ctx, kv_bytes_each, &mut used)?;
-        let kv_v = alloc_rw(&self.api, self.ctx, kv_bytes_each, &mut used)?;
 
         self.vram_used_bytes += used;
         self.layers.push(GpuLayer {
@@ -1374,13 +1599,15 @@ impl GpuEngine {
             attn_sub_norm: g_attn_sub,
             ffn_norm: g_ffn_norm,
             ffn_sub_norm: g_ffn_sub,
-            wq: g_wq,
-            wk: g_wk,
-            wv: g_wv,
+            post_attn_norm: post_attn_norm.transpose()?,
+            post_ffn_norm: post_ffn_norm.transpose()?,
+            attn_gate,
+            mixer,
             wo: g_wo,
             ffn: g_ffn,
-            kv_k,
-            kv_v,
+            dims,
+            attn,
+            gain,
         });
         Ok(true)
     }
@@ -1443,9 +1670,30 @@ impl GpuEngine {
             }
         }
         let mats: [GpuMatrix; 3] = mats.try_into().unwrap_or_else(|_| unreachable!());
+        let shared = match src.shared {
+            Some((ref m, ref score)) => {
+                let mut mat = |m: &TiledMatrix| upload_tiled_matrix(&self.api, self.ctx, &self.kernels, m, &mut used);
+                let m = [mat(&m[0])?, mat(&m[1])?, mat(&m[2])?];
+                Some((m, score.as_ref().map(|s| alloc_copy_f32(&self.api, self.ctx, s, &mut used)).transpose()?))
+            }
+            None => None,
+        };
+        let gemma4 = match src.gemma4 {
+            Some(ref g) => {
+                let mut vec = |v: &[f32]| alloc_copy_f32(&self.api, self.ctx, v, &mut used);
+                Some(GpuGemma4 {
+                    router_norm: vec(&g.router_norm)?,
+                    expert_norm: vec(&g.expert_norm)?,
+                    shared_post: vec(&g.shared_post)?,
+                    routed_post: vec(&g.routed_post)?,
+                    expert_scale: vec(&g.expert_scale)?,
+                })
+            }
+            None => None,
+        };
         self.vram_used_bytes += used;
         let layer = self.layers.last_mut().expect("a layer was pushed before its experts");
-        layer.ffn = Some(GpuFfn::Experts(GpuExperts { router: bufs.remove(0), mats }));
+        layer.ffn = Some(GpuFfn::Experts(GpuExperts { router: bufs.remove(0), mats, shared, gemma4 }));
         Ok(())
     }
 
@@ -1559,7 +1807,8 @@ impl GpuEngine {
                 + self.buf_up.bytes
                 + self.buf_tok_ids.bytes
                 + self.buf_quant.iter().map(|b| b.bytes).sum::<usize>()
-                + self.moe.iter().flat_map(|m| m.1.all()).map(|b| b.bytes).sum::<usize>();
+                + self.moe.iter().flat_map(|m| m.1.all()).map(|b| b.bytes).sum::<usize>()
+                + self.gdn.iter().flat_map(|g| g.2.all()).map(|b| b.bytes).sum::<usize>();
             self.vram_used_bytes = self.vram_used_bytes.saturating_sub(old);
             rel(self.buf_x.mem);
             rel(self.buf_x_norm.mem);
@@ -1572,6 +1821,7 @@ impl GpuEngine {
             rel(self.buf_tok_ids.mem);
             self.buf_quant.iter().for_each(|b| rel(b.mem));
             self.moe.iter().flat_map(|m| m.1.all()).for_each(|b| rel(b.mem));
+            self.gdn.iter().flat_map(|g| g.2.all()).for_each(|b| rel(b.mem));
         }
         let mut used = 0usize;
         let d_pad = ((self.cfg.hidden_size + 255) / 256) * 256;
@@ -1586,12 +1836,38 @@ impl GpuEngine {
         self.buf_gate = alloc_rw(&self.api, self.ctx, b * m_pad * 4, &mut used).expect("GPU buf_gate alloc");
         self.buf_up = alloc_rw(&self.api, self.ctx, b * m_pad * 4, &mut used).expect("GPU buf_up alloc");
         self.buf_tok_ids = alloc_rw(&self.api, self.ctx, b * 4, &mut used).expect("GPU buf_tok_ids alloc");
-        self.buf_quant = alloc_quant(&self.api, self.ctx, b, d_pad.max(q_pad).max(m_pad), &mut used).expect("GPU buf_quant alloc");
+        self.buf_quant = alloc_quant(&self.api, self.ctx, b, quant_width(&self.cfg, m_pad), &mut used).expect("GPU buf_quant alloc");
         if let Some((ref p, ref mut bufs)) = self.moe {
             *bufs = MoeBufs::new(&self.api, self.ctx, p, self.cfg.hidden_size, b, &mut used).expect("GPU expert buffers alloc");
         }
+        if let Some((ref g, _, ref mut bufs)) = self.gdn {
+            *bufs = GdnBufs::new(&self.api, self.ctx, g, b, &mut used).expect("GPU Gated DeltaNet buffers alloc");
+        }
         self.vram_used_bytes += used;
         self.batch_cap = b;
+    }
+
+    /// Layers with keys and values: place in the model, values of a token, buffer of the keys, buffer of the values.
+    fn kv_layers(&self) -> impl Iterator<Item = (usize, usize, ClMem, ClMem)> + '_ {
+        self.layers.iter().enumerate().filter_map(|(l, gl)| match gl.mixer {
+            GpuMixer::Attention { ref kv_k, ref kv_v, .. } => Some((self.first_layer + l, gl.dims.kv_dim(), kv_k.mem, kv_v.mem)),
+            GpuMixer::Gdn(_) => None,
+        })
+    }
+
+    /// Copies the recurrent state of the layers on the cards to `kv`, or back when `load`. `false`: a card has stopped.
+    pub fn copy_recurrent(&self, kv: &mut KvCache, load: bool) -> bool {
+        self.chain().all(|c| {
+            c.layers.iter().enumerate().all(|(l, gl)| {
+                let (GpuMixer::Gdn(g), Some((dims, ..))) = (&gl.mixer, &c.gdn) else { return true };
+                let state = kv.recurrent_state(c.first_layer + l, dims.state_len());
+                if load {
+                    c.write(g.state.mem, state);
+                    return c.wait_until_left(0);
+                }
+                c.read([(g.state.mem, 0)], [state])
+            })
+        })
     }
 
     /// Synchronizes cached KV prefix `[0 .. matched_tokens]` from CPU `KvCache` -> GPU VRAM
@@ -1600,25 +1876,28 @@ impl GpuEngine {
         if matched_tokens == 0 {
             return;
         }
-        let n = matched_tokens * self.cfg.kv_dim;
         // The GPU keeps `[pos][kv_dim]` rows.
+        let n = matched_tokens * self.cfg.kv_dim;
         if self.cfg.kv_q8 {
             let (mut kb, mut vb) = (vec![0i8; n], vec![0i8; n]);
             let (mut ks, mut vs) = (vec![0f32; n / KV_Q8_GROUP], vec![0f32; n / KV_Q8_GROUP]);
-            for (l, gl) in self.layers.iter().enumerate() {
-                kv.read_rows_q8(self.first_layer + l, 0, [(&mut kb, &mut ks), (&mut vb, &mut vs)]);
-                for (mem, bytes, scales) in [(gl.kv_k.mem, &kb, &ks), (gl.kv_v.mem, &vb, &vs)] {
-                    self.write(mem, bytes);
-                    self.write_at(mem, self.cfg.max_seq_len * self.cfg.kv_dim, scales);
+            for (l, kv_dim, kv_k, kv_v) in self.kv_layers() {
+                let n = matched_tokens * kv_dim;
+                let s = n / KV_Q8_GROUP;
+                kv.read_rows_q8(l, 0, [(&mut kb[..n], &mut ks[..s]), (&mut vb[..n], &mut vs[..s])]);
+                for (mem, bytes, scales) in [(kv_k, &kb, &ks), (kv_v, &vb, &vs)] {
+                    self.write(mem, &bytes[..n]);
+                    self.write_at(mem, self.cfg.max_seq_len * kv_dim, &scales[..s]);
                 }
                 self.wait_until_left(0);
             }
         } else {
             let (mut k_rows, mut v_rows) = (vec![0u16; n], vec![0u16; n]);
-            for (l, gl) in self.layers.iter().enumerate() {
-                kv.read_rows_f16(self.first_layer + l, 0, &mut k_rows, &mut v_rows);
-                self.write(gl.kv_k.mem, &k_rows);
-                self.write(gl.kv_v.mem, &v_rows);
+            for (l, kv_dim, kv_k, kv_v) in self.kv_layers() {
+                let n = matched_tokens * kv_dim;
+                kv.read_rows_f16(l, 0, &mut k_rows[..n], &mut v_rows[..n]);
+                self.write(kv_k, &k_rows[..n]);
+                self.write(kv_v, &v_rows[..n]);
                 self.wait_until_left(0);
             }
         }
@@ -1638,27 +1917,26 @@ impl GpuEngine {
         if self.next.as_mut().is_some_and(|n| !n.download_kv_range(kv, start_pos, end_pos)) {
             return false;
         }
-        let off = start_pos * self.cfg.kv_dim;
         let n = (end_pos - start_pos) * self.cfg.kv_dim;
         if self.cfg.kv_q8 {
             let (mut kb, mut vb) = (vec![0i8; n], vec![0i8; n]);
             let (mut ks, mut vs) = (vec![0f32; n / KV_Q8_GROUP], vec![0f32; n / KV_Q8_GROUP]);
-            let scales = self.cfg.max_seq_len * self.cfg.kv_dim + off / KV_Q8_GROUP * 4;
-            for (l, gl) in self.layers.iter().enumerate() {
-                if !self.read([(gl.kv_k.mem, off), (gl.kv_v.mem, off)], [&mut kb, &mut vb])
-                    || !self.read([(gl.kv_k.mem, scales), (gl.kv_v.mem, scales)], [&mut ks, &mut vs])
-                {
+            for (l, kv_dim, kv_k, kv_v) in self.kv_layers() {
+                let (off, n) = (start_pos * kv_dim, (end_pos - start_pos) * kv_dim);
+                let (at, s) = (self.cfg.max_seq_len * kv_dim + off / KV_Q8_GROUP * 4, n / KV_Q8_GROUP);
+                if !self.read([(kv_k, off), (kv_v, off)], [&mut kb[..n], &mut vb[..n]]) || !self.read([(kv_k, at), (kv_v, at)], [&mut ks[..s], &mut vs[..s]]) {
                     return false;
                 }
-                kv.write_rows_q8(self.first_layer + l, start_pos, [(&kb, &ks), (&vb, &vs)]);
+                kv.write_rows_q8(l, start_pos, [(&kb[..n], &ks[..s]), (&vb[..n], &vs[..s])]);
             }
         } else {
             let (mut k_rows, mut v_rows) = (vec![0u16; n], vec![0u16; n]);
-            for (l, gl) in self.layers.iter().enumerate() {
-                if !self.read([(gl.kv_k.mem, off * 2), (gl.kv_v.mem, off * 2)], [&mut k_rows, &mut v_rows]) {
+            for (l, kv_dim, kv_k, kv_v) in self.kv_layers() {
+                let (off, n) = (start_pos * kv_dim, (end_pos - start_pos) * kv_dim);
+                if !self.read([(kv_k, off * 2), (kv_v, off * 2)], [&mut k_rows[..n], &mut v_rows[..n]]) {
                     return false;
                 }
-                kv.write_rows_f16(self.first_layer + l, start_pos, &k_rows, &v_rows);
+                kv.write_rows_f16(l, start_pos, &k_rows[..n], &v_rows[..n]);
             }
         }
         let (first, rows) = &mut self.rows;
@@ -1728,13 +2006,17 @@ impl GpuEngine {
             HeadWeights::Rows(_) => true,
             HeadWeights::Tiles(m) => whole(m),
         };
-        !self.kernels.attn_one.is_null()
+        self.kernels.attn.iter().all(|a| !a.attn_one.is_null())
+            && self.gdn.is_none()
             && self.next.as_ref().map_or(self.lm_head.as_ref().is_some_and(head), |n| n.few_like_one())
             && self.layers.iter().all(|l| {
-                [&l.wq, &l.wk, &l.wv, &l.wo].into_iter().all(whole)
+                let GpuMixer::Attention { wq, wk, wv, .. } = &l.mixer else { return false };
+                [wq, wk, wv, &l.wo].into_iter().chain(&l.attn_gate).all(whole)
                     && match &l.ffn {
                         Some(GpuFfn::Dense(m)) => m.iter().all(whole),
-                        Some(GpuFfn::Experts(e)) => e.mats.iter().all(|m| !dot.expert[m.kind.index()][0].is_null()),
+                        Some(GpuFfn::Experts(e)) => {
+                            e.mats.iter().all(|m| !dot.expert[m.kind.index()][0].is_null()) && e.shared.iter().flat_map(|s| &s.0).all(whole)
+                        }
                         _ => true,
                     }
             })
@@ -1779,6 +2061,7 @@ impl GpuEngine {
             set_arg(&self.api, k, 6, &zero_off);
             set_arg(&self.api, k, 7, &(d as u32));
             set_arg(&self.api, k, 8, &(d_pad as u32));
+            set_arg(&self.api, k, 9, &0u32);
             let wg = 128usize.min(self.device.max_wg_size);
             enqueue_2d(&self.api, self.queue, k, wg, b, wg, 1);
 
@@ -1875,29 +2158,34 @@ impl GpuEngine {
 
     fn enqueue_all_layers(&self, b: usize, start_pos: usize, pool: &SubCorePool) {
         let d = self.cfg.hidden_size;
-        let q_dim = self.cfg.q_dim;
-        let kv_dim = self.cfg.kv_dim;
-        let m = self.cfg.intermediate_size;
         let d_pad = ((d + 255) / 256) * 256;
-        let q_pad = ((q_dim + 255) / 256) * 256;
-        let m_pad = ((m + 255) / 256) * 256;
-        let hd = self.cfg.head_dim;
         let eps = self.cfg.rms_eps;
-        let is_relu2 = if self.cfg.is_relu2 { 1u32 } else { 0u32 };
+        let act = self.act_kind();
         let is_norm_rope = if self.is_norm_rope { 1u32 } else { 0u32 };
         let wg_norm = 128usize.min(self.device.max_wg_size);
 
         let prof = gpu_profile_enabled();
         let (mut t_norm, mut t_qkv, mut t_rope, mut t_attn, mut t_wo, mut t_gu, mut t_act, mut t_dn) =
             (0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        let (mut t_moe, mut t_host) = ([0.0f64; 4], 0.0f64);
+        let (mut t_moe, mut t_host, mut t_gdn) = ([0.0f64; 4], 0.0f64, 0.0f64);
         let sync_t = |q: ClCommandQueue, api: &OpenClApi| {
             if prof {
                 unsafe { let _ = (api.clFinish)(q); }
             }
         };
 
-        for layer in &self.layers {
+        for (l, layer) in self.layers.iter().enumerate() {
+            let swa = self.cfg.is_swa_layer(self.first_layer + l);
+            let window = if swa { self.cfg.swa_window } else { NO_WINDOW };
+            let LayerDims { num_heads: heads, num_kv_heads: kv_heads, head_dim: hd, ffn: m, .. } = layer.dims;
+            let (q_dim, kv_dim) = (heads * hd, kv_heads * hd);
+            let (q_pad, m_pad) = (q_dim.next_multiple_of(256), m.next_multiple_of(256));
+            let shape = AttnShape { heads, hd, kv_dim, scale: self.cfg.attn_scale, window, out_stride: q_pad };
+            let (rope_cos, rope_sin, n_rot) = match self.rope_swa {
+                Some([ref c, ref s]) if swa => (c, s, self.cfg.rope_n_rot_swa),
+                _ => (&self.rope_cos, &self.rope_sin, self.cfg.rope_n_rot),
+            };
+            // SAFETY: the buffers hold `b` tokens, see `ensure_batch_cap`.
             unsafe {
                 // 1. Attention RMSNorm: buf_x (stride d) -> buf_x_norm (stride d_pad, zero-padded)
                 let ts = std::time::Instant::now();
@@ -1905,79 +2193,105 @@ impl GpuEngine {
                 sync_t(self.queue, &self.api);
                 if prof { t_norm += ts.elapsed().as_secs_f64() * 1000.0; }
 
-                // 2. Q, K, V projections
-                let ts = std::time::Instant::now();
-                self.enqueue_mats(&self.buf_x_norm, b, &[(&layer.wq, &self.buf_q, 0, q_dim), (&layer.wk, &self.buf_k, 0, kv_dim), (&layer.wv, &self.buf_v, 0, kv_dim)]);
-                sync_t(self.queue, &self.api);
-                if prof { t_qkv += ts.elapsed().as_secs_f64() * 1000.0; }
+                'mix: {
+                    let (wq, wk, wv, kv_k, kv_v) = match layer.mixer {
+                        GpuMixer::Attention { ref wq, ref wk, ref wv, ref kv_k, ref kv_v } => (wq, wk, wv, kv_k, kv_v),
+                        GpuMixer::Gdn(ref g) => {
+                            let ts = std::time::Instant::now();
+                            self.enqueue_gdn(g, &layer.wo, b, start_pos == 0);
+                            sync_t(self.queue, &self.api);
+                            if prof { t_gdn += ts.elapsed().as_secs_f64() * 1000.0; }
+                            break 'mix;
+                        }
+                    };
 
-                // 3. Optional QKV Bias + QK-Norm + RoPE + F16 KV-Cache write
-                let ts = std::time::Instant::now();
-                let qn_mem = layer.q_norm.as_ref().map_or(layer.attn_norm.mem, |x| x.mem);
-                let kn_mem = layer.k_norm.as_ref().map_or(layer.attn_norm.mem, |x| x.mem);
-                let qb_mem = layer.q_bias.as_ref().map_or(layer.attn_norm.mem, |x| x.mem);
-                let kb_mem = layer.k_bias.as_ref().map_or(layer.attn_norm.mem, |x| x.mem);
-                let vb_mem = layer.v_bias.as_ref().map_or(layer.attn_norm.mem, |x| x.mem);
-                let has_qn: u32 = u32::from(layer.q_norm.is_some());
-                let has_kn: u32 = u32::from(layer.k_norm.is_some());
-                let has_qb: u32 = u32::from(layer.q_bias.is_some());
-                let has_kb: u32 = u32::from(layer.k_bias.is_some());
-                let has_vb: u32 = u32::from(layer.v_bias.is_some());
-                let kr = self.kernels.qk_rope_kv;
-                set_arg(&self.api, kr, 0, &self.buf_q.mem);
-                set_arg(&self.api, kr, 1, &self.buf_k.mem);
-                set_arg(&self.api, kr, 2, &self.buf_v.mem);
-                set_arg(&self.api, kr, 3, &qn_mem);
-                set_arg(&self.api, kr, 4, &kn_mem);
-                set_arg(&self.api, kr, 5, &qb_mem);
-                set_arg(&self.api, kr, 6, &kb_mem);
-                set_arg(&self.api, kr, 7, &vb_mem);
-                set_arg(&self.api, kr, 8, &self.rope_cos.mem);
-                set_arg(&self.api, kr, 9, &self.rope_sin.mem);
-                set_arg(&self.api, kr, 10, &layer.kv_k.mem);
-                set_arg(&self.api, kr, 11, &layer.kv_v.mem);
-                set_arg(&self.api, kr, 12, &(self.cfg.num_heads as u32));
-                set_arg(&self.api, kr, 13, &(self.cfg.num_kv_heads as u32));
-                set_arg(&self.api, kr, 14, &(hd as u32));
-                set_arg(&self.api, kr, 15, &(start_pos as u32));
-                set_arg(&self.api, kr, 16, &(b as u32));
-                set_arg(&self.api, kr, 17, &eps);
-                set_arg(&self.api, kr, 18, &has_qn);
-                set_arg(&self.api, kr, 19, &has_kn);
-                set_arg(&self.api, kr, 20, &has_qb);
-                set_arg(&self.api, kr, 21, &has_kb);
-                set_arg(&self.api, kr, 22, &has_vb);
-                set_arg(&self.api, kr, 23, &is_norm_rope);
-                let total_heads = self.cfg.num_heads + self.cfg.num_kv_heads;
-                let wg_r = hd.min(256);
-                enqueue_2d(&self.api, self.queue, kr, total_heads * wg_r, b, wg_r, 1);
-                sync_t(self.queue, &self.api);
-                if prof { t_rope += ts.elapsed().as_secs_f64() * 1000.0; }
+                    // 2. Q, K, V projections
+                    let ts = std::time::Instant::now();
+                    let qkv = [(wq, &self.buf_q, 0, q_dim), (wk, &self.buf_k, 0, kv_dim), (wv, &self.buf_v, 0, kv_dim)];
+                    match layer.attn_gate {
+                        Some(ref g) => self.enqueue_mats(&self.buf_x_norm, b, &[qkv[0], qkv[1], qkv[2], (g, &self.buf_gate, 0, q_pad)]),
+                        None => self.enqueue_mats(&self.buf_x_norm, b, &qkv),
+                    }
+                    sync_t(self.queue, &self.api);
+                    if prof { t_qkv += ts.elapsed().as_secs_f64() * 1000.0; }
 
-                // 4. Online Flash GQA Attention (directly over GPU F16 KV-Cache!)
-                let ts = std::time::Instant::now();
-                let many = b > 1 && !self.kernels.attn_batch.is_null();
-                // Small steps have the same bits as one by one, where the matrices have them too.
-                let one = (b == 1 || (b <= FEW && self.kernels.dot.is_some())) && !self.kernels.attn_one.is_null();
-                if one {
-                    let bufs = [&self.buf_q, &layer.kv_k, &layer.kv_v, &self.buf_parts, &self.buf_attn];
-                    enqueue_attn_one(&self.api, self.queue, &self.kernels, bufs, self.cfg.num_heads, kv_dim, hd, start_pos + 1, q_pad, b);
-                } else {
-                    let bufs = [&self.buf_q, &layer.kv_k, &layer.kv_v, &self.buf_attn];
-                    let f = if many { enqueue_attn_batch } else { enqueue_attn_plain };
-                    f(&self.api, self.queue, &self.kernels, bufs, self.cfg.num_heads, kv_dim, hd, start_pos, q_pad, b);
+                    // 3. Optional QKV Bias + QK-Norm + RoPE + F16 KV-Cache write
+                    let ts = std::time::Instant::now();
+                    let qn_mem = layer.q_norm.as_ref().map_or(layer.attn_norm.mem, |x| x.mem);
+                    let kn_mem = layer.k_norm.as_ref().map_or(layer.attn_norm.mem, |x| x.mem);
+                    let qb_mem = layer.q_bias.as_ref().map_or(layer.attn_norm.mem, |x| x.mem);
+                    let kb_mem = layer.k_bias.as_ref().map_or(layer.attn_norm.mem, |x| x.mem);
+                    let vb_mem = layer.v_bias.as_ref().map_or(layer.attn_norm.mem, |x| x.mem);
+                    let has_qn: u32 = u32::from(layer.q_norm.is_some());
+                    let has_kn: u32 = u32::from(layer.k_norm.is_some());
+                    let has_qb: u32 = u32::from(layer.q_bias.is_some());
+                    let has_kb: u32 = u32::from(layer.k_bias.is_some());
+                    let has_vb: u32 = u32::from(layer.v_bias.is_some());
+                    let ak = &self.kernels.attn[layer.attn];
+                    let kr = ak.qk_rope_kv;
+                    set_arg(&self.api, kr, 0, &self.buf_q.mem);
+                    set_arg(&self.api, kr, 1, &self.buf_k.mem);
+                    set_arg(&self.api, kr, 2, &self.buf_v.mem);
+                    set_arg(&self.api, kr, 3, &qn_mem);
+                    set_arg(&self.api, kr, 4, &kn_mem);
+                    set_arg(&self.api, kr, 5, &qb_mem);
+                    set_arg(&self.api, kr, 6, &kb_mem);
+                    set_arg(&self.api, kr, 7, &vb_mem);
+                    set_arg(&self.api, kr, 8, &rope_cos.mem);
+                    set_arg(&self.api, kr, 9, &rope_sin.mem);
+                    set_arg(&self.api, kr, 10, &kv_k.mem);
+                    set_arg(&self.api, kr, 11, &kv_v.mem);
+                    set_arg(&self.api, kr, 12, &(heads as u32));
+                    set_arg(&self.api, kr, 13, &(kv_heads as u32));
+                    set_arg(&self.api, kr, 14, &(hd as u32));
+                    set_arg(&self.api, kr, 15, &(start_pos as u32));
+                    set_arg(&self.api, kr, 16, &(b as u32));
+                    set_arg(&self.api, kr, 17, &eps);
+                    set_arg(&self.api, kr, 18, &has_qn);
+                    set_arg(&self.api, kr, 19, &has_kn);
+                    set_arg(&self.api, kr, 20, &has_qb);
+                    set_arg(&self.api, kr, 21, &has_kb);
+                    set_arg(&self.api, kr, 22, &has_vb);
+                    set_arg(&self.api, kr, 23, &is_norm_rope);
+                    set_arg(&self.api, kr, 24, &(n_rot as u32));
+                    set_arg(&self.api, kr, 25, &self.cfg.attn_temp_scale);
+                    set_arg(&self.api, kr, 26, &(self.cfg.attn_temp_floor as u32));
+                    set_arg(&self.api, kr, 27, &u32::from(self.cfg.v_norm));
+                    let total_heads = heads + kv_heads;
+                    let wg_r = hd.min(256);
+                    enqueue_2d(&self.api, self.queue, kr, total_heads * wg_r, b, wg_r, 1);
+                    sync_t(self.queue, &self.api);
+                    if prof { t_rope += ts.elapsed().as_secs_f64() * 1000.0; }
+
+                    // 4. Online Flash GQA Attention (directly over GPU F16 KV-Cache!)
+                    let ts = std::time::Instant::now();
+                    let many = b > 1 && !ak.attn_batch.is_null();
+                    // Small steps have the same bits as one by one, where the matrices have them too. The other kernels take
+                    // no head over 256.
+                    let one = (b == 1 || hd > 256 || (b <= FEW && self.kernels.dot.is_some())) && !ak.attn_one.is_null();
+                    if one {
+                        let bufs = [&self.buf_q, kv_k, kv_v, &self.buf_parts, &self.buf_attn];
+                        enqueue_attn_one(&self.api, self.queue, ak, bufs, &shape, start_pos + 1, b);
+                    } else {
+                        let bufs = [&self.buf_q, kv_k, kv_v, &self.buf_attn];
+                        let f = if many { enqueue_attn_batch } else { enqueue_attn_plain };
+                        f(&self.api, self.queue, ak, bufs, &shape, start_pos, b);
+                    }
+                    if layer.attn_gate.is_some() {
+                        self.enqueue_act(&self.buf_attn, &self.buf_gate, q_dim, q_pad, b, 2);
+                    }
+                    sync_t(self.queue, &self.api);
+                    if prof { t_attn += ts.elapsed().as_secs_f64() * 1000.0; }
+
+                    // 5. Optional BitNet `attn_sub_norm` in-place + W_o fused with residual add onto `buf_x`!
+                    let ts = std::time::Instant::now();
+                    if let Some(ref asn) = layer.attn_sub_norm {
+                        self.enqueue_rmsnorm(&self.buf_attn, asn, &self.buf_attn, q_dim, q_pad, q_pad, eps, b, wg_norm);
+                    }
+                    self.enqueue_result(&self.buf_attn, b, &layer.wo, layer.post_attn_norm.as_ref(), 1.0);
+                    sync_t(self.queue, &self.api);
+                    if prof { t_wo += ts.elapsed().as_secs_f64() * 1000.0; }
                 }
-                sync_t(self.queue, &self.api);
-                if prof { t_attn += ts.elapsed().as_secs_f64() * 1000.0; }
-
-                // 5. Optional BitNet `attn_sub_norm` in-place + W_o fused with residual add onto `buf_x`!
-                let ts = std::time::Instant::now();
-                if let Some(ref asn) = layer.attn_sub_norm {
-                    self.enqueue_rmsnorm(&self.buf_attn, asn, &self.buf_attn, q_dim, q_pad, q_pad, eps, b, wg_norm);
-                }
-                self.enqueue_mats(&self.buf_attn, b, &[(&layer.wo, &self.buf_x, 1, d)]);
-                sync_t(self.queue, &self.api);
-                if prof { t_wo += ts.elapsed().as_secs_f64() * 1000.0; }
 
                 // 6. FFN RMSNorm: buf_x -> buf_x_norm (padded stride d_pad)
                 let ts = std::time::Instant::now();
@@ -1988,7 +2302,7 @@ impl GpuEngine {
                 let [w_gate, w_up, w_down] = match layer.ffn {
                     Some(GpuFfn::Dense(ref m)) => m,
                     Some(GpuFfn::Experts(ref e)) => {
-                        self.enqueue_experts(e, b, prof.then_some(&mut t_moe));
+                        self.enqueue_experts(layer, e, b, prof.then_some(&mut t_moe));
                         if b >= 16 {
                             self.mark_layer();
                         }
@@ -1996,7 +2310,7 @@ impl GpuEngine {
                     }
                     Some(GpuFfn::Host(ref moe)) => {
                         let ts = std::time::Instant::now();
-                        if !self.run_host_experts(moe, b, pool) {
+                        if !self.run_host_experts(layer, moe, b, pool) {
                             return;
                         }
                         t_host += ts.elapsed().as_secs_f64() * 1000.0;
@@ -2012,16 +2326,7 @@ impl GpuEngine {
                 if prof { t_gu += ts.elapsed().as_secs_f64() * 1000.0; }
 
                 let ts = std::time::Instant::now();
-                let km = self.kernels.act_mul;
-                let total_m = b * m_pad;
-                set_arg(&self.api, km, 0, &self.buf_gate.mem);
-                set_arg(&self.api, km, 1, &self.buf_up.mem);
-                set_arg(&self.api, km, 2, &(m as u32));
-                set_arg(&self.api, km, 3, &(m_pad as u32));
-                set_arg(&self.api, km, 4, &(total_m as u32));
-                set_arg(&self.api, km, 5, &is_relu2);
-                let wg_m = 128usize;
-                enqueue_1d(&self.api, self.queue, km, ((total_m + wg_m - 1) / wg_m) * wg_m, wg_m);
+                self.enqueue_act(&self.buf_gate, &self.buf_up, m, m_pad, b, act);
                 sync_t(self.queue, &self.api);
                 if prof { t_act += ts.elapsed().as_secs_f64() * 1000.0; }
 
@@ -2030,7 +2335,7 @@ impl GpuEngine {
                 if let Some(ref fsn) = layer.ffn_sub_norm {
                     self.enqueue_rmsnorm(&self.buf_gate, fsn, &self.buf_gate, m, m_pad, m_pad, eps, b, wg_norm);
                 }
-                self.enqueue_mats(&self.buf_gate, b, &[(w_down, &self.buf_x, 1, d)]);
+                self.enqueue_result(&self.buf_gate, b, w_down, layer.post_ffn_norm.as_ref(), layer.gain);
                 sync_t(self.queue, &self.api);
                 if prof { t_dn += ts.elapsed().as_secs_f64() * 1000.0; }
             }
@@ -2039,17 +2344,19 @@ impl GpuEngine {
             }
         }
         if prof {
-            let tot = t_norm + t_qkv + t_rope + t_attn + t_wo + t_gu + t_act + t_dn + t_moe.iter().sum::<f64>() + t_host;
-            eprintln!("[GPU PROF] b={b} layers={}: total={tot:.2}ms | norm={t_norm:.2} qkv={t_qkv:.2} rope={t_rope:.2} attn={t_attn:.2} wo={t_wo:.2} gate_up={t_gu:.2} act={t_act:.2} down={t_dn:.2} | route={:.2} gate_up={:.2} down={:.2} sum={:.2} processor={t_host:.2}", self.layers.len(), t_moe[0], t_moe[1], t_moe[2], t_moe[3]);
+            let tot = t_norm + t_qkv + t_rope + t_attn + t_wo + t_gu + t_act + t_dn + t_moe.iter().sum::<f64>() + t_host + t_gdn;
+            eprintln!("[GPU PROF] b={b} layers={}: total={tot:.2}ms | norm={t_norm:.2} qkv={t_qkv:.2} rope={t_rope:.2} attn={t_attn:.2} gdn={t_gdn:.2} wo={t_wo:.2} gate_up={t_gu:.2} act={t_act:.2} down={t_dn:.2} | route={:.2} gate_up={:.2} down={:.2} sum={:.2} processor={t_host:.2}", self.layers.len(), t_moe[0], t_moe[1], t_moe[2], t_moe[3]);
         }
     }
 
     /// The experts of one layer: input `buf_x_norm`, the result is added to `buf_x`.
-    unsafe fn enqueue_experts(&self, e: &GpuExperts, b: usize, mut times: Option<&mut [f64; 4]>) {
+    unsafe fn enqueue_experts(&self, layer: &GpuLayer, e: &GpuExperts, b: usize, mut times: Option<&mut [f64; 4]>) {
         let api = &self.api;
         let (Some((p, bufs)), Some(k)) = (&self.moe, &self.kernels.moe) else { unreachable!("experts without their kernels") };
         let (d, ne, nu) = (self.cfg.hidden_size, p.n_expert, p.n_used);
         let (slots, ff_pad) = (b * nu, p.n_ff.next_multiple_of(256));
+        let (d_pad, eps, wg) = (d.next_multiple_of(256), self.cfg.rms_eps, 128usize.min(self.device.max_wg_size));
+        let gemma4 = e.gemma4.as_ref().zip(bufs.both.as_ref());
         let whole = |m: &GpuMatrix, size: usize| self.kernels.dot.as_ref().map(|d| (d, d.expert[m.kind.index()][size])).filter(|k| !k.1.is_null());
         // A few tokens rarely share an expert: each takes its own, with the same bits as alone.
         let alone = b == 1 || (b <= FEW && e.mats.iter().all(|m| whole(m, 0).is_some()));
@@ -2063,6 +2370,31 @@ impl GpuEngine {
                 start = Instant::now();
             }
         };
+        if let Some(([gate, up, down], score)) = &e.shared {
+            let (n, stride) = (gate.rows, gate.rows.next_multiple_of(256));
+            self.enqueue_mats(&self.buf_x_norm, b, &[(gate, &self.buf_gate, 0, stride), (up, &self.buf_up, 0, stride)]);
+            self.enqueue_act(&self.buf_gate, &self.buf_up, n, stride, b, self.act_kind());
+            if let Some(score) = score {
+                for (i, m) in [&self.buf_gate, &self.buf_x_norm, score].into_iter().enumerate() {
+                    set_arg(api, k.scale, i as u32, &m.mem);
+                }
+                for (i, v) in [d, d_pad, n, stride].into_iter().enumerate() {
+                    set_arg(api, k.scale, 3 + i as u32, &(v as u32));
+                }
+                enqueue_2d(api, self.queue, k.scale, 32, b, 32, 1);
+            }
+            match gemma4 {
+                Some((g, both)) => {
+                    self.enqueue_mats(&self.buf_gate, b, &[(down, both, 0, d)]);
+                    self.enqueue_rmsnorm(both, &g.shared_post, both, d, d, d, eps, b, wg);
+                }
+                None => self.enqueue_result(&self.buf_gate, b, down, None, 1.0),
+            }
+        }
+        // Gemma 4 has a norm for the router and one for the experts, both of the same hidden state.
+        if let Some((g, _)) = gemma4 {
+            self.enqueue_rmsnorm(&self.buf_x, &g.router_norm, &self.buf_x_norm, d, d, d_pad, eps, b, wg);
+        }
         let bpr = d.div_ceil(256);
         let r = if b <= FEW { k.route_one } else { k.route_many };
         set_arg(api, r, 0, &e.router.mem);
@@ -2085,6 +2417,8 @@ impl GpuEngine {
             set_arg(api, k.select, 6 + i as u32, &(v as u32));
         }
         set_arg(api, k.select, 11, &p.scale);
+        set_arg(api, k.select, 12, &gemma4.map_or(bufs.weights.mem, |(g, _)| g.expert_scale.mem));
+        set_arg(api, k.select, 13, &u32::from(gemma4.is_some()));
         enqueue_1d(api, self.queue, k.select, b * 64, 64);
         if !alone {
             for (i, m) in [&bufs.chosen, &bufs.token_of, &bufs.slot_of, &bufs.tasks].into_iter().enumerate() {
@@ -2095,6 +2429,9 @@ impl GpuEngine {
             }
             let _ = (api.clSetKernelArg)(k.group, 8, slots, ptr::null());
             enqueue_1d(api, self.queue, k.group, 128, 128);
+        }
+        if let Some((g, _)) = gemma4 {
+            self.enqueue_rmsnorm(&self.buf_x, &g.expert_norm, &self.buf_x_norm, d, d, d_pad, eps, b, wg);
         }
         lap(0);
 
@@ -2115,31 +2452,74 @@ impl GpuEngine {
         let km = self.kernels.act_mul;
         set_arg(api, km, 0, &self.buf_gate.mem);
         set_arg(api, km, 1, &self.buf_up.mem);
-        for (i, v) in [p.n_ff, ff_pad, slots * ff_pad, 0].into_iter().enumerate() {
+        for (i, v) in [p.n_ff, ff_pad, slots * ff_pad, self.act_kind() as usize].into_iter().enumerate() {
             set_arg(api, km, 2 + i as u32, &(v as u32));
         }
         enqueue_1d(api, self.queue, km, slots * ff_pad, 128);
         lap(1);
         run(&self.buf_gate, slots, &bufs.same, &[(down, &bufs.y, d)]);
         lap(2);
-        for (i, m) in [&bufs.y, &bufs.weights, &bufs.slot_of, &self.buf_x].into_iter().enumerate() {
+        let to = if gemma4.is_some() { &self.buf_x_norm } else { &self.buf_x };
+        for (i, m) in [&bufs.y, &bufs.weights, &bufs.slot_of, to].into_iter().enumerate() {
             set_arg(api, k.sum, i as u32, &m.mem);
         }
         set_arg(api, k.sum, 4, &(d as u32));
         set_arg(api, k.sum, 5, &(nu as u32));
+        set_arg(api, k.sum, 6, &u32::from(gemma4.is_none()));
         enqueue_2d(api, self.queue, k.sum, d.next_multiple_of(64), b, 64, 1);
+        if let (Some((g, both)), Some(norm)) = (gemma4, &layer.post_ffn_norm) {
+            self.enqueue_add_norm(&self.buf_x_norm, &g.routed_post, both, 1.0, b);
+            self.enqueue_add_norm(both, norm, &self.buf_x, layer.gain, b);
+        }
         lap(3);
     }
 
-    /// The same by the processor. `false`: the card has stopped.
-    fn run_host_experts(&self, moe: &MoeFfn, b: usize, pool: &SubCorePool) -> bool {
-        let (Some((_, bufs)), Some(k)) = (&self.moe, &self.kernels.moe) else { unreachable!("experts without their kernels") };
+    /// Steps 1 to 5 of `gdn.rs` for `b` tokens: input `buf_x_norm`, the result is added to `buf_x`.
+    unsafe fn enqueue_gdn(&self, g: &GpuGdn, w_out: &GpuMatrix, b: usize, fresh: bool) {
+        let api = &self.api;
+        let Some((dims, k, bufs)) = &self.gdn else { unreachable!("a Gated DeltaNet layer without its kernels") };
+        let (d, cd, vd, nv, hist) = (dims.d, dims.conv_dim(), dims.value_dim(), dims.n_v, dims.conv_k - 1);
+        let [qkv, z, alpha, beta] = &bufs.parts;
+        let [w_qkv, w_z, w_alpha, w_beta] = &g.mats;
+        self.enqueue_mats(&self.buf_x_norm, b, &[(w_qkv, qkv, 0, cd), (w_z, z, 0, vd), (w_alpha, alpha, 0, nv), (w_beta, beta, 0, nv)]);
+        let fresh = usize::from(fresh);
+        let args = |k: ClKernel, mems: &[&GpuBuf], nums: &[usize]| {
+            mems.iter().enumerate().for_each(|(i, m)| set_arg(api, k, i as u32, &m.mem));
+            nums.iter().enumerate().for_each(|(i, &n)| set_arg(api, k, (mems.len() + i) as u32, &(n as u32)));
+            (mems.len() + nums.len()) as u32
+        };
+        let eps = &self.cfg.rms_eps;
+        let at = args(k.conv, &[qkv, &g.state, &g.conv_w, &bufs.conv], &[d, cd, hist, 2 * dims.n_k, fresh]);
+        set_arg(api, k.conv, at, eps);
+        enqueue_2d(api, self.queue, k.conv, cd / d * 32, b, 32, 1);
+        if hist > 0 {
+            args(k.keep, &[qkv, &g.state], &[cd, hist, b, fresh]);
+            enqueue_1d(api, self.queue, k.keep, cd, 4);
+        }
+        let mems = [&bufs.conv, alpha, beta, &g.dt_bias, &g.a, &g.state, &bufs.o];
+        let at = args(k.delta, &mems, &[d, dims.n_k, nv, b, dims.conv_state_len(), fresh]);
+        let _ = (api.clSetKernelArg)(k.delta, at, k.rows * d * 4, ptr::null());
+        enqueue_1d(api, self.queue, k.delta, nv * d, k.rows);
+        let at = args(k.out, &[&bufs.o, z, &g.norm], &[d, vd]);
+        set_arg(api, k.out, at, eps);
+        enqueue_2d(api, self.queue, k.out, nv * 32, b, 32, 1);
+        self.enqueue_result(&bufs.o, b, w_out, None, 1.0);
+    }
+
+    /// The experts of one layer by the processor. `false`: the card has stopped.
+    fn run_host_experts(&self, layer: &GpuLayer, moe: &MoeFfn, b: usize, pool: &SubCorePool) -> bool {
+        let (Some((p, bufs)), Some(k)) = (&self.moe, &self.kernels.moe) else { unreachable!("experts without their kernels") };
         let d = self.cfg.hidden_size;
         let d_pad = d.next_multiple_of(256);
         let mut guard = self.host_scratch.borrow_mut();
-        let (scratch, out) = &mut *guard;
+        let (scratch, out, x) = &mut *guard;
         scratch.ensure_input(b, d_pad);
         if !self.read([(self.buf_x_norm.mem, 0)], [&mut scratch.xn[..b * d_pad]]) {
+            return false;
+        }
+        // Only Gemma 4 needs the hidden states before the norm too.
+        x.resize(if p.gemma4 { b * d } else { 0 }, 0.0);
+        if p.gemma4 && !self.read([(self.buf_x.mem, 0)], [&mut x[..]]) {
             return false;
         }
         if d != d_pad {
@@ -2148,11 +2528,15 @@ impl GpuEngine {
         if out.len() < b * d {
             out.resize(b * d, 0.0);
         }
-        // SAFETY: `out` holds `b` rows of `d`. Only Gemma 4 reads the hidden states before the norm, and it does not run here.
-        unsafe { moe.forward(b, &[], scratch, out.as_mut_ptr(), d, pool) };
+        // SAFETY: `out` holds `b` rows of `d`.
+        unsafe { moe.forward(b, x, scratch, out.as_mut_ptr(), d, pool) };
         self.write(bufs.y.mem, &out[..b * d]);
         // SAFETY: both buffers hold `b * d` numbers.
         unsafe {
+            if let Some(ref norm) = layer.post_ffn_norm {
+                self.enqueue_add_norm(&bufs.y, norm, &self.buf_x, layer.gain, b);
+                return true;
+            }
             set_arg(&self.api, k.add, 0, &bufs.y.mem);
             set_arg(&self.api, k.add, 1, &self.buf_x.mem);
             enqueue_1d(&self.api, self.queue, k.add, b * d, 32);
@@ -2184,6 +2568,47 @@ impl GpuEngine {
         set_arg(&self.api, k, 6, &zero);
         set_arg(&self.api, k, 7, &(in_stride as u32));
         set_arg(&self.api, k, 8, &(out_stride as u32));
+        set_arg(&self.api, k, 9, &0u32);
+        enqueue_2d(&self.api, self.queue, k, wg, b, wg, 1);
+    }
+
+    /// The activation of the feed-forward half, for `enqueue_act`.
+    fn act_kind(&self) -> u32 {
+        if self.cfg.is_relu2 { 1 } else if self.cfg.gelu { 3 } else { 0 }
+    }
+
+    /// `x *= act(..)` for `b` rows of `n` values. `kind`: 0 SiLU, 1 ReLU^2 and 3 GELU of `x`, times `by`; 2 `x` times the sigmoid of `by`.
+    unsafe fn enqueue_act(&self, x: &GpuBuf, by: &GpuBuf, n: usize, stride: usize, b: usize, kind: u32) {
+        let k = self.kernels.act_mul;
+        set_arg(&self.api, k, 0, &x.mem);
+        set_arg(&self.api, k, 1, &by.mem);
+        for (i, v) in [n as u32, stride as u32, (b * stride) as u32, kind].into_iter().enumerate() {
+            set_arg(&self.api, k, 2 + i as u32, &v);
+        }
+        enqueue_1d(&self.api, self.queue, k, (b * stride).next_multiple_of(128), 128);
+    }
+
+    /// The last matrix of attention or of the feed-forward half: `buf_x += mat * x`, or the norm of the product when there is one,
+    /// and then `buf_x *= gain`.
+    unsafe fn enqueue_result(&self, x: &GpuBuf, b: usize, mat: &GpuMatrix, norm: Option<&GpuBuf>, gain: f32) {
+        let d = self.cfg.hidden_size;
+        let Some(norm) = norm else { return self.enqueue_mats(x, b, &[(mat, &self.buf_x, 1, d)]) };
+        self.enqueue_mats(x, b, &[(mat, &self.buf_x_norm, 0, d)]);
+        self.enqueue_add_norm(&self.buf_x_norm, norm, &self.buf_x, gain, b);
+    }
+
+    /// `to = (to + norm(x)) * gain` for `b` rows of the hidden size.
+    unsafe fn enqueue_add_norm(&self, x: &GpuBuf, norm: &GpuBuf, to: &GpuBuf, gain: f32, b: usize) {
+        let (d, k) = (self.cfg.hidden_size, self.kernels.rmsnorm);
+        for (i, m) in [x, norm, to].into_iter().enumerate() {
+            set_arg(&self.api, k, i as u32, &m.mem);
+        }
+        set_arg(&self.api, k, 4, &self.cfg.post_norm_eps);
+        set_arg(&self.api, k, 10, &gain);
+        for (i, v) in [(3, d), (5, 0), (6, 0), (7, d), (8, d), (9, 1)] {
+            set_arg(&self.api, k, i, &(v as u32));
+        }
+        let wg = 128usize.min(self.device.max_wg_size);
         enqueue_2d(&self.api, self.queue, k, wg, b, wg, 1);
     }
 
@@ -2361,32 +2786,47 @@ unsafe fn enqueue_matmul(
     }
 }
 
-/// Attention of one token over `end` keys; `bufs`: queries, keys, values, the parts, the result.
-#[allow(clippy::too_many_arguments)]
+/// A window that takes in every key.
+const NO_WINDOW: usize = i32::MAX as usize;
+
+/// What the three kinds of attention need to know of a layer.
+struct AttnShape {
+    heads: usize,
+    /// Head size, and that times the heads of the past.
+    hd: usize,
+    kv_dim: usize,
+    /// Factor on the scores.
+    scale: f32,
+    /// A token sees itself and the keys before it, so many in all.
+    window: usize,
+    out_stride: usize,
+}
+
+/// Attention of one token over the past of `end` keys; `bufs`: queries, keys, values, the parts, the result.
 unsafe fn enqueue_attn_one(
     api: &OpenClApi,
     queue: ClCommandQueue,
-    kernels: &GpuKernels,
+    kernels: &AttnKernels,
     bufs: [&GpuBuf; 5],
-    heads: usize,
-    kv_dim: usize,
-    hd: usize,
+    shape: &AttnShape,
     end: usize,
-    out_stride: usize,
     b: usize,
 ) {
+    let &AttnShape { heads, hd, kv_dim, scale, window, out_stride } = shape;
     let (k, j) = (kernels.attn_one, kernels.attn_join);
     for (i, b) in bufs[..4].iter().enumerate() {
         set_arg(api, k, i as u32, &b.mem);
     }
-    set_arg(api, k, 8, &(1.0f32 / (hd as f32).sqrt()));
+    set_arg(api, k, 8, &scale);
+    set_arg(api, k, 10, &(window as u32));
     set_arg(api, j, 0, &bufs[3].mem);
     set_arg(api, j, 1, &bufs[4].mem);
     let mut first = 0;
     while first < b {
         // Tokens whose past is cut the same way go together.
-        let (keys, segs) = attn_stretch(end + first);
-        let toks = (first..b).take_while(|t| attn_stretch(end + t) == (keys, segs)).count();
+        let (keys, segs) = attn_stretch((end + first).min(window));
+        let room = bufs[3].bytes / (segs * (heads * hd + 2 * heads) * 4);
+        let toks = (first..b).take_while(|t| attn_stretch((end + t).min(window)) == (keys, segs)).count().min(room);
         for (i, v) in [heads, kv_dim, end + first, keys].into_iter().enumerate() {
             set_arg(api, k, 4 + i as u32, &(v as u32));
         }
@@ -2401,53 +2841,47 @@ unsafe fn enqueue_attn_one(
 }
 
 /// Attention of `b` tokens; `bufs`: queries, keys, values, the result.
-#[allow(clippy::too_many_arguments)]
 unsafe fn enqueue_attn_batch(
     api: &OpenClApi,
     queue: ClCommandQueue,
-    kernels: &GpuKernels,
+    kernels: &AttnKernels,
     bufs: [&GpuBuf; 4],
-    heads: usize,
-    kv_dim: usize,
-    hd: usize,
+    shape: &AttnShape,
     start_pos: usize,
-    out_stride: usize,
     b: usize,
 ) {
+    let &AttnShape { heads, hd, kv_dim, scale, window, out_stride } = shape;
     let (k, nq) = (kernels.attn_batch, kernels.attn_nq);
     let kv_heads = kv_dim / hd;
     for (i, m) in bufs.iter().enumerate() {
         set_arg(api, k, i as u32, &m.mem);
     }
-    for (i, v) in [(4, heads), (5, kv_dim), (6, start_pos), (8, out_stride), (9, b)] {
+    for (i, v) in [(4, heads), (5, kv_dim), (6, start_pos), (8, out_stride), (9, b), (10, window)] {
         set_arg(api, k, i, &(v as u32));
     }
-    set_arg(api, k, 7, &(1.0f32 / (hd as f32).sqrt()));
+    set_arg(api, k, 7, &scale);
     enqueue_2d(api, queue, k, kv_heads * 2 * nq, b.div_ceil(nq / (heads / kv_heads)), 2 * nq, 1);
 }
 
 /// The same with the simple kernel, for head sizes that the others do not take.
-#[allow(clippy::too_many_arguments)]
 unsafe fn enqueue_attn_plain(
     api: &OpenClApi,
     queue: ClCommandQueue,
-    kernels: &GpuKernels,
+    kernels: &AttnKernels,
     bufs: [&GpuBuf; 4],
-    heads: usize,
-    kv_dim: usize,
-    hd: usize,
+    shape: &AttnShape,
     start_pos: usize,
-    out_stride: usize,
     b: usize,
 ) {
+    let &AttnShape { heads, hd, kv_dim, scale, window, out_stride } = shape;
     let k = kernels.gqa_attn;
     for (i, m) in bufs.iter().enumerate() {
         set_arg(api, k, i as u32, &m.mem);
     }
-    for (i, v) in [(4, heads), (5, kv_dim), (6, hd), (7, heads * hd / kv_dim), (8, start_pos), (10, out_stride)] {
+    for (i, v) in [(4, heads), (5, kv_dim), (6, hd), (7, heads * hd / kv_dim), (8, start_pos), (10, out_stride), (11, window)] {
         set_arg(api, k, i, &(v as u32));
     }
-    set_arg(api, k, 9, &(1.0f32 / (hd as f32).sqrt()));
+    set_arg(api, k, 9, &scale);
     enqueue_2d(api, queue, k, heads * hd.min(256), b, hd.min(256), 1);
 }
 
@@ -2719,8 +3153,24 @@ fn tiles_for_gpu(mat: &TiledMatrix) -> Result<(GpuMatKind, usize, Cow<'_, [u8]>)
         TiledMatrix::IQ2S { data, .. } => (GpuMatKind::IQ2S, 328, changed_tiles(data, Tile4x256IQ2S::for_gpu).into()),
         TiledMatrix::IQ3XXS { data, .. } => (GpuMatKind::IQ3XXS, 424, changed_tiles(data, Tile4x256IQ3XXS::for_gpu).into()),
         TiledMatrix::IQ3S { data, .. } => (GpuMatKind::IQ3S, 456, changed_tiles(data, Tile4x256IQ3S::for_gpu).into()),
-        TiledMatrix::Q8_0 { .. } => return Err("Q8_0 tiles are not supported on GPU yet".to_string()),
-        _ => return Err("Q5_1/IQ4_NL/IQ1 and unpacked IQ2/IQ3 tiles are not supported on GPU yet".to_string()),
+        TiledMatrix::Q8_0 { data, .. } => {
+            (GpuMatKind::Q8_0, std::mem::size_of::<Tile4x256Q8_0>(), changed_tiles(data, Tile4x256Q8_0::for_gpu).into())
+        }
+        TiledMatrix::Q5_1 { data, offsets, .. } => {
+            // The minimums, which the processor keeps apart and with 16 scales added, come after the scales.
+            let mut out = Vec::with_capacity(data.len() + 64 * offsets.len());
+            for (t, off) in tiles_from_bytes::<Tile4x256Q5_0>(data).iter().zip(offsets.iter()) {
+                let half = |v: u16| v.to_le_bytes();
+                out.extend(t.d_f16.iter().flatten().flat_map(|&d| half(d)));
+                for (off, d) in off.iter().zip(&t.d_f16) {
+                    out.extend(off.iter().zip(d).flat_map(|(&o, &d)| half(crate::gguf::f32_to_f16(o - 16.0 * crate::gguf::f16_to_f32(d)))));
+                }
+                out.extend(t.qs.iter().flatten().flatten().chain(t.qh.iter().flatten()));
+            }
+            (GpuMatKind::Q5_1, std::mem::size_of::<Tile4x256Q5_0>() + 64, out.into())
+        }
+        TiledMatrix::IQ4NL { data, .. } => (GpuMatKind::IQ4NL, std::mem::size_of::<Tile4x256IQ4NL>(), data.as_slice().into()),
+        _ => return Err("IQ1 and unpacked IQ2/IQ3 tiles are not supported on GPU yet".to_string()),
     })
 }
 
@@ -2798,12 +3248,73 @@ unsafe fn dot_kernels(api: &OpenClApi, ctx: ClContext, dev: ClDeviceId, moe: boo
     Some(kernels)
 }
 
+/// `d`: size of a head.
+unsafe fn gdn_kernels(api: &OpenClApi, ctx: ClContext, dev: ClDeviceId, d: usize) -> Result<GdnKernels, String> {
+    let mut local = 0u64;
+    let _ = (api.clGetDeviceInfo)(dev, CL_DEVICE_LOCAL_MEM_SIZE, 8, &mut local as *mut u64 as *mut c_void, ptr::null_mut());
+    let rows = [64, 32, 16, 8, 4].into_iter().find(|r| d % r == 0 && (r * d * 4) as u64 <= local).ok_or("the card has too little local memory")?;
+    let program = build_program(api, ctx, dev, GDN_SRC, "-cl-fast-relaxed-math")?;
+    let make = |name: &str| {
+        let mut err: ClInt = 0;
+        let cname = CString::new(name).unwrap();
+        let k = (api.clCreateKernel)(program, cname.as_ptr(), &mut err);
+        if err == CL_SUCCESS && !k.is_null() { Ok(k) } else { Err(format!("clCreateKernel({name}) failed: {err}")) }
+    };
+    Ok(GdnKernels { program, conv: make("gdn_conv")?, keep: make("gdn_keep")?, delta: make("gdn_delta")?, out: make("gdn_out")?, rows })
+}
+
+unsafe fn attn_kernels(api: &OpenClApi, ctx: ClContext, dev: ClDeviceId, shape: HeadShape, windows: bool) -> Result<AttnKernels, String> {
+    let (head_dim, gqa, kv8) = shape;
+    let (mut local_mem, mut group) = (0u64, 0usize);
+    let _ = (api.clGetDeviceInfo)(dev, CL_DEVICE_LOCAL_MEM_SIZE, 8, &mut local_mem as *mut u64 as *mut c_void, ptr::null_mut());
+    let _ = (api.clGetDeviceInfo)(dev, CL_DEVICE_MAX_WORK_GROUP_SIZE, std::mem::size_of::<usize>(), &mut group as *mut usize as *mut c_void, ptr::null_mut());
+    let attn_nq = attn_group_queries(head_dim, gqa, local_mem as usize);
+    // Keys that a group of `attn_one` takes at a time.
+    let local = |keys: usize| (keys * gqa * (head_dim + 4) + 8 * head_dim + 8) as u64;
+    let keys = [32, 16, 8, 4, 2].into_iter().skip(usize::from(gqa > 4)).find(|&k| local(k) <= local_mem);
+    let keys = keys.filter(|_| head_dim > 0 && head_dim % 32 == 0 && head_dim / 2 <= group);
+    if head_dim > 256 && keys.is_none() {
+        return Err(format!("the card has too little local memory for heads of {head_dim}"));
+    }
+    let mut src = format!("{KV_HELPERS}{ATTN_SRC}");
+    if keys.is_some() {
+        src.push_str(ATTN_ONE_SRC);
+    }
+    if attn_nq > 0 {
+        src.push_str(ATTN_BATCH_SRC);
+    }
+    let opts = format!(
+        "-cl-fast-relaxed-math -DHD={head_dim} -DNQ={attn_nq} -DGQ={gqa} -DKR={} -DKV8={} -DKV_SC={}u -DSWA={}",
+        keys.unwrap_or(0),
+        u8::from(kv8.is_some()),
+        kv8.unwrap_or(0),
+        u8::from(windows)
+    );
+    let program = build_program(api, ctx, dev, &src, &opts)?;
+    let make = |name: &str, there: bool| {
+        if !there {
+            return Ok(ptr::null_mut());
+        }
+        let (mut err, cname) = (0, CString::new(name).unwrap());
+        let k = (api.clCreateKernel)(program, cname.as_ptr(), &mut err);
+        if err == CL_SUCCESS && !k.is_null() { Ok(k) } else { Err(format!("clCreateKernel({name}) failed: {err}")) }
+    };
+    Ok(AttnKernels {
+        program,
+        qk_rope_kv: make("qk_norm_rope_kv_store", true)?,
+        gqa_attn: make("gqa_attention", true)?,
+        attn_batch: make("attn_batch", attn_nq > 0)?,
+        attn_one: make("attn_one", keys.is_some())?,
+        attn_join: make("attn_join", keys.is_some())?,
+        attn_nq,
+    })
+}
+
 unsafe fn init_opencl_context(
     api: &OpenClApi,
     dev: ClDeviceId,
-    head_dim: usize,
-    gqa: usize,
-    kv8: Option<usize>,
+    shapes: &[HeadShape],
+    windows: bool,
     moe: bool,
     used: &[bool; N_KINDS],
 ) -> Result<(ClContext, ClCommandQueue, ClProgram, GpuKernels), String> {
@@ -2818,15 +3329,9 @@ unsafe fn init_opencl_context(
         return Err(format!("clCreateCommandQueue failed: {err}"));
     }
 
-    let mut local_mem = 0u64;
-    let _ = (api.clGetDeviceInfo)(dev, CL_DEVICE_LOCAL_MEM_SIZE, 8, &mut local_mem as *mut u64 as *mut c_void, ptr::null_mut());
-    let attn_nq = attn_group_queries(head_dim, gqa, local_mem as usize);
-    let keys = if gqa > 4 { 16 } else { 32 };
-    let one_local = keys * gqa * (head_dim + 4) + 8 * head_dim + 8;
-    let one = head_dim > 0 && head_dim % 32 == 0 && head_dim <= 256 && one_local as u64 <= local_mem;
-    let src = kernel_source(attn_nq > 0, one, moe, used);
-    let opts = format!("-cl-fast-relaxed-math -DHD={head_dim} -DNQ={attn_nq} -DGQ={gqa} -DKV8={} -DKV_SC={}u", u8::from(kv8.is_some()), kv8.unwrap_or(0));
-    let program = match build_program(api, ctx, dev, &src, &opts) {
+    let built = build_program(api, ctx, dev, &kernel_source(moe, used), "-cl-fast-relaxed-math")
+        .and_then(|p| Ok((p, shapes.iter().map(|s| attn_kernels(api, ctx, dev, *s, windows)).collect::<Result<Vec<_>, _>>()?)));
+    let (program, attn) = match built {
         Ok(p) => p,
         Err(e) => {
             let _ = (api.clReleaseCommandQueue)(queue);
@@ -2863,6 +3368,7 @@ unsafe fn init_opencl_context(
             group: make_k("moe_group")?,
             sum: make_k("moe_sum")?,
             add: make_k("add_into")?,
+            scale: make_k("scale_by_score")?,
             gemm,
         })
     } else {
@@ -2874,18 +3380,15 @@ unsafe fn init_opencl_context(
         rmsnorm: make_k("rmsnorm_batch")?,
         gemv,
         gemm,
-        qk_rope_kv: make_k("qk_norm_rope_kv_store")?,
-        gqa_attn: make_k("gqa_attention")?,
-        attn_batch: if attn_nq > 0 { make_k("attn_batch")? } else { ptr::null_mut() },
-        attn_one: if one { make_k("attn_one")? } else { ptr::null_mut() },
-        attn_join: if one { make_k("attn_join")? } else { ptr::null_mut() },
-        attn_nq,
+        attn,
         act_mul: make_k("act_mul_batch")?,
         embed_q8: make_k("embed_lookup_q8_0")?,
         embed_q6: make_k("embed_lookup_q6")?,
         logits_q8: make_k("logits_q8_0")?,
         argmax: make_k("argmax")?,
     };
+    // Only `enqueue_add_norm` reads it, and sets it.
+    set_arg(api, kernels.rmsnorm, 10, &1.0f32);
 
     Ok((ctx, queue, program, kernels))
 }
@@ -2965,6 +3468,13 @@ const GPU_FORMATS: [(&str, &str, &str); N_KINDS] = [
     uint n = t[296u + (s >> 1) * 32u + r * 8u + (s & 1u) * 4u + (w >> 1)] >> (4u * (w & 1u));
     float d = vload_half(r, (const __global half*)t) * 1.0f * (float)t[8u + s * 4u + r];
     return convert_float4(as_char4(iq_signed(iq3s_bytes((uint4)(uint)T_iq3s[i]), (uint4)n).s0)) * d;"#),
+    ("q8_0", "uint stride", r#"
+    return convert_float4(((const __global char4*)(t + 64u + s * 128u + r * 32u))[w]) * vload_half(r, (const __global half*)(t + s * 8u));"#),
+    ("q5_1", "uint stride", r#"
+    return (NIB4(WORD(128u)) + BIT4(640u)) * vload_half(r, (const __global half*)(t + s * 8u)) + vload_half(r, (const __global half*)(t + 64u + s * 8u));"#),
+    ("iq4nl", "uint stride", r#"
+    uint v = WORD(64u) >> (4u * (s & 1u));
+    return (float4)(IQ4[v & 15u], IQ4[(v >> 8) & 15u], IQ4[(v >> 16) & 15u], IQ4[(v >> 24) & 15u]) * vload_half(r, (const __global half*)(t + s * 8u));"#),
 ];
 
 /// Opens places and signs of the `IQ2` and `IQ3` formats: codes to bytes, four values in a word.
@@ -3069,7 +3579,7 @@ fn attn_group_queries(head_dim: usize, gqa: usize, local_mem: usize) -> usize {
     if head_dim == 0 || head_dim % 32 != 0 {
         return 0;
     }
-    [64, 32].into_iter().find(|nq| gqa <= *nq && nq * head_dim * 2 + 128 * head_dim + 160 * nq + 512 <= local_mem).unwrap_or(0)
+    [64, 32, 16].into_iter().find(|nq| gqa <= *nq && nq * head_dim * 2 + 128 * head_dim + 160 * nq + 512 <= local_mem).unwrap_or(0)
 }
 
 /// Full text of the program: the fixed kernels, one batch kernel for each weight format, batch attention.
@@ -3108,8 +3618,8 @@ inline float8 kv_open8(kv_raw v) { return vload_half8(0, (const half*)&v); }
 #endif
 "#;
 
-fn kernel_source(with_attn: bool, with_one: bool, moe: bool, used: &[bool; N_KINDS]) -> String {
-    let mut src = format!("{KV_HELPERS}{OPENCL_KERNEL_SRC}");
+fn kernel_source(moe: bool, used: &[bool; N_KINDS]) -> String {
+    let mut src = OPENCL_KERNEL_SRC.to_string();
     src.push_str(GEMM_HELPERS);
     src.push_str(IQ_HELPERS);
     src.push_str(&format!("__constant float IQ4[16] = {{{}}};\n", KVALUES_IQ4NL.map(|v| format!("{v}.0f")).join(", ")));
@@ -3131,12 +3641,6 @@ fn kernel_source(with_attn: bool, with_one: bool, moe: bool, used: &[bool; N_KIN
     }
     if moe {
         src.push_str(&MOE_SRC.replace("$PER", &EXPERT_TOKENS.to_string()));
-    }
-    if with_one {
-        src.push_str(ATTN_ONE_SRC);
-    }
-    if with_attn {
-        src.push_str(ATTN_BATCH_SRC);
     }
     src
 }
@@ -3208,7 +3712,9 @@ __kernel void moe_select(
     uint renorm,
     uint sigmoid,
     uint single,
-    float scale
+    float scale,
+    const __global float* expert_scale,
+    uint scaled
 ) {
     uint lid = get_local_id(0), tok = get_group_id(0);
     __local float p[256];
@@ -3266,7 +3772,7 @@ __kernel void moe_select(
     }
     if (lid == 0u) {
         float f = (renorm != 0u) ? scale / fmax(got, 6.1035156e-5f) : scale;
-        for (uint j = 0; j < k; ++j) weights[tok * k + j] = best[j] * f;
+        for (uint j = 0; j < k; ++j) weights[tok * k + j] = best[j] * f * ((scaled != 0u) ? expert_scale[chosen[tok * k + j]] : 1.0f);
     }
 }
 
@@ -3329,18 +3835,150 @@ __kernel void moe_sum(
     const __global uint* slot_of,
     __global float* x,
     uint d,
-    uint k
+    uint k,
+    uint add
 ) {
     uint i = get_global_id(0), tok = get_global_id(1);
     if (i >= d) return;
     float acc = 0.0f;
     for (uint j = 0; j < k; ++j) acc = fma(weights[tok * k + j], y[slot_of[tok * k + j] * d + i], acc);
-    x[tok * d + i] += acc;
+    x[tok * d + i] = (add != 0u) ? x[tok * d + i] + acc : acc;
+}
+
+// Multiplies the inputs of the last matrix of the shared expert by the sigmoid of the token's score.
+__kernel void scale_by_score(
+    __global float* h,
+    const __global float* x,
+    const __global float* w,
+    uint d,
+    uint d_pad,
+    uint n,
+    uint stride
+) {
+    uint lid = get_local_id(0), tok = get_group_id(1);
+    __local float part[32];
+    x += tok * d_pad;
+    h += tok * stride;
+    float s = 0.0f;
+    for (uint i = lid; i < d; i += 32u) s = fma(x[i], w[i], s);
+    part[lid] = s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    s = 0.0f;
+    for (uint i = 0u; i < 32u; ++i) s += part[i];
+    s = 1.0f / (1.0f + exp(-s));
+    for (uint i = lid; i < n; i += 32u) h[i] *= s;
 }
 
 __kernel void add_into(const __global float* y, __global float* x) {
     uint i = get_global_id(0);
     x[i] += y[i];
+}
+"#;
+
+/// Gated DeltaNet: the steps of `gdn.rs` between its matrices.
+const GDN_SRC: &str = r#"
+// The convolution of a head's channels for one token, then SiLU; queries and keys (the first `normed` heads) get length 1.
+__kernel void gdn_conv(
+    const __global float* x,
+    const __global float* state,
+    const __global float* w,
+    __global float* out,
+    uint d,
+    uint cd,
+    uint hist,
+    uint normed,
+    uint fresh,
+    float eps
+) {
+    uint lid = get_local_id(0), c0 = get_group_id(0) * d, t = get_global_id(1);
+    __local float part[32];
+    float sum = 0.0f;
+    for (uint c = c0 + lid; c < c0 + d; c += 32u) {
+        float s = 0.0f;
+        for (uint j = 0u; j <= hist; ++j) {
+            uint back = hist - j;
+            float v = back <= t ? x[(t - back) * cd + c] : (fresh ? 0.0f : state[c * hist + hist + t - back]);
+            s += v * w[j * cd + c];
+        }
+        s = s / (1.0f + exp(-s));
+        out[t * cd + c] = s;
+        sum += s * s;
+    }
+    if (get_group_id(0) >= normed) return;
+    part[lid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    sum = eps;
+    for (uint i = 0u; i < 32u; ++i) sum += part[i];
+    sum = 1.0f / sqrt(sum);
+    for (uint c = c0 + lid; c < c0 + d; c += 32u) out[t * cd + c] *= sum;
+}
+
+// Keeps the last inputs of every channel, oldest first.
+__kernel void gdn_keep(const __global float* x, __global float* state, uint cd, uint hist, uint b, uint fresh) {
+    uint c = get_global_id(0);
+    __global float* s = state + c * hist;
+    for (uint i = 0u; i < hist; ++i) {
+        uint at = b + i;
+        s[i] = at >= hist ? x[(at - hist) * cd + c] : (fresh ? 0.0f : s[at]);
+    }
+}
+
+// One work item runs all tokens through one row of the state of a value head: the rows do not depend on each other.
+__kernel void gdn_delta(
+    const __global float* conv,
+    const __global float* alpha,
+    const __global float* beta,
+    const __global float* dt,
+    const __global float* a,
+    __global float* state,
+    __global float* out,
+    uint d,
+    uint nk,
+    uint nv,
+    uint b,
+    uint first,
+    uint fresh,
+    __local float4* rows
+) {
+    uint gid = get_global_id(0), j = gid % d, h = gid / d, n = d >> 2;
+    uint cd = (2u * nk + nv) * d;
+    __local float4* r = rows + get_local_id(0) * n;
+    __global float* s = state + first + gid * d;
+    for (uint i = 0u; i < n; ++i) r[i] = fresh ? (float4)0.0f : vload4(i, s);
+    float scale = 1.0f / sqrt((float)d);
+    for (uint t = 0u; t < b; ++t) {
+        const __global float* q = conv + t * cd + (h % nk) * d;
+        const __global float* k = q + nk * d;
+        float x = alpha[t * nv + h] + dt[h];
+        float decay = exp((x > 20.0f ? x : log(1.0f + exp(x))) * a[h]);
+        float rate = 1.0f / (1.0f + exp(-beta[t * nv + h]));
+        float4 acc = (float4)0.0f;
+        for (uint i = 0u; i < n; ++i) acc = fma(r[i] * decay, vload4(i, k), acc);
+        float delta = (conv[t * cd + (2u * nk + h) * d + j] - ((acc.s0 + acc.s1) + (acc.s2 + acc.s3))) * rate;
+        acc = (float4)0.0f;
+        for (uint i = 0u; i < n; ++i) {
+            r[i] = r[i] * decay + vload4(i, k) * delta;
+            acc = fma(r[i], vload4(i, q), acc);
+        }
+        out[t * nv * d + gid] = ((acc.s0 + acc.s1) + (acc.s2 + acc.s3)) * scale;
+    }
+    for (uint i = 0u; i < n; ++i) vstore4(r[i], i, s);
+}
+
+// The norm of a value head, times the SiLU of its gate.
+__kernel void gdn_out(__global float* o, const __global float* z, const __global float* w, uint d, uint vd, float eps) {
+    uint lid = get_local_id(0), at = get_global_id(1) * vd + get_group_id(0) * d;
+    __local float part[32];
+    o += at;
+    z += at;
+    float sum = 0.0f;
+    for (uint i = lid; i < d; i += 32u) sum += o[i] * o[i];
+    part[lid] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    sum = 0.0f;
+    for (uint i = 0u; i < 32u; ++i) sum += part[i];
+    sum = 1.0f / sqrt(sum / (float)d + eps);
+    for (uint i = lid; i < d; i += 32u) o[i] *= sum * w[i] * (z[i] / (1.0f + exp(-z[i])));
 }
 "#;
 
@@ -3432,12 +4070,224 @@ __kernel void gemm_$X$NAME(
 }
 "#;
 
+/// Norms, turns and stores the queries, keys and values of new tokens; and attention in its simple form, for heads up to 256.
+const ATTN_SRC: &str = r#"
+// Threads of a group, and the values of a head that a thread takes: one, or two of a head of 512.
+#define WG (HD < 256 ? HD : 256)
+#define EACH(i, n) for (uint i = tid; i < (n); i += WG)
+inline float group_sum(__local float* s, float v, uint tid) {
+    s[tid] = v;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint h = WG >> 1; h > 0u; h >>= 1) {
+        if (tid < h) s[tid] += s[tid + h];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    return s[0];
+}
+
+__kernel void qk_norm_rope_kv_store(
+    __global float* q,
+    __global float* k,
+    const __global float* v,
+    const __global float* q_norm,
+    const __global float* k_norm,
+    const __global float* q_bias,
+    const __global float* k_bias,
+    const __global float* v_bias,
+    const __global float* rope_cos,
+    const __global float* rope_sin,
+    __global kv_t* kv_k,
+    __global kv_t* kv_v,
+    uint num_heads,
+    uint num_kv_heads,
+    uint hd,
+    uint start_pos,
+    uint b_cnt,
+    float eps,
+    uint has_q_norm,
+    uint has_k_norm,
+    uint has_q_bias,
+    uint has_k_bias,
+    uint has_v_bias,
+    uint is_norm_rope,
+    uint n_rot,
+    float temp_scale,
+    uint temp_floor,
+    uint v_norm
+) {
+    uint h_task = get_group_id(0);
+    uint bi     = get_global_id(1);
+    uint tid    = get_local_id(0);
+    if (bi >= b_cnt || tid >= hd) return;
+
+    __local float hbuf[HD];
+    __local float smem[WG];
+#if KV8
+    __local float rows[HD];
+#endif
+
+    uint pos = start_pos + bi;
+    // Some models turn only the first values of a head, and some make the queries larger at far places.
+    uint half_rot = n_rot >> 1;
+    const __global float* cos_p = rope_cos + pos * half_rot;
+    const __global float* sin_p = rope_sin + pos * half_rot;
+    float temp = (temp_floor != 0u) ? 1.0f + temp_scale * log(1.0f + (float)(pos / temp_floor)) : 1.0f;
+
+    if (h_task < num_heads) {
+        uint off = bi * (num_heads * hd) + h_task * hd;
+        float ss = 0.0f;
+        EACH(i, HD) {
+            float val = q[off + i];
+            if (has_q_bias != 0u) val += q_bias[h_task * hd + i];
+            hbuf[i] = val;
+            ss += val * val;
+        }
+        if (has_q_norm != 0u) {
+            float inv = rsqrt(group_sum(smem, ss, tid) / (float)hd + eps);
+            EACH(i, HD) hbuf[i] = hbuf[i] * inv * q_norm[i];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        EACH(i, half_rot) {
+            float c = cos_p[i], s = sin_p[i];
+            if (is_norm_rope != 0u) {
+                float x0 = hbuf[2u * i], x1 = hbuf[2u * i + 1u];
+                q[off + 2u * i]      = (x0 * c - x1 * s) * temp;
+                q[off + 2u * i + 1u] = (x0 * s + x1 * c) * temp;
+            } else {
+                float x0 = hbuf[i], x1 = hbuf[i + half_rot];
+                q[off + i]            = (x0 * c - x1 * s) * temp;
+                q[off + i + half_rot] = (x0 * s + x1 * c) * temp;
+            }
+        }
+        EACH(i, HD) if (i >= n_rot) q[off + i] = hbuf[i] * temp;
+    } else {
+        uint hkv = h_task - num_heads;
+        uint kv_dim = num_kv_heads * hd;
+        uint src_off = bi * kv_dim + hkv * hd;
+        uint dst_off = pos * kv_dim + hkv * hd;
+
+        float inv = 1.0f, ss = 0.0f;
+        EACH(i, HD) {
+            float val = v[src_off + i];
+            if (has_v_bias != 0u) val += v_bias[hkv * hd + i];
+            hbuf[i] = val;
+            ss += val * val;
+        }
+        if (v_norm != 0u) inv = rsqrt(group_sum(smem, ss, tid) / (float)hd + eps);
+#if KV8
+        EACH(i, HD) rows[i] = hbuf[i] * inv;
+        EACH(i, HD) kv_store(kv_v, dst_off, rows, i);
+#define PUT_K(x, i) rows[i] = x
+#else
+        EACH(i, HD) vstore_half(hbuf[i] * inv, dst_off + i, kv_v);
+#define PUT_K(x, i) vstore_half(x, dst_off + (i), kv_k)
+#endif
+
+        ss = 0.0f;
+        EACH(i, HD) {
+            float val = k[src_off + i];
+            if (has_k_bias != 0u) val += k_bias[hkv * hd + i];
+            hbuf[i] = val;
+            ss += val * val;
+        }
+        if (has_k_norm != 0u) {
+            inv = rsqrt(group_sum(smem, ss, tid) / (float)hd + eps);
+            EACH(i, HD) hbuf[i] = hbuf[i] * inv * k_norm[i];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        EACH(i, half_rot) {
+            float c = cos_p[i], s = sin_p[i];
+            if (is_norm_rope != 0u) {
+                float x0 = hbuf[2u * i], x1 = hbuf[2u * i + 1u];
+                PUT_K(x0 * c - x1 * s, 2u * i);
+                PUT_K(x0 * s + x1 * c, 2u * i + 1u);
+            } else {
+                float x0 = hbuf[i], x1 = hbuf[i + half_rot];
+                PUT_K(x0 * c - x1 * s, i);
+                PUT_K(x0 * s + x1 * c, i + half_rot);
+            }
+        }
+        EACH(i, HD) if (i >= n_rot) PUT_K(hbuf[i], i);
+#if KV8
+        EACH(i, HD) kv_store(kv_k, dst_off, rows, i);
+#endif
+    }
+}
+
+__kernel void gqa_attention(
+    const __global float* q,
+    const __global kv_t* kv_k,
+    const __global kv_t* kv_v,
+    __global float* out,
+    uint num_heads,
+    uint kv_dim,
+    uint hd,
+    uint gqa_mul,
+    uint start_pos,
+    float inv_sqrt_hd,
+    uint out_stride,
+    uint window
+) {
+    uint hq  = get_group_id(0);
+    uint bi  = get_global_id(1);
+    uint tid = get_local_id(0);
+    if (tid >= hd) return;
+
+    uint hkv = hq / gqa_mul;
+    uint seq_len = start_pos + bi + 1u;
+    uint q_dim = num_heads * hd;
+    uint q_off = bi * q_dim + hq * hd;
+
+    float q_val = q[q_off + tid];
+    float o_val = 0.0f;
+    float max_score = -3.402823466e+38f;
+    float sum_exp = 0.0f;
+
+    __local float smem[256];
+    uint kv_head_off = hkv * hd;
+
+    uint begin = (seq_len > window) ? seq_len - window : 0u;
+    for (uint t = begin; t < seq_len; ++t) {
+        uint kv_off = t * kv_dim + kv_head_off;
+        float k_val = kv_read1(kv_k, kv_off + tid);
+        smem[tid] = q_val * k_val;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = hd >> 1; s > 0u; s >>= 1) {
+            if (tid < s) smem[tid] += smem[tid + s];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float score = smem[0] * inv_sqrt_hd;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float v_val = kv_read1(kv_v, kv_off + tid);
+        if (t == begin) {
+            max_score = score;
+            sum_exp = 1.0f;
+            o_val = v_val;
+        } else if (score > max_score) {
+            float rescale = exp(max_score - score);
+            o_val = fma(o_val, rescale, v_val);
+            sum_exp = fma(sum_exp, rescale, 1.0f);
+            max_score = score;
+        } else {
+            float w = exp(score - max_score);
+            sum_exp += w;
+            o_val = fma(w, v_val, o_val);
+        }
+    }
+    out[bi * out_stride + hq * hd + tid] = o_val / sum_exp;
+    if (hq == 0u) {
+        for (uint z = q_dim + tid; z < out_stride; z += hd) {
+            out[bi * out_stride + z] = 0.0f;
+        }
+    }
+}
+"#;
+
 /// Attention for one token. A group takes one head of the past with all `GQ` queries that share it, so the past is read
 /// once, and one stretch of it (`seg`); `attn_join` puts the stretches together. In a group half of the threads take half
 /// of the `KR` keys, the rest the other half; a thread keeps to its 4 values of the head.
 const ATTN_ONE_SRC: &str = r#"
 #define HD4 (HD / 4)
-#define KR (GQ > 4 ? 16 : 32)
 __kernel __attribute__((reqd_work_group_size(HD / 2, 1, 1))) void attn_one(
     const __global float* q,
     const __global kv_t* kv_k,
@@ -3448,12 +4298,14 @@ __kernel __attribute__((reqd_work_group_size(HD / 2, 1, 1))) void attn_one(
     uint end,
     uint seg_keys,
     float inv_sqrt_hd,
-    uint first
+    uint first,
+    uint window
 ) {
     uint lid = get_local_id(0), hkv = get_group_id(0), seg = get_global_id(1), tok = get_global_id(2);
     uint w = lid % HD4, side = lid / HD4, q_dim = num_heads * HD;
     // Every token sees one key more than the one before.
     end += tok;
+    uint begin = (end > window) ? end - window : 0u;
     q += (first + tok) * q_dim;
     parts += tok * get_global_size(1) * (q_dim + 2u * num_heads);
     __local float part[KR * GQ][HD4];
@@ -3469,8 +4321,8 @@ __kernel __attribute__((reqd_work_group_size(HD / 2, 1, 1))) void attn_one(
         best[g] = -1e30f;
         sum[g] = 0.0f;
     }
-    uint stop = min(end, (seg + 1u) * seg_keys);
-    for (uint t0 = seg * seg_keys; t0 < stop; t0 += KR) {
+    uint stop = min(end, begin + (seg + 1u) * seg_keys);
+    for (uint t0 = begin + seg * seg_keys; t0 < stop; t0 += KR) {
         uint n = min((uint)KR, stop - t0), from = side * (KR / 2), to = min(from + KR / 2, n);
         for (uint i = from; i < to; ++i) {
             float4 x = kv_read4(kv_k, (t0 + i) * kv_dim + at);
@@ -3556,6 +4408,11 @@ const ATTN_BATCH_SRC: &str = r#"
 #define TH (2 * NQ)
 // 8 values of the past in one read
 #define READS (32 * (HD / 8) / TH)
+#if SWA
+#define SEEN(k) (((int4)(k) <= last) & ((int4)(k) > last - (int)window))
+#else
+#define SEEN(k) ((int4)(k) <= last)
+#endif
 inline float4 open4(ushort4 v) { return vload_half4(0, (const half*)&v); }
 __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void attn_batch(
     const __global float* q,
@@ -3567,7 +4424,8 @@ __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void attn_batch(
     uint start_pos,
     float inv_sqrt_hd,
     uint out_stride,
-    uint b_cnt
+    uint b_cnt,
+    uint window
 ) {
     uint lid = get_local_id(0), hkv = get_group_id(0), tok0 = get_group_id(1) * NT;
     uint qt = lid % QT, kt = lid / QT;
@@ -3596,9 +4454,12 @@ __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void attn_batch(
     float4 acc[4][HD / 32];
     for (uint i = 0; i < 4u; ++i) for (uint j = 0; j < HD / 32; ++j) acc[i][j] = (float4)0.0f;
     float4 best = (float4)-1e30f, sum = (float4)0.0f;
-    uint end = start_pos + min(tok0 + NT, b_cnt);
+    uint end = start_pos + min(tok0 + NT, b_cnt), begin = 0u;
+#if SWA
+    if (start_pos + tok0 + 1u > window) begin = start_pos + tok0 + 1u - window;
+#endif
 
-    for (uint t0 = 0; t0 < end; t0 += 32u) {
+    for (uint t0 = begin; t0 < end; t0 += 32u) {
         kv_raw rk[READS], rv[READS];
         #pragma unroll
         for (uint n = 0; n < READS; ++n) {
@@ -3631,10 +4492,10 @@ __kernel __attribute__((reqd_work_group_size(TH, 1, 1))) void attn_batch(
             s3 = fma(a, (float4)k.s3, s3);
         }
         int key = (int)(t0 + kt * 4u);
-        s0 = select((float4)-1e30f, s0, (int4)key <= last);
-        s1 = select((float4)-1e30f, s1, (int4)(key + 1) <= last);
-        s2 = select((float4)-1e30f, s2, (int4)(key + 2) <= last);
-        s3 = select((float4)-1e30f, s3, (int4)(key + 3) <= last);
+        s0 = select((float4)-1e30f, s0, SEEN(key));
+        s1 = select((float4)-1e30f, s1, SEEN(key + 1));
+        s2 = select((float4)-1e30f, s2, SEEN(key + 2));
+        s3 = select((float4)-1e30f, s3, SEEN(key + 3));
         lt[lid] = fmax(fmax(s0, s1), fmax(s2, s3));
         barrier(CLK_LOCAL_MEM_FENCE);
         float4 top = best;
@@ -4260,7 +5121,9 @@ __kernel void rmsnorm_batch(
     uint x_off,
     uint o_off,
     uint in_stride,
-    uint out_stride
+    uint out_stride,
+    uint add,
+    float gain
 ) {
     uint lid = get_local_id(0);
     uint lsz = get_local_size(0);
@@ -4282,7 +5145,8 @@ __kernel void rmsnorm_batch(
     }
     float inv = rsqrt(smem[0] / (float)dim + eps);
     for (uint i = lid; i < dim; i += lsz) {
-        os[i] = xs[i] * inv * weight[i];
+        float v = xs[i] * inv * weight[i];
+        os[i] = (add != 0u) ? (os[i] + v) * gain : v;
     }
     for (uint i = dim + lid; i < out_stride; i += lsz) {
         os[i] = 0.0f;
@@ -4793,198 +5657,13 @@ __kernel void gemv_tile4_q8(
     }
 }
 
-__kernel void qk_norm_rope_kv_store(
-    __global float* q,
-    __global float* k,
-    const __global float* v,
-    const __global float* q_norm,
-    const __global float* k_norm,
-    const __global float* q_bias,
-    const __global float* k_bias,
-    const __global float* v_bias,
-    const __global float* rope_cos,
-    const __global float* rope_sin,
-    __global kv_t* kv_k,
-    __global kv_t* kv_v,
-    uint num_heads,
-    uint num_kv_heads,
-    uint hd,
-    uint start_pos,
-    uint b_cnt,
-    float eps,
-    uint has_q_norm,
-    uint has_k_norm,
-    uint has_q_bias,
-    uint has_k_bias,
-    uint has_v_bias,
-    uint is_norm_rope
-) {
-    uint h_task = get_group_id(0);
-    uint bi     = get_global_id(1);
-    uint tid    = get_local_id(0);
-    if (bi >= b_cnt || tid >= hd) return;
-
-    __local float hbuf[256];
-    __local float smem[256];
-#if KV8
-    __local float rows[256];
-#endif
-
-    uint pos = start_pos + bi;
-    uint half_hd = hd >> 1;
-    const __global float* cos_p = rope_cos + pos * half_hd;
-    const __global float* sin_p = rope_sin + pos * half_hd;
-
-    if (h_task < num_heads) {
-        uint off = bi * (num_heads * hd) + h_task * hd;
-        float val = q[off + tid];
-        if (has_q_bias != 0u) val += q_bias[h_task * hd + tid];
-        hbuf[tid] = val;
-        if (has_q_norm != 0u) {
-            smem[tid] = val * val;
-            barrier(CLK_LOCAL_MEM_FENCE);
-            for (uint s = hd >> 1; s > 0u; s >>= 1) {
-                if (tid < s) smem[tid] += smem[tid + s];
-                barrier(CLK_LOCAL_MEM_FENCE);
-            }
-            float inv = rsqrt(smem[0] / (float)hd + eps);
-            hbuf[tid] = val * inv * q_norm[tid];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < half_hd) {
-            float c = cos_p[tid], s = sin_p[tid];
-            if (is_norm_rope != 0u) {
-                float x0 = hbuf[2u * tid], x1 = hbuf[2u * tid + 1u];
-                q[off + 2u * tid]      = x0 * c - x1 * s;
-                q[off + 2u * tid + 1u] = x0 * s + x1 * c;
-            } else {
-                float x0 = hbuf[tid], x1 = hbuf[tid + half_hd];
-                q[off + tid]           = x0 * c - x1 * s;
-                q[off + tid + half_hd] = x0 * s + x1 * c;
-            }
-        }
-    } else {
-        uint hkv = h_task - num_heads;
-        uint kv_dim = num_kv_heads * hd;
-        uint src_off = bi * kv_dim + hkv * hd;
-        uint dst_off = pos * kv_dim + hkv * hd;
-
-        float v_val = v[src_off + tid];
-        if (has_v_bias != 0u) v_val += v_bias[hkv * hd + tid];
-#if KV8
-        rows[tid] = v_val;
-        kv_store(kv_v, dst_off, rows, tid);
-#define PUT_K(x, i) rows[i] = x
-#else
-        vstore_half(v_val, dst_off + tid, kv_v);
-#define PUT_K(x, i) vstore_half(x, dst_off + (i), kv_k)
-#endif
-
-        float val = k[src_off + tid];
-        if (has_k_bias != 0u) val += k_bias[hkv * hd + tid];
-        hbuf[tid] = val;
-        if (has_k_norm != 0u) {
-            smem[tid] = val * val;
-            barrier(CLK_LOCAL_MEM_FENCE);
-            for (uint s = hd >> 1; s > 0u; s >>= 1) {
-                if (tid < s) smem[tid] += smem[tid + s];
-                barrier(CLK_LOCAL_MEM_FENCE);
-            }
-            float inv = rsqrt(smem[0] / (float)hd + eps);
-            hbuf[tid] = val * inv * k_norm[tid];
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (tid < half_hd) {
-            float c = cos_p[tid], s = sin_p[tid];
-            if (is_norm_rope != 0u) {
-                float x0 = hbuf[2u * tid], x1 = hbuf[2u * tid + 1u];
-                PUT_K(x0 * c - x1 * s, 2u * tid);
-                PUT_K(x0 * s + x1 * c, 2u * tid + 1u);
-            } else {
-                float x0 = hbuf[tid], x1 = hbuf[tid + half_hd];
-                PUT_K(x0 * c - x1 * s, tid);
-                PUT_K(x0 * s + x1 * c, tid + half_hd);
-            }
-        }
-#if KV8
-        kv_store(kv_k, dst_off, rows, tid);
-#endif
-    }
-}
-
-__kernel void gqa_attention(
-    const __global float* q,
-    const __global kv_t* kv_k,
-    const __global kv_t* kv_v,
-    __global float* out,
-    uint num_heads,
-    uint kv_dim,
-    uint hd,
-    uint gqa_mul,
-    uint start_pos,
-    float inv_sqrt_hd,
-    uint out_stride
-) {
-    uint hq  = get_group_id(0);
-    uint bi  = get_global_id(1);
-    uint tid = get_local_id(0);
-    if (tid >= hd) return;
-
-    uint hkv = hq / gqa_mul;
-    uint seq_len = start_pos + bi + 1u;
-    uint q_dim = num_heads * hd;
-    uint q_off = bi * q_dim + hq * hd;
-
-    float q_val = q[q_off + tid];
-    float o_val = 0.0f;
-    float max_score = -3.402823466e+38f;
-    float sum_exp = 0.0f;
-
-    __local float smem[256];
-    uint kv_head_off = hkv * hd;
-
-    for (uint t = 0; t < seq_len; ++t) {
-        uint kv_off = t * kv_dim + kv_head_off;
-        float k_val = kv_read1(kv_k, kv_off + tid);
-        smem[tid] = q_val * k_val;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        for (uint s = hd >> 1; s > 0u; s >>= 1) {
-            if (tid < s) smem[tid] += smem[tid + s];
-            barrier(CLK_LOCAL_MEM_FENCE);
-        }
-        float score = smem[0] * inv_sqrt_hd;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        float v_val = kv_read1(kv_v, kv_off + tid);
-        if (t == 0u) {
-            max_score = score;
-            sum_exp = 1.0f;
-            o_val = v_val;
-        } else if (score > max_score) {
-            float rescale = exp(max_score - score);
-            o_val = fma(o_val, rescale, v_val);
-            sum_exp = fma(sum_exp, rescale, 1.0f);
-            max_score = score;
-        } else {
-            float w = exp(score - max_score);
-            sum_exp += w;
-            o_val = fma(w, v_val, o_val);
-        }
-    }
-    out[bi * out_stride + hq * hd + tid] = o_val / sum_exp;
-    if (hq == 0u) {
-        for (uint z = q_dim + tid; z < out_stride; z += hd) {
-            out[bi * out_stride + z] = 0.0f;
-        }
-    }
-}
-
 __kernel void act_mul_batch(
     __global float* gate_io,
     const __global float* up,
     uint m,
     uint m_pad,
     uint total_n,
-    uint is_relu2
+    uint kind
 ) {
     uint i = get_global_id(0);
     if (i >= total_n) return;
@@ -4994,7 +5673,13 @@ __kernel void act_mul_batch(
     }
     float g = gate_io[i];
     float a;
-    if (is_relu2 != 0u) {
+    if (kind == 2u) {
+        gate_io[i] = g / (1.0f + exp(-up[i]));
+        return;
+    }
+    if (kind == 3u) {
+        a = g / (1.0f + exp(-1.5957692f * g * (1.0f + 0.044715f * g * g)));
+    } else if (kind != 0u) {
         float r = fmax(g, 0.0f);
         a = r * r;
     } else {
@@ -5186,6 +5871,9 @@ mod tests {
         (GpuMatKind::IQ2S, 328, 8),
         (GpuMatKind::IQ3XXS, 424, 8),
         (GpuMatKind::IQ3S, 456, 8),
+        (GpuMatKind::Q8_0, 1088, 64),
+        (GpuMatKind::Q5_1, 768, 128),
+        (GpuMatKind::IQ4NL, 576, 64),
     ];
 
     fn random_tiles(rng: &mut Rng, n: usize, stride: usize, scales: usize) -> Vec<u8> {
@@ -5211,7 +5899,7 @@ mod tests {
     }
 
     unsafe fn expert_matrices(api: &OpenClApi, dev: ClDeviceId, name: &str) {
-        let (ctx, q, _, kernels) = init_opencl_context(api, dev, 64, 2, None, true, &[true; N_KINDS]).unwrap();
+        let (ctx, q, _, kernels) = init_opencl_context(api, dev, &[(64, 2, None)], false, true, &[true; N_KINDS]).unwrap();
         let moe = kernels.moe.as_ref().unwrap();
         let (mut rng, mut used) = (Rng(11), 0usize);
         let (rows, bpr, experts, tokens) = (148usize, 2usize, 3usize, 20usize);
@@ -5270,13 +5958,13 @@ mod tests {
         for dev in list_gpu_devices_with_api(&api) {
             // SAFETY: every buffer is as large as the kernels need, and all are released with the context at exit.
             unsafe {
-                let (ctx, q, _, kernels) = init_opencl_context(&api, dev.device_id, 64, 2, None, false, &[true; N_KINDS]).unwrap();
+                let (ctx, q, _, kernels) = init_opencl_context(&api, dev.device_id, &[(64, 2, None)], false, false, &[true; N_KINDS]).unwrap();
                 let (mut rng, mut used) = (Rng(5), 0usize);
                 let (rows, cols) = (22usize, 512usize);
                 let x: Vec<f32> = (0..cols).map(|_| rng.float()).collect();
                 let xb = alloc_copy_f32(&api, ctx, &x, &mut used).unwrap();
                 let out = alloc_rw(&api, ctx, 32 * 4, &mut used).unwrap();
-                for t in [Q4_0, Q4_1, Q5_0, Q4K, Q5K, Q6K, Q3K, Q2K, IQ4XS, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S] {
+                for t in [Q4_0, Q4_1, Q5_0, Q5_1, IQ4NL, Q4K, Q5K, Q6K, Q3K, Q2K, IQ4XS, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, Q8_0] {
                     let (values, bytes) = t.block_geometry();
                     let mut raw: Vec<u8> = (0..rows * cols / values * bytes).map(|_| (rng.next() >> 9) as u8).collect();
                     for b in raw.chunks_exact_mut(bytes) {
@@ -5285,7 +5973,7 @@ mod tests {
                             Q6K => &[208],
                             Q3K => &[108],
                             Q2K => &[80, 82],
-                            Q4K | Q5K | Q4_1 => &[0, 2],
+                            Q4K | Q5K | Q4_1 | Q5_1 => &[0, 2],
                             _ => &[0],
                         };
                         halves.iter().for_each(|&at| b[at..at + 2].copy_from_slice(&rng.half()));
@@ -5327,6 +6015,7 @@ mod tests {
         let Some(api) = OpenClApi::load() else { return };
         let (hd, heads, kv_heads, b, start) = (64usize, 4usize, 2usize, 40usize, 300usize);
         let (q_dim, kv_dim, stride, rows) = (heads * hd, kv_heads * hd, heads * hd + 32, start + b);
+        let shape = AttnShape { heads, hd, kv_dim, scale: 0.125, window: NO_WINDOW, out_stride: stride };
         let mut rng = Rng(11);
         let queries: Vec<f32> = (0..b * q_dim).map(|_| rng.float() * 3.0).collect();
         // Groups of 32 of very different size, and one of zeros.
@@ -5355,18 +6044,19 @@ mod tests {
             for (kv8, k_bytes, v_bytes) in [(None, &ek16, &ev16), (Some(rows * kv_dim), &ek8, &ev8)] {
                 // SAFETY: every buffer is as large as the kernels need, and all are released with the context at exit.
                 unsafe {
-                    let (ctx, q, _, kernels) = init_opencl_context(&api, dev.device_id, hd, 2, kv8, false, &[true; N_KINDS]).unwrap();
+                    let (ctx, q, _, kernels) = init_opencl_context(&api, dev.device_id, &[(hd, 2, kv8)], false, false, &[false; N_KINDS]).unwrap();
+                    let kernels = &kernels.attn[0];
                     let mut n = 0;
                     let qb = alloc_copy_f32(&api, ctx, &queries, &mut n).unwrap();
                     let kb = alloc_copy_bytes(&api, ctx, k_bytes, &mut n).unwrap();
                     let vb = alloc_copy_bytes(&api, ctx, v_bytes, &mut n).unwrap();
                     let out = alloc_rw(&api, ctx, b * stride * 4, &mut n).unwrap();
                     let parts = alloc_rw(&api, ctx, FEW * ATTN_SEGS * (q_dim + 2 * heads) * 4, &mut n).unwrap();
-                    enqueue_attn_one(&api, q, &kernels, [&qb, &kb, &vb, &parts, &out], heads, kv_dim, hd, start + 1, stride, FEW);
+                    enqueue_attn_one(&api, q, kernels, [&qb, &kb, &vb, &parts, &out], &shape, start + 1, FEW);
                     let one = read(&api, q, &out, FEW * stride);
-                    enqueue_attn_batch(&api, q, &kernels, [&qb, &kb, &vb, &out], heads, kv_dim, hd, start, stride, b);
+                    enqueue_attn_batch(&api, q, kernels, [&qb, &kb, &vb, &out], &shape, start, b);
                     let many = read(&api, q, &out, b * stride);
-                    enqueue_attn_plain(&api, q, &kernels, [&qb, &kb, &vb, &out], heads, kv_dim, hd, start, stride, b);
+                    enqueue_attn_plain(&api, q, kernels, [&qb, &kb, &vb, &out], &shape, start, b);
                     got.push(vec![one, many, read(&api, q, &out, b * stride)]);
                     if kv8.is_none() {
                         continue;
@@ -5385,7 +6075,8 @@ mod tests {
                         set_arg(&api, kr, 12 + i as u32, &(x as u32));
                     }
                     set_arg(&api, kr, 17, &1e-6f32);
-                    (18..24).for_each(|i| set_arg(&api, kr, i, &0u32));
+                    (18..28).for_each(|i| set_arg(&api, kr, i, &0u32));
+                    set_arg(&api, kr, 24, &(hd as u32));
                     enqueue_2d(&api, q, kr, (heads + kv_heads) * hd, b, hd, 1);
                     for (what, buf, x, want) in [("keys", &ks, &k, &k8), ("values", &vs, &v, &v8)] {
                         let bytes: Vec<u8> = read(&api, q, buf, k8.len() / 4).iter().flat_map(|f| f.to_bits().to_le_bytes()).collect();
@@ -5406,9 +6097,82 @@ mod tests {
         }
     }
 
+    /// Layers with a window: all three kinds of attention give what the formula gives, before the window is full and after,
+    /// for a small head and for the shapes of Muse (16 queries share a head of the past) and Gemma 3 (heads of 256).
+    #[test]
+    fn windows_like_the_formula() {
+        let Some(api) = OpenClApi::load() else { return };
+        for dev in list_gpu_devices_with_api(&api) {
+            for (hd, heads, kv_heads) in [(64usize, 4usize, 2usize), (128, 32, 2), (256, 4, 1), (256, 8, 4), (512, 8, 1), (512, 16, 1)] {
+                // The largest Gemma 3 has another factor than the square root of its head size.
+                let scale = 0.9 / (hd as f32).sqrt();
+                let (q_dim, kv_dim, stride, share) = (heads * hd, kv_heads * hd, heads * hd + 32, heads / kv_heads);
+                let mut rng = Rng(5);
+                let mut half = || 0x3800u16 + (rng.next() % 0x800) as u16 + ((rng.next() & 1) << 15) as u16;
+                let (k, v): (Vec<u16>, Vec<u16>) = (0..400 * kv_dim).map(|_| (half(), half())).unzip();
+                let queries: Vec<f32> = (0..40 * q_dim).map(|_| rng.float() * 3.0).collect();
+                let bytes = |x: &[u16]| x.iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>();
+                let floats = |x: &[u16]| x.iter().map(|&h| crate::gguf::f16_to_f32(h)).collect::<Vec<f32>>();
+                let (kf, vf) = (floats(&k), floats(&v));
+                let formula = |start: usize, window: usize, b: usize| -> Vec<f32> {
+                    let mut out = vec![0f32; b * stride];
+                    for tok in 0..b {
+                        for h in 0..heads {
+                            let (query, end) = (&queries[tok * q_dim + h * hd..][..hd], start + tok + 1);
+                            let row = |x: &[f32], t: usize| x[t * kv_dim + h / share * hd..][..hd].to_vec();
+                            let from = end.saturating_sub(window);
+                            let score: Vec<f64> = (from..end).map(|t| row(&kf, t).iter().zip(query).map(|(a, b)| (a * b) as f64).sum::<f64>() * scale as f64).collect();
+                            let top = score.iter().fold(f64::MIN, |a, &b| a.max(b));
+                            let w: Vec<f64> = score.iter().map(|s| (s - top).exp()).collect();
+                            let sum: f64 = w.iter().sum();
+                            let mut acc = vec![0f64; hd];
+                            for (t, w) in (from..end).zip(&w) {
+                                acc.iter_mut().zip(row(&vf, t)).for_each(|(a, v)| *a += w / sum * v as f64);
+                            }
+                            out[tok * stride + h * hd..][..hd].iter_mut().zip(&acc).for_each(|(o, a)| *o = *a as f32);
+                        }
+                    }
+                    out
+                };
+                // SAFETY: every buffer is as large as the kernels need, and all are released with the context at exit.
+                unsafe {
+                    let (ctx, q, _, kernels) = init_opencl_context(&api, dev.device_id, &[(hd, share, None)], true, false, &[false; N_KINDS]).unwrap();
+                    let kernels = &kernels.attn[0];
+                    let mut n = 0;
+                    let qb = alloc_copy_f32(&api, ctx, &queries, &mut n).unwrap();
+                    let kb = alloc_copy_bytes(&api, ctx, &bytes(&k), &mut n).unwrap();
+                    let vb = alloc_copy_bytes(&api, ctx, &bytes(&v), &mut n).unwrap();
+                    let out = alloc_rw(&api, ctx, 40 * stride * 4, &mut n).unwrap();
+                    let parts = alloc_rw(&api, ctx, FEW * ATTN_SEGS * (q_dim + 2 * heads) * 4, &mut n).unwrap();
+                    for (start, window) in [(0usize, 7usize), (90, 100), (300, 5), (300, 131), (300, 150), (300, NO_WINDOW)] {
+                        let what = format!("{}, {heads} heads of {hd}, {start} before, window {window}", dev.name);
+                        let want = formula(start, window, 40);
+                        let shape = AttnShape { heads, hd, kv_dim, scale, window, out_stride: stride };
+                        if hd <= 256 {
+                            enqueue_attn_plain(&api, q, kernels, [&qb, &kb, &vb, &out], &shape, start, 40);
+                            assert_near(&want, &read(&api, q, &out, 40 * stride), 2e-5, &format!("plain, {what}"));
+                        } else {
+                            enqueue_attn_one(&api, q, kernels, [&qb, &kb, &vb, &parts, &out], &shape, start + 1, 40);
+                            assert_near(&want, &read(&api, q, &out, 40 * stride), 2e-5, &format!("all, {what}"));
+                        }
+                        if !kernels.attn_batch.is_null() {
+                            enqueue_attn_batch(&api, q, kernels, [&qb, &kb, &vb, &out], &shape, start, 40);
+                            assert_near(&want, &read(&api, q, &out, 40 * stride), 1e-3, &format!("many, {what}"));
+                        }
+                        if !kernels.attn_one.is_null() {
+                            enqueue_attn_one(&api, q, kernels, [&qb, &kb, &vb, &parts, &out], &shape, start + 1, FEW);
+                            assert_near(&want[..FEW * stride], &read(&api, q, &out, FEW * stride), 2e-5, &format!("few, {what}"));
+                        }
+                    }
+                    eprintln!("{}: {heads} heads of {hd}: many {}, few {}", dev.name, !kernels.attn_batch.is_null(), !kernels.attn_one.is_null());
+                }
+            }
+        }
+    }
+
     unsafe fn matmul_and_attention(api: &OpenClApi, dev: ClDeviceId, name: &str) {
         let hd = 64usize;
-        let (ctx, q, _, kernels) = init_opencl_context(api, dev, hd, 2, None, false, &[true; N_KINDS]).unwrap();
+        let (ctx, q, _, kernels) = init_opencl_context(api, dev, &[(hd, 2, None)], true, false, &[true; N_KINDS]).unwrap();
         // An error in their text would only turn them off. NVIDIA cards before 2016 (sm_61) fail here for a good reason.
         assert_eq!(kernels.dot.is_some(), name.contains("NVIDIA") || name.contains("Tesla"), "{name}: whole-number kernels");
         let (mut rng, mut used) = (Rng(7), 0usize);
@@ -5474,6 +6238,7 @@ mod tests {
 
         let (heads, kv_heads, start) = (4usize, 2usize, 300usize);
         let (q_dim, kv_dim, stride) = (heads * hd, kv_heads * hd, heads * hd + 32);
+        let shape = AttnShape { heads, hd, kv_dim, scale: 0.125, window: NO_WINDOW, out_stride: stride };
         let queries: Vec<f32> = (0..70 * q_dim).map(|_| rng.float() * 3.0).collect();
         let halves = |rng: &mut Rng| -> Vec<u8> {
             (0..400 * kv_dim).flat_map(|_| ((0x3800u16 + (rng.next() % 0x800) as u16) | ((rng.next() & 1) << 15) as u16).to_le_bytes()).collect()
@@ -5481,6 +6246,7 @@ mod tests {
         let qb = alloc_copy_f32(api, ctx, &queries, &mut used).unwrap();
         let kb = alloc_copy_bytes(api, ctx, &halves(&mut rng), &mut used).unwrap();
         let vb = alloc_copy_bytes(api, ctx, &halves(&mut rng), &mut used).unwrap();
+        let kernels = &kernels.attn[0];
         assert!(!kernels.attn_batch.is_null());
         // The past of 384 keys is cut in 3 stretches, one of 385 in 4.
         let few = |first: usize, b: usize| {
@@ -5488,7 +6254,7 @@ mod tests {
             let qb = alloc_copy_f32(api, ctx, &queries[first * q_dim..(first + b) * q_dim], &mut n).unwrap();
             let out = alloc_rw(api, ctx, b * stride * 4, &mut n).unwrap();
             let parts = alloc_rw(api, ctx, b * ATTN_SEGS * (q_dim + 2 * heads) * 4, &mut n).unwrap();
-            enqueue_attn_one(api, q, &kernels, [&qb, &kb, &vb, &parts, &out], heads, kv_dim, hd, 381 + first, stride, b);
+            enqueue_attn_one(api, q, kernels, [&qb, &kb, &vb, &parts, &out], &shape, 381 + first, b);
             read(api, q, &out, b * stride)
         };
         let alone: Vec<f32> = (0..FEW).flat_map(|t| few(t, 1)).collect();
@@ -5501,11 +6267,11 @@ mod tests {
                 let out = alloc_rw(api, ctx, b * stride * 4, &mut n).unwrap();
                 if k == kernels.attn_one {
                     let parts = alloc_rw(api, ctx, ATTN_SEGS * (q_dim + 2 * heads) * 4, &mut n).unwrap();
-                    enqueue_attn_one(api, q, &kernels, [&qb, &kb, &vb, &parts, &out], heads, kv_dim, hd, start + 1, stride, b);
+                    enqueue_attn_one(api, q, kernels, [&qb, &kb, &vb, &parts, &out], &shape, start + 1, b);
                     return read(api, q, &out, stride);
                 }
                 let f = if k == kernels.attn_batch { enqueue_attn_batch } else { enqueue_attn_plain };
-                f(api, q, &kernels, [&qb, &kb, &vb, &out], heads, kv_dim, hd, start, stride, b);
+                f(api, q, kernels, [&qb, &kb, &vb, &out], &shape, start, b);
                 read(api, q, &out, b * stride)
             };
             let new = if b == 1 { kernels.attn_one } else { kernels.attn_batch };

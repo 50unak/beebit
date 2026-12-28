@@ -638,6 +638,7 @@ fn moe_on_the_card_matches_the_processor() {
         for (experts, norm_meta, tag) in [
             (ExpertType::F16, None, "f16"),
             (ExpertType::Q4_0, Some(false), "q4_0"),
+            (ExpertType::Q8_0, None, "q8_0"),
             (ExpertType::Low(GgmlType::Q4K, GgmlType::Q4K), None, "q4_k"),
         ] {
             // Widths that are no multiple of 256, as in Qwen3 0.6B or OLMoE, only for formats of 32 values in a block.

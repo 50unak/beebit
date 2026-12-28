@@ -11,7 +11,7 @@
 //! 5. Dynamic-energy `FastLmHead` candidate filter + greedy n-gram speculative batch verification.
 
 use crate::fast_head::{FastLmHead, LmHeadStrategy};
-use crate::gguf::{f16_to_f32, f32_to_f16, GgmlType, GgufFile, MetadataValue};
+use crate::gguf::{f16_to_f32, f32_to_f16, GgmlType, GgufFile, MetadataValue, ModelFile};
 use crate::gpu::{GpuEngine, GpuLayersMode, FEW};
 use crate::memory::{ChunkDescriptor, MiniChunkRing};
 use crate::moe::{ExpertSource, ExpertStore, MoeFfn, MoeParams, MoeScratch};
@@ -160,7 +160,8 @@ impl ModelConfig {
         };
         // Qwen3.5: every `full_attention_interval`-th layer attends; the others are Gated DeltaNet.
         let is_qwen35 = arch == "qwen35" || arch == "qwen35moe";
-        let gdn = if is_qwen35 {
+        let is_qwen4 = arch == "qwen4exp";
+        let gdn = if is_qwen35 || is_qwen4 {
             let g = |k: &str| get_meta(k).and_then(|v| v.as_usize()).unwrap_or(0);
             let dims = crate::gdn::GdnDims {
                 conv_k: g("ssm.conv_kernel"),
@@ -196,10 +197,20 @@ impl ModelConfig {
                     head_dim: if swa { head_dim_swa } else { head_dim },
                     ffn: per_layer("feed_forward_length", l, intermediate_size),
                     kv_src: if l >= kv_from { kv_from - if swa { 2 } else { 1 } } else { l },
-                    recurrent: gdn.is_some() && (l + 1) % full_attn_interval != 0,
+                    recurrent: gdn.is_some()
+                        && match get_meta("attention.recurrent_layers") {
+                            Some(v) if is_qwen4 => v.usize_at(l).unwrap_or(0) != 0,
+                            _ => (l + 1) % full_attn_interval != 0,
+                        },
                 }
             })
             .collect();
+        let qwen4 = if is_qwen4 {
+            let recurrent: Vec<bool> = layer_dims.iter().map(|ld| ld.recurrent).collect();
+            Some(crate::qwen4::Params::from_gguf(gguf, &arch, hidden_size, &recurrent)?)
+        } else {
+            None
+        };
         for ld in layer_dims.iter_mut().filter(|ld| ld.recurrent) {
             ld.num_heads = 0;
             ld.num_kv_heads = 0;
@@ -393,7 +404,9 @@ impl ModelConfig {
             logit_scale,
             ple_dim,
             gdn,
-            attn_out_gate: is_qwen35 || is_muse,
+            qwen4,
+            turbo_q4: false,
+            attn_out_gate: is_qwen35 || is_qwen4 || is_muse,
             embed_norm: is_muse,
             rope_swa_only: is_muse,
             post_norm_eps: if is_muse { 1e-8 } else { rms_eps },
@@ -514,8 +527,12 @@ pub struct ModelConfig {
     pub logit_scale: f32,
     /// Gemma 4 per-layer token embeddings: width per layer (0 = none).
     pub ple_dim: usize,
-    /// Qwen3.5 Gated DeltaNet shapes (recurrent layers are marked in `layer_dims`).
+    /// Qwen3.5 and Qwen4 Gated DeltaNet shapes (recurrent layers are marked in `layer_dims`).
     pub gdn: Option<crate::gdn::GdnDims>,
+    /// What only Qwen4 has; its layers are run by [`crate::qwen4`].
+    pub qwen4: Option<crate::qwen4::Params>,
+    /// The layers were packed to Q4 (`--mode turbo-q4`), so keys and values are not those of the file's weights.
+    pub turbo_q4: bool,
     /// Attention output gate, `out *= sigmoid(gate)`: `attn_gate` rows (Muse), else half of the
     /// `attn_q` rows (Qwen3.5).
     pub attn_out_gate: bool,
@@ -590,7 +607,20 @@ impl ModelConfig {
         }
     }
 
-    /// Model features only the CPU path implements (no GPU offload or layer streaming).
+    /// Some layers attend only to the last tokens.
+    #[inline]
+    pub fn has_windows(&self) -> bool {
+        self.swa_period > 0 || self.swa_layers.contains(&true)
+    }
+
+    /// The graphics card has everything this model needs: all but Qwen4 and the small Gemma 4 models (E2B, E4B), which have
+    /// an input of their own for every layer and layers without keys and values.
+    #[inline]
+    pub fn runs_on_card(&self) -> bool {
+        self.ple_dim == 0 && self.qwen4.is_none() && self.layer_dims.iter().enumerate().all(|(l, ld)| ld.kv_src == l)
+    }
+
+    /// Features that layers streamed from the disk do not have.
     #[inline]
     pub fn needs_cpu_layers(&self) -> bool {
         self.gelu
@@ -614,7 +644,8 @@ impl ModelConfig {
     /// KV-cache memory per token of context, in bytes.
     pub fn kv_bytes_per_token(&self) -> usize {
         let per_value = if self.kv_q8 { 1.0 + 4.0 / KV_Q8_GROUP as f64 } else { 2.0 };
-        (self.kv_values_per_token() as f64 * per_value * 2.0) as usize
+        let index = self.qwen4.as_ref().map_or(0, |p| 4 * p.attn_layers.len() * p.idx_dim / p.pool);
+        (self.kv_values_per_token() as f64 * per_value * 2.0) as usize + index
     }
 
     /// K (or V) values the cache keeps per token: every layer with its own K/V.
@@ -719,10 +750,14 @@ fn ram_budget(ram_budget_mb: Option<usize>) -> Option<u64> {
     }
 }
 
+/// The table whose rows are read from the file for every token.
+const ON_DISK: &str = "per_layer_token_embd.weight";
+
 /// Bytes the weights take in RAM, with the `IQ1`/`IQ2`/`IQ3` ones unpacked or as they are in the file.
 fn resident_bytes(gguf: &GgufFile, unpacked: bool) -> u64 {
     gguf.tensors
         .values()
+        .filter(|t| t.name != ON_DISK)
         .map(|t| {
             let tile = if unpacked { crate::simd::iq_unpacked_tile_bytes(t.ggml_type) as u64 } else { 0 };
             // The embedding / head rows become Q8_0 rows plus the 2-bit head sketch.
@@ -746,6 +781,31 @@ fn auto_context(left: u64, kv: u64, limit: usize) -> usize {
         .rev()
         .find(|&n| n <= limit && n as u64 * kv <= left)
         .unwrap_or(MIN_AUTO_CONTEXT.min(limit))
+}
+
+/// The longest context up to `ctx` with which the whole model stays on the cards: keys and values of all of it are
+/// reserved there, and every layer they push out runs on the processor. `rooms`: free bytes, of the first card and of all.
+/// A model that does not fit at any length keeps `ctx`. A chat that needs more gets a longer one later.
+fn context_on_card(rooms: &[u64], weights: u64, kv: u64, ctx: usize) -> usize {
+    let fits = |n: usize, room: u64| weights + n as u64 * kv <= room;
+    rooms
+        .iter()
+        .find_map(|&room| AUTO_CONTEXTS.into_iter().rev().chain([MIN_AUTO_CONTEXT]).find(|&n| n <= ctx && fits(n, room)))
+        .unwrap_or(ctx)
+}
+
+#[cfg(test)]
+#[test]
+fn auto_context_keeps_the_model_on_the_card() {
+    const GB: u64 = 1 << 30;
+    // 8B in Q4 on a card with 6.7 GB free: all layers at 8K, not at 32K.
+    assert_eq!(context_on_card(&[67 * GB / 10], 5 * GB + GB / 4, 144 << 10, 32768), 8192);
+    assert_eq!(context_on_card(&[20 * GB], 5 * GB, 144 << 10, 32768), 32768);
+    assert_eq!(context_on_card(&[20 * GB], 5 * GB, 144 << 10, 4096), 4096);
+    // Too large for one card, not for two; too large for both; no card.
+    assert_eq!(context_on_card(&[13 * GB, 26 * GB], 18 * GB, 96 << 10, 32768), 32768);
+    assert_eq!(context_on_card(&[4 * GB, 8 * GB], 18 * GB, 96 << 10, 16384), 16384);
+    assert_eq!(context_on_card(&[], 5 * GB, 144 << 10, 16384), 16384);
 }
 
 #[cfg(test)]
@@ -1111,6 +1171,8 @@ pub struct KvCache {
     /// Gated DeltaNet state of every recurrent layer (empty for other models), at `rs_off[l]`.
     pub rs: Vec<f32>,
     pub rs_off: Vec<usize>,
+    /// Qwen4: one index key for every block of tokens, `[attention layer][block][idx_dim]`.
+    pub idx_keys: Vec<f32>,
     /// Copies of `rs` after prefixes of the current sequence, with the tokens of each prefix: the
     /// last two places saved, shortest first (before a reply, and after it).
     rs_snaps: Vec<(Vec<u32>, Vec<f32>)>,
@@ -1139,6 +1201,7 @@ impl KvCache {
                 }
             }
         }
+        rs_total += cfg.qwen4.as_ref().map_or(0, |p| p.state_len(cfg.hidden_size));
         Self {
             num_layers: cfg.num_layers,
             max_seq_len: cfg.max_seq_len,
@@ -1155,6 +1218,7 @@ impl KvCache {
             vs: vec![0.0f32; q8_len / KV_Q8_GROUP],
             rs: vec![0.0f32; rs_total],
             rs_off,
+            idx_keys: vec![0.0f32; cfg.qwen4.as_ref().map_or(0, |p| p.idx_len(cfg.max_seq_len))],
             rs_snaps: Vec::new(),
         }
     }
@@ -1250,6 +1314,41 @@ impl KvCache {
             attn_multi8_q8(q, lens, starts, &self.kq, &self.ks, &self.vq, &self.vs, off0, hd, hd, scale, scores, out);
         } else {
             attn_multi8_f16(q, lens, starts, &self.k, &self.v, off0, hd, hd, scale, scores, out);
+        }
+    }
+
+    /// Copies the keys and values of KV head `head` at the positions `runs` (`(start, length)`) side by side into `to`
+    /// and returns how many there are.
+    pub fn pick(&self, layer: usize, head: usize, runs: &[(usize, usize)], to: &mut crate::qwen4::Picked) -> usize {
+        let hd = self.layer_head_dim[layer];
+        fn copy<T: Copy>(to: &mut Vec<T>, from: &[T], runs: &[(usize, usize)], first: usize, each: usize) {
+            to.clear();
+            for &(s, n) in runs {
+                to.extend_from_slice(&from[first + s * each..first + (s + n) * each]);
+            }
+        }
+        let first = self.offset(layer, head, 0);
+        if self.is_q8() {
+            copy(&mut to.kq, &self.kq, runs, first, hd);
+            copy(&mut to.vq, &self.vq, runs, first, hd);
+            copy(&mut to.ks, &self.ks, runs, first / KV_Q8_GROUP, hd / KV_Q8_GROUP);
+            copy(&mut to.vs, &self.vs, runs, first / KV_Q8_GROUP, hd / KV_Q8_GROUP);
+        } else {
+            copy(&mut to.k, &self.k, runs, first, hd);
+            copy(&mut to.v, &self.v, runs, first, hd);
+        }
+        runs.iter().map(|r| r.1).sum()
+    }
+
+    /// Attention of `nq` queries to the `len` keys and values of `p` (see [`Self::pick`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_picked(&self, q: &[f32], nq: usize, p: &crate::qwen4::Picked, len: usize, hd: usize, scale: f32, scores: &mut Vec<f32>, out: &mut [f32]) {
+        let (lens, starts) = ([len; 8 * ATTN_MAX_SETS], [0; 8 * ATTN_MAX_SETS]);
+        let (lens, starts) = (&lens[..nq], &starts[..nq]);
+        if self.is_q8() {
+            attn_multi8_q8(q, lens, starts, &p.kq, &p.ks, &p.vq, &p.vs, 0, hd, hd, scale, scores, out);
+        } else {
+            attn_multi8_f16(q, lens, starts, &p.k, &p.v, 0, hd, hd, scale, scores, out);
         }
     }
 
@@ -1598,6 +1697,7 @@ pub struct DecodeScratch {
     gdn: crate::gdn::GdnScratch,
     gdn_xn: Vec<f32>,
     qgate: Vec<f32>,
+    qwen4: crate::qwen4::Scratch,
     /// Measured cost of steps over several tokens; kept from reply to reply.
     pub step_cost: crate::speculative::StepCost,
 }
@@ -1641,6 +1741,7 @@ impl DecodeScratch {
             gdn: Default::default(),
             gdn_xn: Vec::new(),
             qgate: Vec::new(),
+            qwen4: Default::default(),
             step_cost: Default::default(),
         }
     }
@@ -1677,6 +1778,8 @@ pub struct Engine {
     pub moe_store: Option<Arc<ExpertStore>>,
     /// Gemma 4 per-layer embeddings (E2B/E4B).
     ple: Option<crate::ple::PleModel>,
+    /// The layers of a Qwen4 model (`layers` is then empty).
+    qwen4: Option<crate::qwen4::Qwen4Model>,
 }
 
 /// Control and user-defined token ids from GGUF `tokenizer.ggml.token_type` (types 3 and 4),
@@ -1738,6 +1841,7 @@ impl Engine {
         self.moe_store = None;
         self.lm_head_q8 = None;
         self.ple = None;
+        self.qwen4 = None;
         crate::memory::return_freed_to_os();
     }
 
@@ -1766,6 +1870,7 @@ impl Engine {
         let mut cfg = ModelConfig::from_gguf(gguf, if auto { MIN_AUTO_CONTEXT } else { max_seq_len })?;
         // q8 KV needs whole 32-value groups per head.
         cfg.kv_q8 = kv_q8_requested() && cfg.head_dim % KV_Q8_GROUP == 0;
+        cfg.turbo_q4 = matches!(mode, EngineMode::TurboQ4);
         if auto {
             let kv = cfg.kv_bytes_per_token() as u64;
             let unpacked = iq_unpack_fits(gguf, kv * MIN_AUTO_CONTEXT as u64, ram_budget_mb);
@@ -1773,6 +1878,11 @@ impl Engine {
             // Repacking, scratch buffers and the prefix cache need some too.
             let left = ram_budget(ram_budget_mb).map_or(0, |b| b.saturating_sub(need + need / 20 + (512 << 20)));
             cfg.max_seq_len = auto_context(left, kv, cfg.context_limit());
+            if cfg.runs_on_card() {
+                let weights = resident_bytes(gguf, false);
+                let rooms = crate::gpu::rooms_on_cards(gpu_mode, gpu_device);
+                cfg.max_seq_len = context_on_card(&rooms, weights + weights / 20 + (384 << 20), kv, cfg.max_seq_len);
+            }
         }
         cfg.max_seq_len = fit_context(cfg.max_seq_len, cfg.train_ctx, cfg.kv_bytes_per_token());
         let max_seq_len = cfg.max_seq_len;
@@ -1787,7 +1897,7 @@ impl Engine {
         let num_layers = cfg.num_layers;
         let rope_theta = cfg.rope_theta;
 
-        let mut file = File::open(&gguf.path)?;
+        let mut file = ModelFile::open(&gguf.path)?;
         let emb_raw = gguf.read_tensor_bytes(&mut file, "token_embd.weight")?;
         let token_embd_q8 =
             RowMatrixQ8::from_gguf_raw(&emb_raw, emb_info.ggml_type, vocab_size, hidden_size);
@@ -1805,8 +1915,9 @@ impl Engine {
             None
         };
 
-        let output_norm = gguf.read_tensor_f32(&mut file, "output_norm.weight")?;
-        if output_norm.len() != hidden_size {
+        // The last mixer of Qwen4 has the norm in it.
+        let output_norm = if cfg.qwen4.is_some() { Vec::new() } else { gguf.read_tensor_f32(&file, "output_norm.weight")? };
+        if cfg.qwen4.is_none() && output_norm.len() != hidden_size {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -1850,7 +1961,7 @@ impl Engine {
 
         let prefer_q4 = matches!(mode, EngineMode::TurboQ4);
         let moe_params = MoeParams::from_gguf(gguf, &cfg.arch, num_layers)?;
-        let gpu_mode = if cfg.needs_cpu_layers() { GpuLayersMode::CpuOnly } else { gpu_mode };
+        let gpu_mode = if cfg.runs_on_card() { gpu_mode } else { GpuLayersMode::CpuOnly };
 
         let mut formats: Vec<GgmlType> = Vec::new();
         for (name, t) in &gguf.tensors {
@@ -1864,7 +1975,7 @@ impl Engine {
         }
 
         // Initialize universal OpenCL GPU backend if requested & available
-        let start_card = |device| match GpuEngine::try_init(&cfg, &rope, moe_params.as_ref(), &formats, gpu_mode, device, pool) {
+        let start_card = |device| match GpuEngine::try_init(&cfg, &rope, rope_swa.as_ref(), moe_params.as_ref(), &formats, gpu_mode, device, pool) {
             Ok(g) => g,
             Err(err) => {
                 eprintln!("[BeeBit GPU] Warning: GPU init failed ({err}).");
@@ -1933,10 +2044,16 @@ impl Engine {
         } else {
             let mut layers = Vec::with_capacity(num_layers);
             let mut resident_layer_bytes = 0usize;
+            let qwen4 = match (&cfg.qwen4, &moe_params) {
+                (None, _) => None,
+                (Some(_), Some(p)) => Some(crate::qwen4::Qwen4Model::load(gguf, &mut file, &cfg, p, moe_store.as_ref(), pool)?),
+                (Some(_), None) => return Err(io::Error::new(io::ErrorKind::InvalidData, "Qwen4 without experts is not supported")),
+            };
+            resident_layer_bytes += qwen4.as_ref().map_or(0, |m| m.byte_len());
             let mut gpu_full = cards.is_empty() || max_gpu_layers == 0;
             let mut card = 0;
 
-            for l in 0..num_layers {
+            for l in 0..if qwen4.is_some() { 0 } else { num_layers } {
                 // The card opens the packed IQ formats itself.
                 let to_card = !gpu_full && l < max_gpu_layers;
                 crate::simd::set_iq_unpack(unpack_iq && !to_card);
@@ -1946,9 +2063,7 @@ impl Engine {
                 let qkv_name = format!("blk.{l}.attn_qkv.weight");
                 let v_name = format!("blk.{l}.attn_v.weight");
                 let gdn = if ld.recurrent {
-                    let g = crate::gdn::GdnLayer::load(gguf, &mut file, l, hidden_size, cfg.gdn.as_ref().unwrap())?;
-                    resident_layer_bytes += g.byte_len();
-                    Some(g)
+                    Some(crate::gdn::GdnLayer::load(gguf, &mut file, l, hidden_size, cfg.gdn.as_ref().unwrap(), false)?)
                 } else {
                     None
                 };
@@ -1998,18 +2113,16 @@ impl Engine {
                     load_tiled(gguf, &mut file, &format!("blk.{l}.attn_output.weight"), prefer_q4)?
                 };
                 let out_gate = format!("blk.{l}.attn_gate.weight");
-                if cfg.attn_out_gate && gguf.tensors.contains_key(&out_gate) {
+                // The tensor of this name in a Gated DeltaNet layer is a part of `gdn`.
+                if cfg.attn_out_gate && !ld.recurrent && gguf.tensors.contains_key(&out_gate) {
                     w_qgate = Some(load_tiled(gguf, &mut file, &out_gate, prefer_q4)?);
-                }
-                if let Some(ref g) = w_qgate {
-                    resident_layer_bytes += g.byte_len();
                 }
                 let gate_name = format!("blk.{l}.ffn_gate.weight");
                 let up_name = format!("blk.{l}.ffn_up.weight");
                 let down_name = format!("blk.{l}.ffn_down.weight");
 
                 let moe_here = moe_params.as_ref().filter(|_| MoeFfn::layer_is_moe(gguf, l));
-                let load_moe = |file: &mut File, p: &MoeParams| {
+                let load_moe = |file: &mut ModelFile, p: &MoeParams| {
                     MoeFfn::load(gguf, file, l, cfg.hidden_size, cfg.rms_eps, p, prefer_q4, moe_store.as_ref(), pool)
                 };
                 // Fused gate|up rows in ffn_up (Phi-3/4): no ffn_gate tensor.
@@ -2022,13 +2135,24 @@ impl Engine {
                     load_tiled(gguf, &mut file, &gate_name, prefer_q4)?
                 };
 
+                let scale_name = format!("blk.{l}.layer_output_scale.weight");
+                let out_scale = if gguf.tensors.contains_key(&scale_name) {
+                    gguf.read_tensor_f32(&mut file, &scale_name)?.first().copied().unwrap_or(1.0)
+                } else {
+                    1.0
+                };
+
                 // Try GPU offload first: if it fits in VRAM, upload directly and keep 0 bytes in CPU RAM!
                 if !gpu_full && l < max_gpu_layers {
                     {
                         let up_down = match moe_here {
                             Some(_) => None,
                             None => Some([
-                                load_tiled(gguf, &mut file, &up_name, prefer_q4)?,
+                                if fused_up {
+                                    load_tiled_rows(gguf, &mut file, &up_name, ld.ffn, 2 * ld.ffn, prefer_q4)?
+                                } else {
+                                    load_tiled(gguf, &mut file, &up_name, prefer_q4)?
+                                },
                                 load_tiled(gguf, &mut file, &down_name, prefer_q4)?,
                             ]),
                         };
@@ -2036,6 +2160,8 @@ impl Engine {
                         card = card.max(planned);
                         let pushed = loop {
                             let r = cards[card].try_push_layer(
+                                l,
+                                out_scale,
                                 &norms.attn_norm,
                                 norms.q_norm.as_deref(),
                                 norms.k_norm.as_deref(),
@@ -2045,10 +2171,13 @@ impl Engine {
                                 norms.attn_sub_norm.as_deref(),
                                 &norms.ffn_norm,
                                 norms.ffn_sub_norm.as_deref(),
+                                [norms.post_attn_norm.as_deref(), norms.post_ffn_norm.as_deref()],
+                                w_qgate.as_ref(),
                                 &wq,
                                 &wk,
                                 &wv,
                                 &wo,
+                                gdn.as_ref(),
                                 up_down.as_ref().map(|[up, down]| [&w_gate, up, down]),
                             );
                             match r {
@@ -2171,13 +2300,14 @@ impl Engine {
                 } else {
                     resident_layer_bytes += w_gate.byte_len() + w_up.byte_len();
                 }
-                resident_layer_bytes += wo.byte_len() + w_down.byte_len();
+                resident_layer_bytes += wo.byte_len() + w_down.byte_len() + w_qgate.as_ref().map_or(0, TiledMatrix::byte_len);
                 if let Some((ref up_r, ref dn_c)) = relu2_exact_ffn {
                     resident_layer_bytes += up_r.data.len() + dn_c.data.len();
                 }
                 if let Some(ref m) = moe {
                     resident_layer_bytes += m.byte_len();
                 }
+                resident_layer_bytes += gdn.as_ref().map_or(0, crate::gdn::GdnLayer::byte_len);
                 let ple = if cfg.ple_dim > 0 {
                     Some(crate::ple::PleLayer::load(gguf, &mut file, l, cfg.ple_dim, cfg.hidden_size)?)
                 } else {
@@ -2186,13 +2316,6 @@ impl Engine {
                 if let Some(ref p) = ple {
                     resident_layer_bytes += p.byte_len();
                 }
-                let scale_name = format!("blk.{l}.layer_output_scale.weight");
-                let out_scale = if gguf.tensors.contains_key(&scale_name) {
-                    gguf.read_tensor_f32(&mut file, &scale_name)?.first().copied().unwrap_or(1.0)
-                } else {
-                    1.0
-                };
-
                 layers.push(InMemoryLayer {
                     norms,
                     wq,
@@ -2268,13 +2391,14 @@ impl Engine {
                 moe_experts: moe_params.as_ref().map(|p| (p.n_expert, p.n_used)),
                 moe_store,
                 ple,
+                qwen4,
             })
         }
     }
 
     fn load_streaming_backend(
         gguf: &GgufFile,
-        file: &mut File,
+        file: &mut ModelFile,
         cfg: ModelConfig,
         token_embd_q8: RowMatrixQ8,
         lm_head_q8: Option<RowMatrixQ8>,
@@ -2312,7 +2436,7 @@ impl Engine {
             off_wdown,
         };
 
-        let expected_header = build_beestream_header(gguf, file, &cfg, total_bytes)?;
+        let expected_header = build_beestream_header(gguf, file.first_mut(), &cfg, total_bytes)?;
         let expected_file_size = (BEESTREAM_HEADER_BYTES + cfg.num_layers * total_bytes) as u64;
         let reuse_existing = verify_beestream_cache(&pack_path, expected_file_size, &expected_header);
 
@@ -2395,6 +2519,7 @@ impl Engine {
             moe_experts: None,
             moe_store: None,
             ple: None,
+            qwen4: None,
         })
     }
 
@@ -2404,6 +2529,16 @@ impl Engine {
         match self.rope_swa {
             Some(ref r) if self.cfg.is_swa_layer(l) => r,
             _ => &self.rope,
+        }
+    }
+
+    /// What the LM head reads: the hidden state after the last norm.
+    #[inline]
+    fn final_norm(&self, x: &[f32], out: &mut [f32]) {
+        match self.qwen4 {
+            // Its last mixer has done it.
+            Some(_) => out.copy_from_slice(x),
+            None => rmsnorm(x, &self.output_norm, self.cfg.rms_eps, out),
         }
     }
 
@@ -2422,6 +2557,12 @@ impl Engine {
             let s = 1.0 / (ss / dst.len() as f32 + self.cfg.rms_eps).sqrt();
             dst.iter_mut().for_each(|v| *v *= s);
         }
+    }
+
+    /// The table of words is the head, and its rows go into the first layer as they are.
+    #[inline]
+    fn words_on_card(&self) -> bool {
+        self.lm_head_q8.is_none() && !self.cfg.embed_norm && self.cfg.embed_scale == 1.0
     }
 
     /// Returns `true` when all transformer layers and the LM head run on the GPU
@@ -2463,7 +2604,7 @@ impl Engine {
         // SAFETY: the buffer holds `b` rows of `d` floats after the call above.
         let xs = unsafe { std::slice::from_raw_parts_mut(scratch.batch.xs.as_mut_ptr(), b * d) };
         for (&t, x) in tokens.iter().zip(xs.chunks_exact_mut(d)) {
-            self.token_embd_q8.dequantize_row(t as usize, x);
+            self.embed_into(t, x);
         }
         g.forward_layers_batch(xs, b, pos, false, pool);
     }
@@ -2495,6 +2636,27 @@ impl Engine {
         }))
     }
 
+    /// `KvCache::save_recurrent` with the state that is on the card.
+    pub fn save_recurrent(&self, kv: &mut KvCache, tokens: &[u32]) {
+        let there = match (&self.gpu, self.on_cpu.get()) {
+            (Some(g), None) if self.cfg.gdn.is_some() => g.lock().unwrap_or_else(|e| e.into_inner()).copy_recurrent(kv, false),
+            _ => true,
+        };
+        // After a stop of the card the processor reads all tokens again.
+        if there {
+            kv.save_recurrent(tokens);
+        }
+    }
+
+    /// `KvCache::resume_recurrent`, and the card gets the state too.
+    pub fn resume_recurrent(&self, kv: &mut KvCache, prompt: &[u32]) -> usize {
+        let n = kv.resume_recurrent(prompt);
+        if let (1.., Some(g), None) = (n, &self.gpu, self.on_cpu.get()) {
+            g.lock().unwrap_or_else(|e| e.into_inner()).copy_recurrent(kv, true);
+        }
+        n
+    }
+
     /// Uploads Radix-restored KV prefix `[0..matched_tokens]` to GPU VRAM (no-op on pure CPU).
     pub fn sync_kv_prefix_to_gpu(&self, kv: &KvCache, matched_tokens: usize) {
         if let (Some(g), None) = (&self.gpu, self.on_cpu.get()) {
@@ -2503,11 +2665,12 @@ impl Engine {
     }
 
     /// Downloads newly computed GPU KV blocks `[start_pos..end_pos]` into `kv` for SSD `.beekv` persistence.
-    /// `false`: the card has stopped and `kv` does not have them, so they must not be saved.
+    /// `false`: the card has stopped and `kv` does not have them, so they must not be saved. Blocks of a model with a
+    /// recurrent state are never saved, so they stay on the card.
     #[must_use]
     pub fn sync_kv_range_from_gpu(&self, kv: &mut KvCache, start_pos: usize, end_pos: usize) -> bool {
         match (&self.gpu, self.on_cpu.get()) {
-            (Some(g), None) => g.lock().unwrap_or_else(|e| e.into_inner()).download_kv_range(kv, start_pos, end_pos),
+            (Some(g), None) if self.cfg.gdn.is_none() => g.lock().unwrap_or_else(|e| e.into_inner()).download_kv_range(kv, start_pos, end_pos),
             _ => true,
         }
     }
@@ -2537,15 +2700,18 @@ impl Engine {
         if pos >= self.cfg.max_seq_len {
             return (0, 0.0);
         }
+        if pos == 0 {
+            kv.reset_recurrent();
+        }
         // Full-GPU zero-PCIe fast path!
         if self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head {
             if let Some(ref g_mtx) = self.gpu {
                 let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
                 g.note_tokens(&[token_id], pos);
-                let best = if self.lm_head_q8.is_none() && g.has_words() {
+                let best = if self.words_on_card() && g.has_words() {
                     g.forward_tied_gpu_argmax(&[token_id], pos, 0, pool)
                 } else {
-                    self.token_embd_q8.dequantize_row(token_id as usize, &mut scratch.x);
+                    self.embed_into(token_id, &mut scratch.x);
                     g.forward_layers_batch(&mut scratch.x, 1, pos, false, pool);
                     g.gpu_argmax_at(0)
                 };
@@ -2559,12 +2725,7 @@ impl Engine {
 
         self.forward_hidden(token_id, pos, kv, scratch, pool, mode);
 
-        rmsnorm(
-            &scratch.x,
-            &self.output_norm,
-            self.cfg.rms_eps,
-            &mut scratch.x_norm,
-        );
+        self.final_norm(&scratch.x, &mut scratch.x_norm);
         quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
 
         let head_q8 = self.lm_head_q8.as_ref().unwrap_or(&self.token_embd_q8);
@@ -2598,11 +2759,14 @@ impl Engine {
             logits.resize(self.cfg.vocab_size, 0.0);
             return;
         }
+        if pos == 0 {
+            kv.reset_recurrent();
+        }
         if self.is_full_gpu() {
             if let Some(ref g) = self.gpu {
                 let mut g = g.lock().unwrap_or_else(|e| e.into_inner());
                 g.note_tokens(&[token_id], pos);
-                self.token_embd_q8.dequantize_row(token_id as usize, &mut scratch.x);
+                self.embed_into(token_id, &mut scratch.x);
                 g.forward_layers_batch(&mut scratch.x, 1, pos, false, pool);
                 g.read_logits_at(0, logits);
                 drop(g);
@@ -2623,7 +2787,7 @@ impl Engine {
         pool: &SubCorePool,
         logits: &mut Vec<f32>,
     ) {
-        rmsnorm(&scratch.x, &self.output_norm, self.cfg.rms_eps, &mut scratch.x_norm);
+        self.final_norm(&scratch.x, &mut scratch.x_norm);
         quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
 
         let head_q8 = self.lm_head_q8.as_ref().unwrap_or(&self.token_embd_q8);
@@ -2682,7 +2846,7 @@ impl Engine {
             let mut x_norm = vec![0.0f32; d];
             for (t, act) in acts.iter_mut().enumerate() {
                 let h = &hiddens[(gi * GROUP + t) * d..(gi * GROUP + t + 1) * d];
-                rmsnorm(h, &self.output_norm, self.cfg.rms_eps, &mut x_norm);
+                self.final_norm(h, &mut x_norm);
                 quantize_f32_to_q8k(&x_norm, act);
                 zs.push(head_q8.head_act_q8_0(&x_norm));
             }
@@ -3005,12 +3169,7 @@ impl Engine {
         sampler: &mut crate::sampler::Sampler,
         history: &[u32],
     ) -> (u32, f32) {
-        rmsnorm(
-            &scratch.x,
-            &self.output_norm,
-            self.cfg.rms_eps,
-            &mut scratch.x_norm,
-        );
+        self.final_norm(&scratch.x, &mut scratch.x_norm);
         quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
         let head_q8 = self.lm_head_q8.as_ref().unwrap_or(&self.token_embd_q8);
         let margin = sampler.params.top_k.max(1) + sampler.params.repeat_last_n.min(256) + 256;
@@ -3048,12 +3207,15 @@ impl Engine {
             return;
         }
         let tokens = &tokens[..tokens.len().min(self.cfg.max_seq_len - start_pos)];
+        if start_pos == 0 {
+            kv.reset_recurrent();
+        }
         if self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head {
             if let Some(ref g_mtx) = self.gpu {
                 let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
                 let batch_cap = g.batch_tokens();
                 for (i, part) in tokens.chunks(batch_cap).enumerate() {
-                    self.run_on_card(&mut g, part, start_pos + i * batch_cap, self.lm_head_q8.is_none(), scratch, pool);
+                    self.run_on_card(&mut g, part, start_pos + i * batch_cap, self.words_on_card(), scratch, pool);
                 }
                 return;
             }
@@ -3102,6 +3264,9 @@ impl Engine {
         }
         let tokens = &tokens[..tokens.len().min(self.cfg.max_seq_len - start_pos)];
 
+        if start_pos == 0 {
+            kv.reset_recurrent();
+        }
         // Full-GPU zero-PCIe batched prefill path!
         if self.gpu_layers == self.cfg.num_layers && self.gpu_has_lm_head {
             if let Some(ref g_mtx) = self.gpu {
@@ -3110,7 +3275,7 @@ impl Engine {
                 let batch_cap = g.batch_tokens();
                 let mut offset = 0usize;
                 let mut best = (0, 0.0);
-                if self.lm_head_q8.is_none() && g.has_words() {
+                if self.words_on_card() && g.has_words() {
                     while offset + batch_cap < tokens.len() {
                         g.forward_tied_gpu_hidden_only(
                             &tokens[offset..offset + batch_cap],
@@ -3130,8 +3295,7 @@ impl Engine {
                             std::slice::from_raw_parts_mut(scratch.batch.xs.as_mut_ptr(), b * d)
                         };
                         for (bi, &tok) in tokens[offset..offset + b].iter().enumerate() {
-                            self.token_embd_q8
-                                .dequantize_row(tok as usize, &mut xs_mut[bi * d..(bi + 1) * d]);
+                            self.embed_into(tok, &mut xs_mut[bi * d..(bi + 1) * d]);
                         }
                         g.forward_layers_batch(xs_mut, b, start_pos + offset, false, pool);
                         if offset + b == tokens.len() {
@@ -3167,12 +3331,7 @@ impl Engine {
                     );
                     offset += b;
                 }
-                rmsnorm(
-                    &scratch.x,
-                    &self.output_norm,
-                    self.cfg.rms_eps,
-                    &mut scratch.x_norm,
-                );
+                self.final_norm(&scratch.x, &mut scratch.x_norm);
                 quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
                 let head_q8 = self.lm_head_q8.as_ref().unwrap_or(&self.token_embd_q8);
                 return self.fast_head.greedy_argmax(
@@ -3188,12 +3347,7 @@ impl Engine {
         for (i, &tok) in tokens.iter().enumerate() {
             self.forward_hidden(tok, start_pos + i, kv, scratch, pool, mode);
         }
-        rmsnorm(
-            &scratch.x,
-            &self.output_norm,
-            self.cfg.rms_eps,
-            &mut scratch.x_norm,
-        );
+        self.final_norm(&scratch.x, &mut scratch.x_norm);
         quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
         let head_q8 = self.lm_head_q8.as_ref().unwrap_or(&self.token_embd_q8);
         self.fast_head.greedy_argmax(
@@ -3255,7 +3409,7 @@ impl Engine {
         // All tokens on the card in one go.
         if let (true, Some(g_mtx)) = (self.is_full_gpu(), &self.gpu) {
             let mut g = g_mtx.lock().unwrap_or_else(|e| e.into_inner());
-            self.run_on_card(&mut g, seq, pos, self.lm_head_q8.is_none(), scratch, pool);
+            self.run_on_card(&mut g, seq, pos, self.words_on_card(), scratch, pool);
             let mut accepted = Vec::with_capacity(seq.len());
             'all: for at in (0..seq.len()).step_by(FEW) {
                 for (pred, _) in g.gpu_argmax_few(at, FEW.min(seq.len() - at)) {
@@ -3279,7 +3433,7 @@ impl Engine {
         let mut accepted = Vec::with_capacity(seq.len());
         for idx in 0..seq.len() {
             let h_raw = unsafe { &scratch.batch.xs.as_slice()[idx * d..(idx + 1) * d] };
-            rmsnorm(h_raw, &self.output_norm, self.cfg.rms_eps, &mut scratch.x_norm);
+            self.final_norm(h_raw, &mut scratch.x_norm);
             quantize_f32_to_q8k(&scratch.x_norm, &mut scratch.act_d);
             let (pred, _) = self.fast_head.greedy_argmax(
                 &scratch.x_norm,
@@ -3316,7 +3470,7 @@ impl Engine {
         }
         self.forward_hidden(tokens[n - 1], n - 1, kv, scratch, pool, mode);
         let mut out = vec![0.0f32; self.cfg.hidden_size];
-        rmsnorm(&scratch.x, &self.output_norm, self.cfg.rms_eps, &mut out);
+        self.final_norm(&scratch.x, &mut out);
         let norm = out.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>().sqrt();
         if norm > 0.0 {
             let inv = (1.0 / norm) as f32;
@@ -3338,6 +3492,12 @@ impl Engine {
             return cpu.forward_hidden(token_id, pos, kv, scratch, pool, _mode);
         }
         if pos >= self.cfg.max_seq_len {
+            return;
+        }
+        if self.qwen4.is_some() {
+            let mut x = std::mem::take(&mut scratch.x);
+            self.run_qwen4(&[token_id], pos, kv, scratch, &mut x, pool);
+            scratch.x = x;
             return;
         }
         // `_mode` is kept for API stability: the weight format is fixed at load time and every
@@ -4059,6 +4219,19 @@ impl Engine {
         }
     }
 
+    /// Runs `tokens` through a Qwen4 model; `out` gets the hidden state of every token, or of the last when it holds one.
+    fn run_qwen4(&self, tokens: &[u32], pos: usize, kv: &mut KvCache, scratch: &mut DecodeScratch, out: &mut [f32], pool: &SubCorePool) {
+        let Some(ref m) = self.qwen4 else { return };
+        let t = profile::now();
+        if pos == 0 {
+            kv.reset_recurrent();
+        }
+        pool.step(tokens.len(), self.moe_store.is_some(), || {
+            m.forward(&self.cfg, &self.rope, |t, x| self.embed_into(t, x), tokens, pos, kv, &mut scratch.qwen4, &mut scratch.moe, out, pool)
+        });
+        profile::add(&profile::HIDDEN_NS, t);
+    }
+
     /// The last hidden state of every token in `scratch.batch.xs`, from an engine without a card.
     fn hidden_batch(&self, tokens: &[u32], start_pos: usize, kv: &mut KvCache, scratch: &mut DecodeScratch, pool: &SubCorePool) {
         if let LayerBackend::InMemory(layers) = &self.layers {
@@ -4084,6 +4257,12 @@ impl Engine {
     ) {
         let b = tokens.len();
         let d = self.cfg.hidden_size;
+        if self.qwen4.is_some() {
+            let mut x = std::mem::take(&mut scratch.x);
+            self.run_qwen4(tokens, start_pos, kv, scratch, &mut x, pool);
+            scratch.x = x;
+            return;
+        }
         // Layers after the last one with its own K/V (Gemma 4) store nothing, so only the last token,
         // whose hidden state is the result, runs through them.
         let own = self.cfg.layer_dims.iter().enumerate().filter(|(l, ld)| ld.kv_src == *l).map(|(l, _)| l + 1).max();
@@ -4125,6 +4304,14 @@ impl Engine {
     ) {
         if let Some(cpu) = self.on_cpu.get() {
             return cpu.hidden_batch(tokens, start_pos, kv, scratch, pool);
+        }
+        if self.qwen4.is_some() {
+            let n = tokens.len() * self.cfg.hidden_size;
+            scratch.batch.ensure_capacity(&self.cfg, tokens.len(), false, false);
+            let mut xs = std::mem::take(scratch.batch.xs.0.get_mut());
+            self.run_qwen4(tokens, start_pos, kv, scratch, &mut xs[..n], pool);
+            *scratch.batch.xs.0.get_mut() = xs;
+            return;
         }
         pool.step(tokens.len(), self.moe_store.is_some(), || self.batch_pass(layers, tokens, start_pos, kv, scratch, pool));
     }
@@ -5168,7 +5355,7 @@ impl Engine {
 /// Attention of one decoded token: every query head over keys `w0..seq_len` of its KV head. Query
 /// heads that share a KV head go together, so its K/V stream is read once for all of them.
 #[allow(clippy::too_many_arguments)]
-fn decode_attention(
+pub(crate) fn decode_attention(
     kv: &KvCache,
     layer: usize,
     n_kv: usize,
@@ -5211,7 +5398,7 @@ const ATTN_MULTI_MAX_Q: usize = 16;
 
 /// How many query heads of one KV head a decode task handles: all of them (the K/V stream is then
 /// read once), or fewer when that would leave threads idle.
-fn attn_group_size(n_kv: usize, gqa_mul: usize, threads: usize) -> usize {
+pub(crate) fn attn_group_size(n_kv: usize, gqa_mul: usize, threads: usize) -> usize {
     let mut parts = gqa_mul.div_ceil(ATTN_MULTI_MAX_Q).max(1);
     while parts < gqa_mul && (n_kv * parts) % threads != 0 && n_kv * parts < 2 * threads {
         parts += 1;
@@ -5221,7 +5408,7 @@ fn attn_group_size(n_kv: usize, gqa_mul: usize, threads: usize) -> usize {
 
 fn read_layer_norms(
     gguf: &GgufFile,
-    file: &mut File,
+    file: &mut ModelFile,
     l: usize,
     cfg: &ModelConfig,
 ) -> io::Result<LayerNorms> {
@@ -5234,7 +5421,7 @@ fn read_layer_norms(
         }
         Ok(v)
     };
-    let read_opt = |gguf: &GgufFile, file: &mut File, name: String, expected: usize| -> io::Result<Option<Vec<f32>>> {
+    let read_opt = |gguf: &GgufFile, file: &mut ModelFile, name: String, expected: usize| -> io::Result<Option<Vec<f32>>> {
         if gguf.tensors.contains_key(&name) {
             let v = gguf.read_tensor_f32(file, &name)?;
             Ok(Some(check_len(&name, v, expected)?))
@@ -5280,9 +5467,9 @@ fn read_layer_norms(
     })
 }
 
-fn load_tiled(
+pub(crate) fn load_tiled(
     gguf: &GgufFile,
-    file: &mut File,
+    file: &mut ModelFile,
     name: &str,
     prefer_q4: bool,
 ) -> io::Result<TiledMatrix> {
@@ -5303,7 +5490,7 @@ fn load_tiled(
 /// Rows `r0..r1` of a row-major GGUF weight (a part of a fused tensor such as `attn_qkv`).
 fn load_tiled_rows(
     gguf: &GgufFile,
-    file: &mut File,
+    file: &mut ModelFile,
     name: &str,
     r0: usize,
     r1: usize,
@@ -5332,9 +5519,9 @@ fn load_tiled_rows(
 }
 
 /// Rows `ranges` (in order) of a row-major GGUF weight, as one matrix.
-fn load_tiled_row_ranges(
+pub(crate) fn load_tiled_row_ranges(
     gguf: &GgufFile,
-    file: &mut File,
+    file: &mut ModelFile,
     name: &str,
     ranges: impl Iterator<Item = std::ops::Range<usize>>,
     prefer_q4: bool,
@@ -5360,7 +5547,7 @@ fn load_tiled_row_ranges(
 
 fn load_tiled_q4_stream(
     gguf: &GgufFile,
-    file: &mut File,
+    file: &mut ModelFile,
     name: &str,
 ) -> io::Result<TiledMatrix> {
     let info = gguf
@@ -5487,7 +5674,9 @@ impl CardPlan {
             if moe.is_some() && (name.contains("_exps") || name.starts_with("ffn_")) {
                 continue;
             }
-            if t.rows() > 1 {
+            if name.starts_with("ssm_conv1d") {
+                r.0 += t.byte_len as u64;
+            } else if t.rows() > 1 {
                 r.0 += match crate::gpu::card_bytes(t.ggml_type, t.rows(), t.cols(), prefer_q4) {
                     Some(b) => b as u64,
                     None if moe.is_some() => return Self { fits: true, ..Self::default() },
@@ -5497,12 +5686,14 @@ impl CardPlan {
             }
             r.1 += t.byte_len as u64;
         }
-        let past = (cfg.max_seq_len * cfg.kv_bytes_per_token()) as u64 / cfg.num_layers.max(1) as u64;
+        let past_all = (cfg.max_seq_len * cfg.kv_bytes_per_token()) as u64;
+        let past = |l: usize| past_all * cfg.ld(l).kv_dim() as u64 / cfg.kv_values_per_token().max(1) as u64;
         // Norms, biases, routers.
         let small = 64 * cfg.hidden_size as u64 + 4 * (moe.map_or(0, |p| p.n_expert) * cfg.hidden_size) as u64;
         // `BEEBIT_GPU_EXPERTS=N`: at most the experts of the first `N` layers (for tests and measuring).
         let most = std::env::var("BEEBIT_GPU_EXPERTS").ok().and_then(|v| v.parse().ok()).unwrap_or(layers);
-        let base: Vec<u64> = rest.iter().map(|r| r.0 + past + small).collect();
+        let state = |l: usize| cfg.gdn.filter(|_| cfg.ld(l).recurrent).map_or(0, |g| 4 * g.state_len() as u64);
+        let base: Vec<u64> = rest.iter().enumerate().map(|(l, r)| r.0 + past(l) + small + state(l)).collect();
         let experts: Vec<Option<u64>> =
             (0..layers).map(|l| moe.filter(|_| l < most).and_then(|p| ExpertSource::card_bytes(gguf, l, p, prefer_q4))).collect();
         let card = share_layers(&base.iter().zip(&experts).map(|(b, e)| b + e.unwrap_or(0)).collect::<Vec<_>>(), rooms);
@@ -5593,7 +5784,7 @@ fn moe_expert_store(
     if expert_bytes == 0 {
         return Ok(None);
     }
-    let total_bytes: u64 = gguf.tensors.values().map(|t| t.byte_len as u64).sum();
+    let total_bytes: u64 = gguf.tensors.values().filter(|t| t.name != ON_DISK).map(|t| t.byte_len as u64).sum();
     // Embedding and output head are kept as Q8 rows (34 bytes per 32 values), plus the 2-bit
     // fast head (280 bytes per 4 x 256 tile): count them at those sizes, not the GGUF sizes.
     let mut head_extra = 0u64;

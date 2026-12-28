@@ -223,7 +223,7 @@ impl Sampler {
 
         // 5. Apply top-p (nucleus) cutoff.
         let top_p = self.params.top_p;
-        if top_p > 0.0 && top_p < 1.0 && probs.len() > 1 {
+        if top_p < 1.0 && probs.len() > 1 {
             let threshold = top_p * sum_p;
             let mut cum = 0.0f32;
             let mut keep = 0usize;
@@ -342,7 +342,7 @@ impl Sampler {
         }
 
         let top_p = self.params.top_p;
-        if top_p > 0.0 && top_p < 1.0 && probs.len() > 1 {
+        if top_p < 1.0 && probs.len() > 1 {
             let threshold = top_p * sum_p;
             let mut cum = 0.0f32;
             let mut keep = 0usize;

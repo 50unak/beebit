@@ -11,7 +11,7 @@
 //! (counting sort), every token is quantized once and copied into its experts' groups, and each
 //! expert's weights are read once per batch. Results do not depend on thread count.
 
-use crate::gguf::{GgmlType, GgufFile, MetadataValue};
+use crate::gguf::{GgmlType, GgufFile, MetadataValue, ModelFile};
 use crate::simd::{
     dot_f32, quantize_f32_to_q8_0, quantize_f32_to_q8k, rmsnorm, rmsnorm_inplace, gelu_mul_inplace_f32, silu_mul_inplace_f32,
     transpose_q8k_subblocks, Q8KBlock, Q8_0SuperBlock, TiledMatrix,
@@ -104,7 +104,7 @@ impl MoeParams {
         // llama.cpp hard-codes the renormalization per architecture; newer GGUFs may state it.
         let norm_topk = meta("expert_weights_norm")
             .and_then(MetadataValue::as_bool)
-            .unwrap_or(matches!(arch, "qwen3moe" | "qwen35moe" | "gemma4" | "llama" | "mixtral" | "qwen3vlmoe"));
+            .unwrap_or(matches!(arch, "qwen3moe" | "qwen35moe" | "qwen4exp" | "gemma4" | "llama" | "mixtral" | "qwen3vlmoe"));
         let gating = match meta("expert_gating_func").and_then(MetadataValue::as_u32) {
             Some(2) => MoeGating::Sigmoid,
             _ => MoeGating::Softmax,
@@ -221,9 +221,9 @@ impl ExpertSlice {
         Ok((gate, Self { offset: gate.offset + gate.bytes as u64, ..gate }))
     }
 
-    fn read(&self, file: &File, e: usize, prefer_q4: bool) -> io::Result<TiledMatrix> {
+    fn read(&self, file: &ModelFile, e: usize, prefer_q4: bool) -> io::Result<TiledMatrix> {
         let mut raw = vec![0u8; self.bytes];
-        read_exact_at(file, &mut raw, self.offset + (e * self.stride) as u64)?;
+        file.read_at(&mut raw, self.offset + (e * self.stride) as u64)?;
         Ok(TiledMatrix::from_gguf_raw(&raw, self.ggml_type, self.rows, self.cols, prefer_q4))
     }
 }
@@ -272,7 +272,7 @@ pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Res
 /// Missing experts are read by up to `BEEBIT_MOE_IO_THREADS` (default 16) short-lived threads:
 /// reading is disk-bound, and more requests in flight read faster than the compute pool alone.
 pub struct ExpertStore {
-    file: File,
+    file: ModelFile,
     budget: usize,
     inner: Mutex<StoreInner>,
     ready: Condvar,
@@ -367,7 +367,7 @@ struct StoreInner {
 impl ExpertStore {
     pub fn open(path: &Path, budget_bytes: usize) -> io::Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            file: File::open(path)?,
+            file: ModelFile::open(path)?,
             budget: budget_bytes,
             inner: Mutex::new(StoreInner::default()),
             ready: Condvar::new(),
@@ -743,7 +743,7 @@ impl StreamSource {
         self.gate.bytes + self.up.bytes + self.down.bytes
     }
 
-    fn load(&self, file: &File, e: usize) -> io::Result<ExpertTiles> {
+    fn load(&self, file: &ModelFile, e: usize) -> io::Result<ExpertTiles> {
         let g = self.gate.read(file, e, self.prefer_q4)?;
         let u = self.up.read(file, e, self.prefer_q4)?;
         let d = self.down.read(file, e, self.prefer_q4)?;
@@ -753,12 +753,15 @@ impl StreamSource {
 
 /// The experts of one layer in the file, for a graphics card that takes them all.
 pub struct ExpertSource {
-    file: File,
+    file: ModelFile,
     src: StreamSource,
     pub d: usize,
     pub n_expert: usize,
     /// `[n_expert][d]`
     pub router: Vec<f32>,
+    /// Gate, up and down of the expert that every token uses, and the weights of the score that scales it.
+    pub shared: Option<([TiledMatrix; 3], Option<Vec<f32>>)>,
+    pub(crate) gemma4: Option<Gemma4Moe>,
 }
 
 impl ExpertSource {
@@ -768,27 +771,60 @@ impl ExpertSource {
 
     /// Bytes that the experts of layer `l` take on the card, `None` when they must stay with the processor.
     pub fn card_bytes(gguf: &GgufFile, l: usize, p: &MoeParams, prefer_q4: bool) -> Option<u64> {
-        let extra = ["ffn_gate_shexp.weight", "ffn_gate_up_exps.weight"].iter().any(|n| gguf.tensors.contains_key(&format!("blk.{l}.{n}")));
-        if p.gemma4 || extra || p.n_expert > Self::MAX_EXPERTS || p.n_used > Self::MAX_USED || p.n_ff == 0 || p.n_ff % 4 != 0 {
+        let find = |n: String| gguf.tensors.get(&format!("blk.{l}.ffn_{n}.weight"));
+        if p.n_expert > Self::MAX_EXPERTS || p.n_used > Self::MAX_USED || p.n_ff == 0 || p.n_ff % 4 != 0 {
             return None;
         }
         let mut sum = 0u64;
-        for part in ["gate", "up", "down"] {
-            let t = gguf.tensors.get(&format!("blk.{l}.ffn_{part}_exps.weight"))?;
+        let mut add = |t: &crate::gguf::TensorInfo| -> Option<()> {
             sum += crate::gpu::card_bytes(t.ggml_type, t.rows(), t.cols(), prefer_q4)? as u64;
+            Some(())
+        };
+        let fused = find("gate_up_exps".to_string()).is_some();
+        for part in if fused { &["gate_up", "down"][..] } else { &["gate", "up", "down"] } {
+            add(find(format!("{part}_exps"))?)?;
+        }
+        let sh = if p.gemma4 { "" } else { "_shexp" };
+        if let Some(gate) = find(format!("gate{sh}")) {
+            // It uses the buffers of the other experts.
+            if (!p.gemma4 && gate.rows() > p.n_used * p.n_ff) || gate.rows() % 4 != 0 {
+                return None;
+            }
+            for part in ["gate", "up", "down"] {
+                add(find(format!("{part}{sh}"))?)?;
+            }
         }
         Some(sum)
     }
 
     pub fn open(gguf: &GgufFile, l: usize, d: usize, p: &MoeParams, prefer_q4: bool) -> io::Result<Self> {
-        let mut file = File::open(&gguf.path)?;
+        let mut file = ModelFile::open(&gguf.path)?;
         let router = gguf.read_tensor_f32(&mut file, &format!("blk.{l}.ffn_gate_inp.weight"))?;
         let src = ExpertBank::source(gguf, l, p.n_expert, p.n_ff, prefer_q4)?;
         let sizes = [&src.gate, &src.up, &src.down].map(|s| (s.rows, s.cols));
         if router.len() != p.n_expert * d || sizes != [(p.n_ff, d), (p.n_ff, d), (d, p.n_ff)] {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("blk.{l}: expert shapes do not match n_ff={}, d={d}", p.n_ff)));
         }
-        Ok(Self { file, src, d, n_expert: p.n_expert, router })
+        let sh = if p.gemma4 { "" } else { "_shexp" };
+        let name = |n: &str| format!("blk.{l}.ffn_{n}{sh}.weight");
+        let shared = if gguf.tensors.contains_key(&name("gate")) {
+            let mut mat = |n: &str| load_matrix(gguf, &mut file, &name(n), prefer_q4);
+            let mats = [mat("gate")?, mat("up")?, mat("down")?];
+            let n = mats[0].rows();
+            let fits = [(n, d), (n, d), (d, n)].iter().zip(&mats).all(|(s, m)| *s == (m.rows(), m.cols()));
+            let score = match !p.gemma4 && gguf.tensors.contains_key(&name("gate_inp")) {
+                true => Some(gguf.read_tensor_f32(&mut file, &name("gate_inp"))?),
+                false => None,
+            };
+            if !fits || score.as_ref().is_some_and(|s| s.len() != d) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("blk.{l}: shapes of the shared expert do not match")));
+            }
+            Some((mats, score))
+        } else {
+            None
+        };
+        let gemma4 = p.gemma4.then(|| Gemma4Moe::load(gguf, &mut file, l, d, p.n_expert)).transpose()?;
+        Ok(Self { file, src, d, n_expert: p.n_expert, router, shared, gemma4 })
     }
 
     /// Gate (0), up (1) or down (2) of expert `e`.
@@ -812,7 +848,7 @@ impl Loading {
     }
 
     /// Reads matrix `p` (`0..3`). Every matrix is read once.
-    fn read(&self, src: &StreamSource, file: &File, p: usize) {
+    fn read(&self, src: &StreamSource, file: &ModelFile, p: usize) {
         let finish = |r| *self.done.lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
         match [&src.gate, &src.up, &src.down][p].read(file, self.e, src.prefer_q4) {
             Ok(m) => *self.parts[p].lock().unwrap_or_else(|p| p.into_inner()) = Some(m),
@@ -937,7 +973,7 @@ impl ExpertBank {
     #[allow(clippy::too_many_arguments)]
     fn resident(
         gguf: &GgufFile,
-        file: &File,
+        file: &ModelFile,
         l: usize,
         n: usize,
         n_ff: usize,
@@ -1003,17 +1039,41 @@ impl ExpertBank {
 /// What Gemma 4 adds to a MoE layer: the shared expert is the layer's normal FFN, the routed experts
 /// and the router read the hidden state through norms of their own, and each branch is normalized
 /// before the two are added.
-struct Gemma4Moe {
+pub(crate) struct Gemma4Moe {
     /// Router input norm weights: `ffn_gate_inp.scale / sqrt(d)`.
-    router_norm: Vec<f32>,
+    pub(crate) router_norm: Vec<f32>,
     /// `pre_ffw_norm_2`: input of the routed experts.
-    expert_norm: Vec<f32>,
+    pub(crate) expert_norm: Vec<f32>,
     /// `post_ffw_norm_1` / `post_ffw_norm_2`: output of the shared FFN and of the routed experts.
-    shared_post: Vec<f32>,
-    routed_post: Vec<f32>,
+    pub(crate) shared_post: Vec<f32>,
+    pub(crate) routed_post: Vec<f32>,
     /// Output factor of every expert (`ffn_down_exps.scale`).
-    expert_scale: Vec<f32>,
-    eps: f32,
+    pub(crate) expert_scale: Vec<f32>,
+}
+
+impl Gemma4Moe {
+    fn load(gguf: &GgufFile, file: &mut ModelFile, l: usize, d: usize, n_expert: usize) -> io::Result<Self> {
+        let vec = |name: &str, len: usize| -> io::Result<Vec<f32>> {
+            let name = format!("blk.{l}.{name}");
+            let v = gguf.read_tensor_f32(file, &name)?;
+            if v.len() != len {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{name}: length {} != {len}", v.len())));
+            }
+            Ok(v)
+        };
+        let inv = 1.0 / (d as f32).sqrt();
+        let scale = "ffn_down_exps.scale";
+        Ok(Self {
+            router_norm: vec("ffn_gate_inp.scale", d)?.iter().map(|s| s * inv).collect(),
+            expert_norm: vec("pre_ffw_norm_2.weight", d)?,
+            shared_post: vec("post_ffw_norm_1.weight", d)?,
+            routed_post: vec("post_ffw_norm_2.weight", d)?,
+            expert_scale: match gguf.tensors.contains_key(&format!("blk.{l}.{scale}")) {
+                true => vec(scale, n_expert)?,
+                false => vec![1.0; n_expert],
+            },
+        })
+    }
 }
 
 /// One MoE layer's FFN.
@@ -1030,9 +1090,11 @@ pub struct MoeFfn {
     /// `[d]` gate of the shared expert (`sigmoid(dot)`), if the model has one.
     shared_gate: Option<Vec<f32>>,
     gemma4: Option<Gemma4Moe>,
+    /// Epsilon of the norms of `gemma4`.
+    eps: f32,
 }
 
-fn load_matrix(gguf: &GgufFile, file: &mut File, name: &str, prefer_q4: bool) -> io::Result<TiledMatrix> {
+fn load_matrix(gguf: &GgufFile, file: &mut ModelFile, name: &str, prefer_q4: bool) -> io::Result<TiledMatrix> {
     let info = gguf
         .tensors
         .get(name)
@@ -1058,7 +1120,7 @@ impl MoeFfn {
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         gguf: &GgufFile,
-        file: &mut File,
+        file: &mut ModelFile,
         l: usize,
         d: usize,
         eps: f32,
@@ -1095,31 +1157,7 @@ impl MoeFfn {
         };
 
         // Gemma 4 has its own router norm; its shared expert is the layer's normal FFN.
-        let gemma4 = if p.gemma4 {
-            let mut vec = |name: String, len: usize| -> io::Result<Vec<f32>> {
-                let v = gguf.read_tensor_f32(file, &name)?;
-                if v.len() != len {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{name}: length {} != {len}", v.len())));
-                }
-                Ok(v)
-            };
-            let inv = 1.0 / (d as f32).sqrt();
-            let scale_name = format!("blk.{l}.ffn_down_exps.scale");
-            Some(Gemma4Moe {
-                router_norm: vec(format!("blk.{l}.ffn_gate_inp.scale"), d)?.iter().map(|s| s * inv).collect(),
-                expert_norm: vec(format!("blk.{l}.pre_ffw_norm_2.weight"), d)?,
-                shared_post: vec(format!("blk.{l}.post_ffw_norm_1.weight"), d)?,
-                routed_post: vec(format!("blk.{l}.post_ffw_norm_2.weight"), d)?,
-                expert_scale: if gguf.tensors.contains_key(&scale_name) {
-                    vec(scale_name, p.n_expert)?
-                } else {
-                    vec![1.0; p.n_expert]
-                },
-                eps,
-            })
-        } else {
-            None
-        };
+        let gemma4 = p.gemma4.then(|| Gemma4Moe::load(gguf, file, l, d, p.n_expert)).transpose()?;
         let sh = if p.gemma4 { "" } else { "_shexp" };
         let sh_gate_name = format!("blk.{l}.ffn_gate{sh}.weight");
         let shared = if gguf.tensors.contains_key(&sh_gate_name) {
@@ -1157,6 +1195,7 @@ impl MoeFfn {
             shared,
             shared_gate,
             gemma4,
+            eps,
         })
     }
 
@@ -1199,8 +1238,8 @@ impl MoeFfn {
             let ei = SyncPtr(scratch.expert_in.as_mut_ptr());
             pool.parallel_for(b, |_tid, bi| {
                 let x = &x[bi * d..(bi + 1) * d];
-                rmsnorm(x, &g.router_norm, g.eps, std::slice::from_raw_parts_mut(ri.get().add(bi * d), d));
-                rmsnorm(x, &g.expert_norm, g.eps, std::slice::from_raw_parts_mut(ei.get().add(bi * d), d));
+                rmsnorm(x, &g.router_norm, self.eps, std::slice::from_raw_parts_mut(ri.get().add(bi * d), d));
+                rmsnorm(x, &g.expert_norm, self.eps, std::slice::from_raw_parts_mut(ei.get().add(bi * d), d));
             });
         }
         let router_in = SyncPtr(match self.gemma4 {
@@ -1382,8 +1421,8 @@ impl MoeFfn {
                 }
             }
             if let Some(ref g) = self.gemma4 {
-                rmsnorm_inplace(dst, &g.routed_post, g.eps);
-                rmsnorm_inplace(std::slice::from_raw_parts_mut(ysh.get().add(bi * d), d), &g.shared_post, g.eps);
+                rmsnorm_inplace(dst, &g.routed_post, self.eps);
+                rmsnorm_inplace(std::slice::from_raw_parts_mut(ysh.get().add(bi * d), d), &g.shared_post, self.eps);
             }
             if has_shared {
                 let w = sh_w[bi];

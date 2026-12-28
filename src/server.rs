@@ -1038,6 +1038,7 @@ fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option
             let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
             st.pool.set_thermal_profile(profile);
             st.cool_ms = json_get_u64(body_str, "cool_ms").unwrap_or_else(|| profile.default_cool_ms());
+            crate::remembered::keep(&st);
             let json = format_status_json(&shared.note(&st));
             write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
         }
@@ -1060,6 +1061,7 @@ fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option
             if let Err(msg) = st.ensure_model_loaded(Some(&req_model)) {
                 return write_json_error(&mut stream, "500 Internal Server Error", &msg, cors_ref);
             }
+            crate::remembered::keep(&st);
             let json = format_status_json(&shared.note(&st));
             write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
         }
@@ -1077,6 +1079,7 @@ fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option
             if let Err(msg) = st.set_context_len(ctx) {
                 return write_json_error(&mut stream, "500 Internal Server Error", &msg, cors_ref);
             }
+            crate::remembered::keep(&st);
             let json = format_status_json(&shared.note(&st));
             write_response(&mut stream, "200 OK", "application/json", &json, cors_ref)
         }
@@ -1114,12 +1117,15 @@ fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option
             };
             let dir = crate::chats::dir();
             let done = if path.ends_with("/delete") {
-                crate::chats::delete(&dir, &id)
+                crate::chats::delete(&dir, &id).map(|()| crate::chats::Saved::Yes)
             } else {
-                crate::chats::save(&dir, &id, body_str)
+                crate::chats::save_next(&dir, &id, body_str)
             };
             match done {
-                Ok(()) => write_response(&mut stream, "200 OK", "application/json", "{\"ok\":true}", cors_ref),
+                Ok(crate::chats::Saved::Newer) => {
+                    write_json_error(&mut stream, "409 Conflict", "Another window saved this chat meanwhile", cors_ref)
+                }
+                Ok(crate::chats::Saved::Yes) => write_response(&mut stream, "200 OK", "application/json", "{\"ok\":true}", cors_ref),
                 Err(e) => {
                     write_json_error(&mut stream, "500 Internal Server Error", &format!("{}: {e}", dir.display()), cors_ref)
                 }
@@ -1478,6 +1484,9 @@ fn cached_gpu_summary() -> &'static Option<(String, u64)> {
     })
 }
 
+/// What the page shows after a start with another model than the wanted one.
+pub static START_NOTE: Mutex<String> = Mutex::new(String::new());
+
 fn format_status_json(st: &ServerInfo) -> String {
     let layer_ram_mb = st.layer_bytes as f64 / (1024.0 * 1024.0);
     let rss_bytes = process_rss_bytes();
@@ -1489,8 +1498,8 @@ fn format_status_json(st: &ServerInfo) -> String {
     let model_file_mb = st
         .active_path
         .as_ref()
-        .and_then(|p| std::fs::metadata(p).ok())
-        .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+        .map(|p| crate::gguf::model_file_bytes(p) as f64 / (1024.0 * 1024.0))
+        .filter(|&mb| mb > 0.0)
         .unwrap_or(layer_ram_mb);
     let gpu_detected = cached_gpu_summary();
     let gpu_available = gpu_detected.is_some();
@@ -1501,7 +1510,7 @@ fn format_status_json(st: &ServerInfo) -> String {
     let gpu_active = st.gpu_layers > 0;
     let gpu_vram_mb = st.gpu_vram_bytes as f64 / (1024.0 * 1024.0);
     format!(
-        "{{\"status\":\"ok\",\"version\":\"{}\",\"model\":\"{}\",\"arch\":\"{}\",\"mode\":\"{}\",\"thermal\":\"{}\",\"cool_ms\":{},\"backend\":\"{}\",\"layer_ram_mb\":{:.1},\"rss_mb\":{:.1},\"model_file_mb\":{:.1},\"ctx_len\":{},\"ctx_max\":{},\"kv_mb_per_1k\":{:.1},\"ram_free_mb\":{:.0},\"threads\":{},\"has_draft\":{},\"gpu_available\":{},\"gpu_active\":{},\"gpu_layers\":{},\"gpu_vram_mb\":{:.1},\"gpu_name\":\"{}\"}}",
+        "{{\"status\":\"ok\",\"version\":\"{}\",\"model\":\"{}\",\"arch\":\"{}\",\"mode\":\"{}\",\"thermal\":\"{}\",\"cool_ms\":{},\"backend\":\"{}\",\"layer_ram_mb\":{:.1},\"rss_mb\":{:.1},\"model_file_mb\":{:.1},\"ctx_len\":{},\"ctx_max\":{},\"kv_mb_per_1k\":{:.1},\"ram_free_mb\":{:.0},\"threads\":{},\"has_draft\":{},\"gpu_available\":{},\"gpu_active\":{},\"gpu_layers\":{},\"gpu_vram_mb\":{:.1},\"gpu_name\":\"{}\",\"start_note\":\"{}\"}}",
         env!("CARGO_PKG_VERSION"),
         json_escape(&st.model_name),
         json_escape(&st.arch),
@@ -1522,7 +1531,8 @@ fn format_status_json(st: &ServerInfo) -> String {
         gpu_active,
         st.gpu_layers,
         gpu_vram_mb,
-        json_escape(gpu_detected_name)
+        json_escape(gpu_detected_name),
+        json_escape(&START_NOTE.lock().unwrap_or_else(|e| e.into_inner()))
     )
 }
 
@@ -1651,6 +1661,7 @@ fn handle_beebit_gpu(
     if let Err(msg) = st.load_model_from_path(&active_path, Some(gpu_mode)) {
         return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
     }
+    crate::remembered::keep(&st);
     let json = format_status_json(&shared.note(&st));
     write_response(stream, "200 OK", "application/json", &json, cors_origin)
 }
@@ -1723,7 +1734,6 @@ fn handle_beebit_hf_search(
     };
     match list_hf_repo_ggufs(&repo_raw) {
         Ok((repo_id, files)) => {
-            let is_split = |n: &str| n.contains("-of-0");
             // One header is enough for the repo: every model file in it has the same family.
             let head = repo_head_file(&files).and_then(|f| fetch_gguf_head(&f.url).ok());
             let family = head
@@ -1744,8 +1754,6 @@ fn handle_beebit_hf_search(
                     let quant = quant_of_filename(&f.filename);
                     let (ok, note) = if let Some(why) = addon_note(&f.filename) {
                         (false, why.to_string())
-                    } else if is_split(&f.filename) {
-                        (false, "split into parts: not supported yet".to_string())
                     } else if head.is_some() && family.is_none() {
                         (false, format!("{} models are not supported yet", head.as_ref().map_or("", |h| h.arch.as_str())))
                     } else if let Some((q, false)) = &quant {
@@ -1895,6 +1903,7 @@ fn handle_beebit_browse(
             if let Err(msg) = st.load_model_from_path(&path, None) {
                 return write_json_error(stream, "500 Internal Server Error", &msg, cors_origin);
             }
+            crate::remembered::keep(&st);
             let json = format_status_json(&shared.note(&st));
             write_response(stream, "200 OK", "application/json", &json, cors_origin)
         }
@@ -2095,6 +2104,13 @@ pub(crate) fn prepare_prompt_ids(
     Ok(prompt_ids)
 }
 
+/// Whether the next prompt repeats this reply as it was written. Not when it holds thoughts, which the history leaves out,
+/// or when the prompt ends with an empty thinking block (`tail`, decoded) that the family's history does not keep.
+fn reply_comes_back(family: ChatTemplateFamily, tail: &str, reply: &str) -> bool {
+    let keeps_empty = matches!(family, ChatTemplateFamily::Qwen3 | ChatTemplateFamily::Qwen4 | ChatTemplateFamily::Gemma4 | ChatTemplateFamily::DeepSeekR1);
+    (keeps_empty || !tail.contains("</think>")) && !reply.contains("</think>")
+}
+
 /// Tokens of a chat prompt; earlier replies keep the tokens the model wrote them with.
 fn encode_chat(st: &ServerState, formatted: &str) -> Vec<u32> {
     st.radix_kv.said.encode(formatted, |t| st.tokenizer.starts_with_control(t), |t| st.tokenizer.encode(t))
@@ -2111,9 +2127,11 @@ fn local_gguf_head(path: &std::path::Path) -> Option<crate::pull::GgufHead> {
 /// DeepSeek-R1 skips its `<think>` phase when the reply must be JSON or a tool call, or when the
 /// client turned thinking off; otherwise the token budget is spent thinking first. Prompts of models
 /// that can think in ChatML (Qwen3) already end with this empty block, the others never get it.
+/// Earlier replies get the block too: they were written after it, so the next question does not read them again.
 fn skip_reasoning(formatted: &mut String) {
-    if formatted.ends_with("<｜Assistant｜>") {
-        formatted.push_str("<think>\n\n</think>\n\n");
+    const MODEL: &str = "<｜Assistant｜>";
+    if formatted.ends_with(MODEL) {
+        *formatted = formatted.replace(MODEL, &[MODEL, "<think>\n\n</think>\n\n"].concat());
     }
 }
 
@@ -2142,6 +2160,10 @@ fn allow_reasoning(formatted: &mut String, arch: &str) {
     if arch.starts_with("qwen3") && formatted.ends_with(EMPTY) {
         formatted.truncate(formatted.len() - EMPTY.len() + "<|im_start|>assistant\n".len());
     }
+    if formatted.starts_with(crate::tokenizer::QWEN4_NO_THINKING) && formatted.ends_with(crate::tokenizer::QWEN4_ANSWER) {
+        formatted.truncate(formatted.len() - "<think></think>".len());
+        *formatted = formatted.replacen(crate::tokenizer::QWEN4_NO_THINKING, crate::tokenizer::QWEN4_THINKING, 1);
+    }
     // Muse Glimmer picks the recipient of its first message itself: `self` is thinking.
     if formatted.ends_with(crate::tokenizer::MUSE_TO_USER) {
         formatted.truncate(formatted.len() - crate::tokenizer::MUSE_TO_USER.len());
@@ -2149,9 +2171,9 @@ fn allow_reasoning(formatted: &mut String, arch: &str) {
     }
     // Gemma 4 thinks when its system turn starts with `<|think|>`.
     if formatted.starts_with("<bos><|turn>") && !formatted.contains("<|think|>") {
-        if formatted.ends_with(crate::tokenizer::GEMMA4_NO_THINKING) {
-            formatted.truncate(formatted.len() - crate::tokenizer::GEMMA4_NO_THINKING.len());
-        }
+        // No reply in the chat may say that nothing was thought.
+        const MODEL: &str = "<|turn>model\n";
+        *formatted = formatted.replace(&[MODEL, crate::tokenizer::GEMMA4_NO_THINKING].concat(), MODEL);
         const SYS: &str = "<bos><|turn>system\n";
         if formatted.starts_with(SYS) {
             formatted.insert_str(SYS.len(), "<|think|>\n");
@@ -2162,16 +2184,20 @@ fn allow_reasoning(formatted: &mut String, arch: &str) {
 }
 
 /// Builds chat prompt ids that fit the context window: when the conversation is too long, the
-/// oldest non-system messages are dropped (system prompt and the latest message are kept),
-/// leaving room for up to `max_new` generated tokens (at most half the window).
+/// oldest non-system messages are dropped (system prompt, the last question and what follows from it are kept),
+/// leaving room for up to `max_new` generated tokens (at most half the window; about 1000 when there is no limit).
+/// Also returns which messages were left out, counted without the system prompt.
 pub(crate) fn prepare_chat_prompt_ids(
     st: &mut ServerState,
     messages: &[(String, String)],
     max_new: usize,
     no_reasoning: bool,
     reasoning: bool,
-) -> Result<Vec<u32>, String> {
-    let budget = |ctx: usize| ctx.saturating_sub(max_new.clamp(16, (ctx / 2).max(16))).max(1);
+) -> Result<(Vec<u32>, Vec<usize>), String> {
+    let budget = |ctx: usize| {
+        let room = if max_new == NO_LIMIT { (ctx / 4).min(1024) } else { max_new };
+        ctx.saturating_sub(room.clamp(16, (ctx / 2).max(16))).max(1)
+    };
     let render = |st: &ServerState, msgs: &[(String, String)]| {
         let mut formatted = st.tokenizer.format_chat_messages(&st.engine.cfg.arch, msgs);
         if no_reasoning {
@@ -2187,28 +2213,43 @@ pub(crate) fn prepare_chat_prompt_ids(
     let ctx = st.engine.cfg.max_seq_len;
     let mut msgs: Vec<(String, String)> = messages.to_vec();
     let dropped = drop_oldest_messages(&mut msgs, budget(ctx), |m| len(st, m));
-    if dropped > 0 {
-        eprintln!("[BeeBit] Conversation longer than context ({ctx} tokens): dropped {dropped} oldest message(s)");
+    if !dropped.is_empty() {
+        eprintln!("[BeeBit] Conversation longer than context ({ctx} tokens): left out {} of its messages", dropped.len());
     }
     let formatted = render(st, &msgs);
-    prepare_prompt_ids(st, &formatted, true)
+    Ok((prepare_prompt_ids(st, &formatted, true)?, dropped))
 }
 
-/// Drops the oldest non-system messages of a conversation longer than `budget` tokens (`len` counts
-/// them) and returns how many. The excess is rounded up to quarters of the budget: the cut then
-/// stays at the same message for many turns, so the prompt keeps its cached prefix. Dropping only
-/// what is needed would move the cut, and prefill the whole window again, on every turn.
+/// Drops the oldest messages of a conversation longer than `budget` tokens (`len` counts them) and returns which ones,
+/// counted without the system messages. System messages, the last question and the newest tool results with their calls
+/// always stay. The excess is rounded up to quarters of the budget: the cut then stays at the same message for many
+/// turns, so the prompt keeps its cached prefix. Dropping only what is needed would move the cut, and prefill the whole
+/// window again, on every turn.
 /// Each message is counted once: counting the whole chat again after every dropped message took
 /// longer than the reply itself after some hundred turns.
-fn drop_oldest_messages(msgs: &mut Vec<(String, String)>, budget: usize, len: impl Fn(&[(String, String)]) -> usize) -> usize {
+fn drop_oldest_messages(msgs: &mut Vec<(String, String)>, budget: usize, len: impl Fn(&[(String, String)]) -> usize) -> Vec<usize> {
     let full = len(msgs);
     if full <= budget {
-        return 0;
+        return Vec::new();
     }
     let step = (budget / 4).max(1);
     let mut excess = (full - budget).div_ceil(step) * step;
-    let before = msgs.len();
     let frame = len(&[]);
+    let is_result = |m: &(String, String)| m.0 == "user" && m.1.starts_with(TOOL_RESPONSE);
+    let question = msgs.iter().rposition(|m| m.0 == "user" && !is_result(m));
+    let end = match msgs.last() {
+        Some(m) if is_result(m) => msgs.iter().rposition(|m| m.0 == "assistant").unwrap_or(0),
+        _ => msgs.len().saturating_sub(1),
+    };
+    // For each message that is still there: its number, or nothing when it has to stay.
+    let mut n = 0;
+    let mut free: Vec<Option<usize>> = Vec::with_capacity(msgs.len());
+    for (i, m) in msgs.iter().enumerate() {
+        let system = m.0 == "system";
+        free.push((!system && Some(i) != question && i < end).then_some(n));
+        n += usize::from(!system);
+    }
+    let mut dropped = Vec::new();
     loop {
         if excess == 0 {
             // The parts may add up to a little less than the whole.
@@ -2218,21 +2259,21 @@ fn drop_oldest_messages(msgs: &mut Vec<(String, String)>, budget: usize, len: im
             }
             excess = now - budget;
         }
-        // Oldest message that may be dropped: not a system prompt and not the latest turn.
-        let Some(i) = msgs.iter().enumerate().position(|(i, (role, _))| role != "system" && i + 1 < msgs.len()) else {
-            break;
-        };
-        let mut drop = |msgs: &mut Vec<(String, String)>| {
+        let Some(i) = free.iter().position(Option::is_some) else { break };
+        // What follows from a message goes with it: replies with their question, results with their call.
+        let after_question = msgs[i].0 == "assistant";
+        while let Some(&Some(n)) = free.get(i) {
+            dropped.push(n);
+            free.remove(i);
             let one = [msgs.remove(i)];
             excess = excess.saturating_sub(len(&one).saturating_sub(frame).max(1));
-        };
-        drop(msgs);
-        // Do not start the history with an orphan assistant reply.
-        while i + 1 < msgs.len() && msgs[i].0 == "assistant" {
-            drop(msgs);
+            let goes_too = msgs.get(i).is_some_and(|m| is_result(m) || (m.0 == "assistant" && !after_question));
+            if !goes_too {
+                break;
+            }
         }
     }
-    before - msgs.len()
+    dropped
 }
 
 /// Where to save the state of a recurrent model: before the last turn header (`<|im_start|>`),
@@ -2246,6 +2287,28 @@ fn recurrent_save_point(tokenizer: &BpeTokenizer, prompt: &[u32]) -> usize {
         .unwrap_or(prompt.len().saturating_sub(1))
 }
 
+/// Tokens of a prompt that are read before looking whether the client is still there: the largest batch of the engine,
+/// so a prompt read in parts takes no longer.
+const READ_AT_ONCE: usize = 128;
+
+/// What `generate_streamed` tells while it works.
+pub(crate) enum Piece<'a> {
+    /// So many tokens of the prompt are read, out of all.
+    Read(usize, usize),
+    /// The next piece of the reply.
+    Text(&'a str),
+}
+
+/// Tells a client of an event stream how far the prompt is read. It is a comment there: programs that do not know it
+/// skip it.
+fn send_read(stream: &mut TcpStream, read: usize, all: usize) -> std::io::Result<()> {
+    still_there(stream)?;
+    write!(stream, ": read {read} of {all}\n\n")?;
+    stream.flush()
+}
+
+/// Reads the prompt and writes the reply; `on_piece` gets every piece of it, and how far a long prompt is read. When it fails, the client has gone: what was read and written until then is kept for
+/// its next question, and the error is returned.
 pub(crate) fn generate_streamed<F>(
     st: &mut ServerState,
     prompt_ids: &[u32],
@@ -2254,16 +2317,16 @@ pub(crate) fn generate_streamed<F>(
     mut on_piece: F,
 ) -> std::io::Result<GenResult>
 where
-    F: FnMut(&str) -> std::io::Result<()>,
+    F: FnMut(Piece) -> std::io::Result<()>,
 {
     let t_start = Instant::now();
     let recurrent = st.engine.cfg.gdn.is_some();
     let cached = if recurrent {
-        st.kv.resume_recurrent(prompt_ids)
+        st.engine.resume_recurrent(&mut st.kv, prompt_ids)
     } else {
         st.radix_kv.restore_prefix(prompt_ids, &mut st.kv).matched_tokens
     };
-    if cached > 0 {
+    if cached > 0 && !recurrent {
         st.engine.sync_kv_prefix_to_gpu(&st.kv, cached);
     }
 
@@ -2279,13 +2342,28 @@ where
 
     // Recurrent models: stop at the point the next prompt will share and save the state there.
     let mut start = cached;
-    if recurrent {
-        let save = recurrent_save_point(&st.tokenizer, prompt_ids);
-        if save > cached {
-            let part = &prompt_ids[cached..save];
-            st.engine.prefill_hidden_only(part, cached, &mut st.kv, &mut st.scratch, &st.pool, st.mode);
-            st.kv.save_recurrent(&prompt_ids[..save]);
-            start = save;
+    let mut stored = cached;
+    let save = if recurrent { recurrent_save_point(&st.tokenizer, prompt_ids).max(cached) } else { cached };
+    if prompt_ids.len() - start > READ_AT_ONCE {
+        on_piece(Piece::Read(start, prompt_ids.len()))?;
+    }
+    // The last tokens are left for the call that also picks the next one.
+    while start < save || prompt_ids.len() - start > READ_AT_ONCE {
+        let end = if start < save { save.min(start + READ_AT_ONCE) } else { start + READ_AT_ONCE };
+        st.engine.prefill_hidden_only(&prompt_ids[start..end], start, &mut st.kv, &mut st.scratch, &st.pool, st.mode);
+        start = end;
+        let left = on_piece(Piece::Read(end, prompt_ids.len())).err();
+        if recurrent {
+            if end == save || left.is_some() {
+                st.engine.save_recurrent(&mut st.kv, &prompt_ids[..end]);
+            }
+        } else if st.engine.sync_kv_range_from_gpu(&mut st.kv, stored, end) {
+            st.radix_kv.store_prefix(&prompt_ids[..end], stored, &st.kv);
+            // The block that ends here is saved with the next part.
+            stored = end - 1;
+        }
+        if let Some(e) = left {
+            return Err(e);
         }
     }
     let suffix = &prompt_ids[start..];
@@ -2316,9 +2394,8 @@ where
     let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
     // Persist newly computed prefix blocks to RAM + SSD `.beekv`!
-    let mut stored = cached;
-    if st.engine.sync_kv_range_from_gpu(&mut st.kv, cached, prompt_ids.len()) {
-        st.radix_kv.store_prefix(prompt_ids, cached, &st.kv);
+    if st.engine.sync_kv_range_from_gpu(&mut st.kv, stored, prompt_ids.len()) {
+        st.radix_kv.store_prefix(prompt_ids, stored, &st.kv);
         // The block that ends with the prompt is only saved with the reply.
         stored = prompt_ids.len() - 1;
     }
@@ -2337,6 +2414,8 @@ where
     let mut generated = 0usize;
     let mut stopped_by_seq = false;
     let mut complete = false;
+    // The client has gone.
+    let mut left: Option<std::io::Error> = None;
 
     let new_prompt_tokens = prompt_ids.len().saturating_sub(cached).max(1);
     let pp_tok_s = if ttft_ms > 0.0 {
@@ -2369,7 +2448,7 @@ where
                     complete: true,
                 });
             }
-            on_piece(&piece)?;
+            left = on_piece(Piece::Text(&piece)).err();
         }
         history.push(next_tok);
         generated += 1;
@@ -2394,7 +2473,7 @@ where
     let ctx_len = st.engine.cfg.max_seq_len;
     let cool_ms = st.cool_ms;
 
-    while generated < max_tokens && pos + 1 < ctx_len {
+    while left.is_none() && generated < max_tokens && pos + 1 < ctx_len {
         if can_spec && pos + 8 < ctx_len {
             let emitted = step_speculative(
                 &st.engine,
@@ -2429,10 +2508,10 @@ where
                         hit_stop = true;
                         break;
                     }
-                    on_piece(&piece)?;
+                    left = on_piece(Piece::Text(&piece)).err();
                 }
                 history.push(tok);
-                if generated >= max_tokens || pos + 1 >= ctx_len {
+                if left.is_some() || generated >= max_tokens || pos + 1 >= ctx_len {
                     hit_stop = true;
                     break;
                 }
@@ -2481,7 +2560,7 @@ where
                     stopped_by_seq = true;
                     break;
                 }
-                on_piece(&piece)?;
+                left = on_piece(Piece::Text(&piece)).err();
             }
             history.push(tok);
         }
@@ -2496,8 +2575,8 @@ where
             full_text.push_str(&tail);
             if stop_seqs.iter().any(|s| !s.is_empty() && full_text.ends_with(s)) {
                 full_text = trim_stop_seq(&full_text, &stop_seqs);
-            } else {
-                on_piece(&tail)?;
+            } else if left.is_none() {
+                left = on_piece(Piece::Text(&tail)).err();
             }
         }
     }
@@ -2514,20 +2593,21 @@ where
     } else {
         0.0
     };
-    // Keep the reply too: the next turn repeats it in its prompt. Not when the template will render
-    // it differently (a thinking block is left out of the history), which makes the blocks useless.
+    // Keep the reply too: the next turn repeats it in its prompt.
     let tail = &prompt_ids[prompt_ids.len().saturating_sub(8)..];
-    let same_again = st.chat_family() == ChatTemplateFamily::Qwen3
-        || !st.tokenizer.decode(tail).contains("</think>");
-    if same_again && !full_text.contains("</think>") {
+    if reply_comes_back(st.chat_family(), &st.tokenizer.decode(tail), &full_text) {
         // `pos` tokens were fed to the model; the last sampled one was not.
         let fed = pos.min(history.len());
         if st.engine.sync_kv_range_from_gpu(&mut st.kv, stored, fed) {
             st.radix_kv.store_prefix(&history[..fed], stored, &st.kv);
         }
         if recurrent && fed == pos {
-            st.kv.save_recurrent(&history[..fed]);
+            st.engine.save_recurrent(&mut st.kv, &history[..fed]);
         }
+    }
+
+    if let Some(e) = left {
+        return Err(e);
     }
 
     let rss_end = process_rss_bytes();
@@ -2634,9 +2714,10 @@ fn parse_sampling_from_json(body: &str, defaults: &SamplingParams) -> SamplingPa
 }
 
 /// With `keep_model` (a phone asks) the loaded model answers, whatever model the request names.
-fn stats_json(res: &GenResult) -> String {
+/// `left_out`: messages of the request that no longer fitted into the context.
+fn stats_json(res: &GenResult, left_out: &[usize]) -> String {
     format!(
-        "{{\"tok_s\":{:.2},\"pp_tok_s\":{:.2},\"ttft_ms\":{:.2},\"rss_mb\":{:.1},\"cached_tokens\":{},\"prompt_tokens\":{},\"completion_tokens\":{},\"tok_per_step\":{:.2}}}",
+        "{{\"tok_s\":{:.2},\"pp_tok_s\":{:.2},\"ttft_ms\":{:.2},\"rss_mb\":{:.1},\"cached_tokens\":{},\"prompt_tokens\":{},\"completion_tokens\":{},\"tok_per_step\":{:.2},\"left_out\":{left_out:?}}}",
         res.tok_s,
         res.pp_tok_s,
         res.ttft_ms,
@@ -2659,8 +2740,7 @@ fn handle_openai_chat(
         return write_json_error(stream, "400 Bad Request", "Invalid JSON request body", cors_origin);
     }
     let want_stream = json_get_bool(body, "stream").unwrap_or(false);
-    let max_tokens = json_get_usize(body, "max_tokens")
-        .or_else(|| json_get_usize(body, "max_completion_tokens"));
+    let max_tokens = token_limit(body, "max_tokens").or_else(|| token_limit(body, "max_completion_tokens"));
     let req_model = json_get_string(body, "model").filter(|_| !keep_model);
     let messages = parse_openai_messages(body);
     let messages = if messages.is_empty() {
@@ -2692,12 +2772,13 @@ fn handle_openai_chat(
     let max_t = max_tokens.unwrap_or(st.default_max_tokens);
     let model_name = st.model_name.clone();
     add_output_instructions(&mut messages, st.chat_family(), &tools, json_mode.as_ref());
-    let prompt_ids = match prepare_chat_prompt_ids(
+    let (no_thoughts, thoughts) = thinking_wanted(body, !tools.is_empty(), json_mode.is_some());
+    let (prompt_ids, left_out) = match prepare_chat_prompt_ids(
         &mut st,
         &messages,
         max_t,
-        !tools.is_empty() || json_mode.is_some() || thinking_off(body),
-        thinking_request(body) == Some(true),
+        no_thoughts,
+        thoughts,
     ) {
         Ok(ids) => ids,
         Err(msg) => return write_json_error(stream, "400 Bad Request", &msg, cors_origin),
@@ -2713,9 +2794,13 @@ fn handle_openai_chat(
             write_stream_headers(stream, "text/event-stream", true, cors_origin)?;
         }
         let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |piece| {
-            let text = if live { early.push(piece) } else { "" };
+            let text = match piece {
+                Piece::Read(n, all) if live => return send_read(stream, n, all),
+                Piece::Text(t) if live => early.push(t),
+                _ => "",
+            };
             if text.is_empty() {
-                return Ok(());
+                return still_there(stream);
             }
             let chunk = format!(
                 "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
@@ -2761,7 +2846,7 @@ fn handle_openai_chat(
                 "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",{msg_fields}}},\"finish_reason\":null}}]}}\n\n\
                  data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}],\"usage\":{usage},\"beebit_stats\":{}}}\n\n\
                  data: [DONE]\n\n",
-                stats_json(&res)
+                stats_json(&res, &left_out)
             );
             stream.write_all(sse.as_bytes())?;
             return stream.flush();
@@ -2775,6 +2860,10 @@ fn handle_openai_chat(
     if want_stream {
         write_stream_headers(stream, "text/event-stream", true, cors_origin)?;
         let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |piece| {
+            let piece = match piece {
+                Piece::Text(t) => t,
+                Piece::Read(n, all) => return send_read(stream, n, all),
+            };
             let chunk = format!(
                 "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
                 json_escape(&model_name),
@@ -2787,26 +2876,21 @@ fn handle_openai_chat(
         let final_chunk = format!(
             "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}],\"beebit_stats\":{}}}\n\ndata: [DONE]\n\n",
             json_escape(&model_name),
-            stats_json(&res)
+            stats_json(&res, &left_out)
         );
         stream.write_all(final_chunk.as_bytes())?;
         stream.flush()
     } else {
-        let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
+        let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| still_there(stream))?;
         let finish = finish_reason(&res);
         let json = format!(
-            "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{finish}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"beebit_stats\":{{\"tok_s\":{:.2},\"pp_tok_s\":{:.2},\"ttft_ms\":{:.2},\"rss_mb\":{:.1},\"cached_tokens\":{},\"tok_per_step\":{:.2}}}}}",
+            "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{now},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{finish}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"beebit_stats\":{}}}",
             json_escape(&model_name),
             json_escape(&res.text),
             res.prompt_tokens,
             res.completion_tokens,
             res.prompt_tokens + res.completion_tokens,
-            res.tok_s,
-            res.pp_tok_s,
-            res.ttft_ms,
-            res.rss_mb,
-            res.cached_tokens,
-            res.spec_stats.tokens_per_step()
+            stats_json(&res, &left_out)
         );
         write_response(stream, "200 OK", "application/json", &json, cors_origin)
     }
@@ -2825,7 +2909,7 @@ fn handle_openai_completion(
         return write_json_error(stream, "400 Bad Request", "Missing 'prompt' field", cors_origin);
     };
     let want_stream = json_get_bool(body, "stream").unwrap_or(false);
-    let max_tokens = json_get_usize(body, "max_tokens");
+    let max_tokens = token_limit(body, "max_tokens");
     let req_model = json_get_string(body, "model");
     let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(msg) = st.ensure_model_loaded(req_model.as_deref()) {
@@ -2854,6 +2938,10 @@ fn handle_openai_completion(
     if want_stream {
         write_stream_headers(stream, "text/event-stream", true, cors_origin)?;
         let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |piece| {
+            let piece = match piece {
+                Piece::Text(t) => t,
+                Piece::Read(n, all) => return send_read(stream, n, all),
+            };
             let chunk = format!(
                 "data: {{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{now},\"model\":\"{model}\",\"choices\":[{{\"text\":\"{}\",\"index\":0,\"finish_reason\":null}}]}}\n\n",
                 json_escape(piece)
@@ -2869,7 +2957,7 @@ fn handle_openai_completion(
         stream.write_all(tail.as_bytes())?;
         return stream.flush();
     }
-    let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
+    let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| still_there(stream))?;
     let finish = finish_reason(&res);
     let json = format!(
         "{{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{now},\"model\":\"{model}\",\"choices\":[{{\"text\":\"{}\",\"index\":0,\"finish_reason\":\"{finish}\"}}],\"usage\":{},\"beebit_stats\":{{\"tok_s\":{:.2},\"ttft_ms\":{:.2},\"cached_tokens\":{}}}}}",
@@ -2921,23 +3009,25 @@ fn handle_ollama_chat(
     shared.note(&st);
     let sampling =
         resolve_endpoint_sampling(body, &st.default_sampling, ApiEndpoint::Ollama, st.temp_explicit);
-    let max_t = json_get_usize(body, "num_predict").unwrap_or(st.default_max_tokens);
+    let max_t = token_limit(body, "num_predict").unwrap_or(st.default_max_tokens);
     let model_name = st.model_name.clone();
     add_output_instructions(&mut messages, st.chat_family(), &tools, json_mode.as_ref());
-    let prompt_ids = match prepare_chat_prompt_ids(
+    let (no_thoughts, thoughts) = thinking_wanted(body, !tools.is_empty(), json_mode.is_some());
+    let (prompt_ids, left_out) = match prepare_chat_prompt_ids(
         &mut st,
         &messages,
         max_t,
-        !tools.is_empty() || json_mode.is_some() || thinking_off(body),
-        thinking_request(body) == Some(true),
+        no_thoughts,
+        thoughts,
     ) {
         Ok(ids) => ids,
         Err(msg) => return write_json_error(stream, "400 Bad Request", &msg, cors_origin),
     };
 
+    let left = if left_out.is_empty() { String::new() } else { format!(",\"beebit_left_out\":{left_out:?}") };
     if !tools.is_empty() || json_mode.is_some() {
         // Tool calls and JSON output are only known once the whole reply exists.
-        let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
+        let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| still_there(stream))?;
         let finish = finish_reason(&res);
         let reply = shape_reply(&res.text, &tools, json_mode.is_some());
         remember_form(&mut st, &res.text, &reply.content, &reply.tool_calls, !tools.is_empty());
@@ -2949,7 +3039,7 @@ fn handle_ollama_chat(
         let model = json_escape(&model_name);
         let msg = format!("{{\"role\":\"assistant\",\"content\":\"{}\"{calls}}}", json_escape(&reply.content));
         let stats = format!(
-            "\"eval_count\":{},\"prompt_eval_count\":{},\"beebit_cached_tokens\":{},\"beebit_tok_s\":{:.2}",
+            "\"eval_count\":{},\"prompt_eval_count\":{},\"beebit_cached_tokens\":{},\"beebit_tok_s\":{:.2}{left}",
             res.completion_tokens, res.prompt_tokens, res.cached_tokens, res.tok_s
         );
         if want_stream {
@@ -2968,6 +3058,7 @@ fn handle_ollama_chat(
     if want_stream {
         write_stream_headers(stream, "application/x-ndjson", false, cors_origin)?;
         let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |piece| {
+            let Piece::Text(piece) = piece else { return still_there(stream) };
             let line = format!(
                 "{{\"model\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"done\":false}}\n",
                 json_escape(&model_name),
@@ -2978,7 +3069,7 @@ fn handle_ollama_chat(
         })?;
         let finish = finish_reason(&res);
         let end = format!(
-            "{{\"model\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"\"}},\"done\":true,\"done_reason\":\"{finish}\",\"eval_count\":{},\"prompt_eval_count\":{},\"beebit_cached_tokens\":{},\"beebit_tok_s\":{:.2}}}\n",
+            "{{\"model\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"\"}},\"done\":true,\"done_reason\":\"{finish}\",\"eval_count\":{},\"prompt_eval_count\":{},\"beebit_cached_tokens\":{},\"beebit_tok_s\":{:.2}{left}}}\n",
             json_escape(&model_name),
             res.completion_tokens,
             res.prompt_tokens,
@@ -2988,10 +3079,10 @@ fn handle_ollama_chat(
         stream.write_all(end.as_bytes())?;
         stream.flush()
     } else {
-        let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
+        let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| still_there(stream))?;
         let finish = finish_reason(&res);
         let json = format!(
-            "{{\"model\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"done\":true,\"done_reason\":\"{finish}\",\"eval_count\":{},\"prompt_eval_count\":{},\"beebit_cached_tokens\":{},\"beebit_tok_s\":{:.2}}}",
+            "{{\"model\":\"{}\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"done\":true,\"done_reason\":\"{finish}\",\"eval_count\":{},\"prompt_eval_count\":{},\"beebit_cached_tokens\":{},\"beebit_tok_s\":{:.2}{left}}}",
             json_escape(&model_name),
             json_escape(&res.text),
             res.completion_tokens,
@@ -3025,7 +3116,7 @@ fn handle_ollama_generate(
     shared.note(&st);
     let sampling =
         resolve_endpoint_sampling(body, &st.default_sampling, ApiEndpoint::Ollama, st.temp_explicit);
-    let max_t = json_get_usize(body, "num_predict").unwrap_or(st.default_max_tokens);
+    let max_t = token_limit(body, "num_predict").unwrap_or(st.default_max_tokens);
     let model_name = st.model_name.clone();
     let json_mode = if raw_mode { None } else { json_output_mode(body) };
     let formatted = if raw_mode {
@@ -3055,7 +3146,7 @@ fn handle_ollama_generate(
 
     if json_mode.is_some() {
         // JSON output is cleaned up once the whole reply exists.
-        let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
+        let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| still_there(stream))?;
         let finish = finish_reason(&res);
         let text = extract_json_reply(&res.text).unwrap_or(res.text);
         let model = json_escape(&model_name);
@@ -3082,6 +3173,7 @@ fn handle_ollama_generate(
     if want_stream {
         write_stream_headers(stream, "application/x-ndjson", false, cors_origin)?;
         let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |piece| {
+            let Piece::Text(piece) = piece else { return still_there(stream) };
             let line = format!(
                 "{{\"model\":\"{}\",\"response\":\"{}\",\"done\":false}}\n",
                 json_escape(&model_name),
@@ -3101,7 +3193,7 @@ fn handle_ollama_generate(
         stream.write_all(end.as_bytes())?;
         stream.flush()
     } else {
-        let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| Ok(()))?;
+        let res = generate_streamed(&mut st, &prompt_ids, max_t, sampling, |_| still_there(stream))?;
         let finish = finish_reason(&res);
         let json = format!(
             "{{\"model\":\"{}\",\"response\":\"{}\",\"done\":true,\"done_reason\":\"{finish}\",\"eval_count\":{},\"beebit_cached_tokens\":{},\"beebit_tok_s\":{:.2}}}",
@@ -3227,7 +3319,7 @@ fn validate_json_object(body: &str) -> bool {
     !in_str && stack.is_empty()
 }
 
-pub(crate) fn json_escape(s: &str) -> String {
+pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
         match ch {
@@ -3475,25 +3567,43 @@ fn compact_json(raw: &str) -> String {
     out
 }
 
+/// Where the value of an option begins: a member of the request itself, or of its `options` (Ollama). The same name
+/// deeper inside, such as `temperature` in a tool's arguments, is not an option. `null` counts as not given.
 fn find_json_value_start(body: &str, key: &str) -> Option<usize> {
-    let needle = format!("\"{key}\"");
-    let mut off = 0usize;
-    let bytes = body.as_bytes();
-    while let Some(pos) = body[off..].find(&needle) {
-        let mut i = off + pos + needle.len();
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if bytes.get(i) == Some(&b':') {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            return Some(i);
-        }
-        off += pos + needle.len();
+    let given = |raw: &&str| raw.trim() != "null";
+    let raw = json_get_top_raw(body, key)
+        .filter(given)
+        .or_else(|| json_get_top_raw(json_get_top_raw(body, "options")?, key).filter(given))?;
+    Some(raw.as_ptr() as usize - body.as_ptr() as usize)
+}
+
+/// Most tokens a reply may have when nobody set a limit: it ends by itself or with the context.
+pub const NO_LIMIT: usize = usize::MAX >> 1;
+
+/// The reply limit a request asks for; a negative one (Ollama's `-1`) means none.
+fn token_limit(body: &str, key: &str) -> Option<usize> {
+    let n = json_get_f32(body, key)?;
+    Some(if n < 0.0 { NO_LIMIT } else { json_get_usize(body, key)? })
+}
+
+/// Fails when the client has gone, so that nobody's reply is not written to its end.
+fn still_there(stream: &TcpStream) -> std::io::Result<()> {
+    stream.set_nonblocking(true)?;
+    let got = stream.peek(&mut [0u8; 1]);
+    stream.set_nonblocking(false)?;
+    match got {
+        Ok(0) => Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the client has gone")),
+        Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => Err(e),
+        _ => Ok(()),
     }
-    None
+}
+
+/// Whether a reply must begin without thoughts, and whether the client asked for them. With tools or JSON output the
+/// thoughts are left out, unless the client offers tools and asks to think.
+fn thinking_wanted(body: &str, tools: bool, json: bool) -> (bool, bool) {
+    let asked = thinking_request(body);
+    let yes = asked == Some(true) && !json;
+    (!yes && (tools || json || asked == Some(false)), yes)
 }
 
 fn json_get_string(body: &str, key: &str) -> Option<String> {
@@ -3513,7 +3623,7 @@ fn json_get_bool(body: &str, key: &str) -> Option<bool> {
     }
 }
 
-fn json_get_usize(body: &str, key: &str) -> Option<usize> {
+pub(crate) fn json_get_usize(body: &str, key: &str) -> Option<usize> {
     let idx = find_json_value_start(body, key)?;
     let rest = &body[idx..];
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -3593,6 +3703,9 @@ fn message_content_text(raw: Option<&str>) -> String {
     }
 }
 
+/// The result of a tool is a message of the user that begins like this.
+const TOOL_RESPONSE: &str = "<tool_response>";
+
 /// One chat message as (role, text). Tool results and the assistant's earlier tool calls are
 /// rendered in the Hermes `<tool_response>` / `<tool_call>` format used by Qwen chat templates.
 fn parse_chat_message(obj: &str) -> (String, String) {
@@ -3601,7 +3714,7 @@ fn parse_chat_message(obj: &str) -> (String, String) {
         .unwrap_or_else(|| "user".to_string());
     let mut content = message_content_text(json_get_top_raw(obj, "content"));
     if role == "tool" {
-        return ("user".to_string(), format!("<tool_response>\n{content}\n</tool_response>"));
+        return ("user".to_string(), format!("{TOOL_RESPONSE}\n{content}\n</tool_response>"));
     }
     if let Some(calls) = json_get_top_raw(obj, "tool_calls") {
         let calls = json_array_items_raw(calls).into_iter().filter_map(|call| {
@@ -3660,7 +3773,9 @@ fn add_output_instructions(
     json_mode: Option<&Option<String>>,
 ) {
     let mut extra = String::new();
-    if !tools.is_empty() {
+    // Qwen4 reads about its tools in a turn before the system text.
+    let own_turn = family == ChatTemplateFamily::Qwen4 && !tools.is_empty();
+    if !tools.is_empty() && !own_turn {
         extra = crate::tool_calls::instructions(family, tools);
     }
     if let Some(schema) = json_mode {
@@ -3673,15 +3788,16 @@ fn add_output_instructions(
             extra.push_str(s);
         }
     }
-    if extra.is_empty() {
-        return;
-    }
     match messages.first_mut() {
+        _ if extra.is_empty() => {}
         Some((role, content)) if role == "system" => {
             content.push_str("\n\n");
             content.push_str(&extra);
         }
         _ => messages.insert(0, ("system".to_string(), extra)),
+    }
+    if own_turn {
+        messages.insert(0, ("system".to_string(), crate::tool_calls::instructions(family, tools)));
     }
 }
 
@@ -3729,6 +3845,10 @@ fn remember_form(st: &mut ServerState, raw: &str, content: &str, calls: &[ToolCa
     if tools && st.chat_family() == ChatTemplateFamily::Muse {
         text = crate::tokenizer::muse_reply(&text).0;
     }
+    if st.chat_family() == ChatTemplateFamily::Qwen4 {
+        // The prompt ended with the empty block.
+        text = crate::tokenizer::qwen4_reply(&text)["<think></think>".len()..].to_string();
+    }
     st.radix_kv.said.also(&text);
 }
 
@@ -3775,6 +3895,24 @@ mod api_json_tests {
     use super::*;
 
     #[test]
+    fn a_reply_is_kept_when_the_next_prompt_repeats_it() {
+        use crate::tokenizer::ChatTemplateFamily::{ChatMl, DeepSeekR1, Gemma4, Qwen3};
+        // The empty channel of Gemma 4 is decoded as a think block too.
+        let empty = "<think>thought\n</think>";
+        for (family, tail, reply, kept) in [
+            (Gemma4, empty, "Hi", true),
+            (Qwen3, empty, "Hi", true),
+            (DeepSeekR1, empty, "Hi", true),
+            (DeepSeekR1, "<｜Assistant｜>", "<think>hm</think>Hi", false),
+            (ChatMl, empty, "Hi", false),
+            (ChatMl, "assistant\n", "Hi", true),
+            (Gemma4, "model\n", "<think>hm</think>Hi", false),
+        ] {
+            assert_eq!(reply_comes_back(family, tail, reply), kept, "{family:?} {tail:?} {reply:?}");
+        }
+    }
+
+    #[test]
     fn json_string_escapes_and_surrogate_pairs() {
         let (s, end) = parse_json_str_at(br#""a\u00e7 \ud83d\ude42 \b\f\n x" rest"#, 0).unwrap();
         assert_eq!(s, "a\u{e7} \u{1F642} \u{8}\u{c}\n x");
@@ -3817,9 +3955,42 @@ mod api_json_tests {
         allow_reasoning(&mut t, "gemma4");
         assert_eq!(t.matches("<|think|>").count(), 1);
         // 12B and 26B: the empty thinking channel goes away when thinking is on.
-        let mut t = "<bos><|turn>user\nhi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>".to_string();
+        let empty = "<|channel>thought\n<channel|>";
+        let chat = |e: &str| format!("<|turn>user\nhi<turn|>\n<|turn>model\n{e}Hey.<turn|>\n<|turn>user\nhi<turn|>\n<|turn>model\n{e}");
+        let mut t = format!("<bos>{}", chat(empty));
         allow_reasoning(&mut t, "gemma4");
-        assert_eq!(t, "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nhi<turn|>\n<|turn>model\n");
+        assert_eq!(t, format!("<bos><|turn>system\n<|think|>\n<turn|>\n{}", chat("")));
+    }
+
+    /// The same names inside messages, tools or schemas are not options.
+    #[test]
+    fn options_are_read_where_they_belong() {
+        let body = r#"{"messages":[{"role":"user","content":"\"seed\": 1","tool_calls":[{"function":{"name":"set","arguments":{"temperature":35,"max_tokens":3}}}]}],
+            "tools":[{"function":{"parameters":{"properties":{"stream":true,"top_k":{"type":"integer"}}}}}],"max_tokens":null,"options":{"top_k":7,"num_predict":-1,"seed":5},"top_p":0}"#;
+        assert_eq!((json_get_f32(body, "temperature"), json_get_bool(body, "stream")), (None, None));
+        assert_eq!((json_get_usize(body, "top_k"), json_get_u64(body, "seed"), json_get_f32(body, "top_p")), (Some(7), Some(5), Some(0.0)));
+        assert_eq!((token_limit(body, "max_tokens"), token_limit(body, "num_predict")), (None, Some(NO_LIMIT)));
+        assert_eq!(token_limit(r#"{"max_tokens": 40}"#, "max_tokens"), Some(40));
+        assert_eq!(json_get_string_or_array(r#"{"tools":[{"stop":"x"}],"options":{"stop":["a","b"]}}"#, "stop"), ["a", "b"]);
+    }
+
+    #[test]
+    fn thoughts_with_tools_only_when_asked() {
+        let (ask, no, silent) = (r#"{"think":true}"#, r#"{"think":false}"#, "{}");
+        assert_eq!([ask, no, silent].map(|b| thinking_wanted(b, true, false)), [(false, true), (true, false), (true, false)]);
+        assert_eq!([ask, no, silent].map(|b| thinking_wanted(b, false, false)), [(false, true), (true, false), (false, false)]);
+        assert_eq!(thinking_wanted(ask, false, true), (true, false));
+    }
+
+    #[test]
+    fn a_client_that_leaves_is_noticed() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (server, _) = l.accept().unwrap();
+        assert!(still_there(&server).is_ok());
+        drop(client);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(still_there(&server).is_err());
     }
 
     #[test]
@@ -3837,6 +4008,10 @@ mod api_json_tests {
         let mut t = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".to_string();
         allow_reasoning(&mut t, "qwen3");
         assert_eq!(t, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n");
+        let turns = "<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+        let mut t = format!("<|im_start|>system\nReasoning effort is set to off.{turns}<think></think>");
+        allow_reasoning(&mut t, "qwen4exp");
+        assert_eq!(t, format!("<|im_start|>system\nReasoning effort is set to high.{turns}"));
         assert!(!thinking_off(r#"{"messages":[{"role":"user","content":"\"think\": false"}]}"#));
         let mut q = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n".to_string();
         skip_reasoning(&mut q);
@@ -3844,6 +4019,9 @@ mod api_json_tests {
         let mut r = "<｜User｜>hi<｜Assistant｜>".to_string();
         skip_reasoning(&mut r);
         assert!(r.ends_with("<｜Assistant｜><think>\n\n</think>\n\n"));
+        let mut next = "<｜User｜>hi<｜Assistant｜>Hey.<｜end▁of▁sentence｜><｜User｜>more<｜Assistant｜>".to_string();
+        skip_reasoning(&mut next);
+        assert!(next.starts_with(&format!("{r}Hey.<｜end▁of▁sentence｜>")), "{next:?}");
         assert_eq!(json_output_mode(r#"{"format":"json"}"#), Some(None));
     }
 }
@@ -3871,6 +4049,8 @@ mod context_tests {
             chat.push(msg("user", 20 + turn % 7));
             let mut m = chat.clone();
             let dropped = drop_oldest_messages(&mut m, budget, len);
+            assert_eq!(dropped, (0..dropped.len()).collect::<Vec<_>>());
+            let dropped = dropped.len();
             assert!(len(&m) <= budget, "turn {turn}: {} > {budget}", len(&m));
             assert_eq!(m[0], chat[0], "system prompt lost");
             assert_eq!(m.last(), chat.last(), "latest message lost");
@@ -3904,18 +4084,32 @@ mod context_tests {
             counted.set(counted.get() + len(m));
             len(m)
         });
-        assert!(dropped > 900 && len(&chat) <= 1000);
+        assert!(dropped.len() > 900 && len(&chat) <= 1000);
         assert!(counted.get() <= 3 * total, "{} counted for a chat of {total}", counted.get());
     }
 
     #[test]
     fn chat_that_fits_is_untouched_and_a_huge_message_is_kept() {
         let mut m = vec![msg("system", 10), msg("user", 20), msg("assistant", 20), msg("user", 30)];
-        assert_eq!(drop_oldest_messages(&mut m, 100, len), 0);
+        assert!(drop_oldest_messages(&mut m, 100, len).is_empty());
         assert_eq!(m.len(), 4);
         m.push(msg("assistant", 10));
         m.push(msg("user", 500));
-        assert_eq!(drop_oldest_messages(&mut m, 100, len), 4);
+        assert_eq!(drop_oldest_messages(&mut m, 100, len), [0, 1, 2, 3]);
         assert_eq!(m, vec![msg("system", 10), msg("user", 500)]);
+    }
+
+    /// While tools are used the question stays, and so do the newest results with their calls.
+    #[test]
+    fn a_question_outlives_its_old_tool_results() {
+        let result = |n: usize| ("user".to_string(), format!("{TOOL_RESPONSE}{}", "x".repeat(n)));
+        let calls = [msg("assistant", 5), result(300), msg("assistant", 6), result(300), result(200), msg("assistant", 7), result(100), result(90)];
+        let mut m = vec![msg("system", 10), msg("user", 11), msg("assistant", 4), result(50), msg("assistant", 12), msg("user", 40)];
+        m.extend(calls.clone());
+        // The first question goes with its calls and replies, then the oldest calls of the last one with their results.
+        assert_eq!(drop_oldest_messages(&mut m, 400, len), [0, 1, 2, 3, 5, 6, 7, 8, 9]);
+        assert_eq!(m, [&[msg("system", 10), msg("user", 40)], &calls[5..]].concat());
+        // Nothing more may go, even when it does not fit.
+        assert!(drop_oldest_messages(&mut m, 50, len).is_empty());
     }
 }

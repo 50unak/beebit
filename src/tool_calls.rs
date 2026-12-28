@@ -41,6 +41,15 @@ pub fn instructions(family: ChatTemplateFamily, tools: &[String]) -> String {
             s
         })
     };
+    if family == ChatTemplateFamily::Qwen4 {
+        return format!(
+            "{}You are provided with function signatures within <tools></tools> XML tags:\n<tools>{}\n</tools>\n\n\
+             If you choose to call a function, use exactly this format:\n<tool_call>\n<function={{function-name}}>\n\
+             <parameter={{parameter-name}}>\n{{parameter-value}}\n</parameter>\n</function>\n</tool_call>",
+            crate::tokenizer::QWEN4_TOOLS,
+            list(false)
+        );
+    }
     if family == ChatTemplateFamily::Muse {
         // From its own template.
         return format!(
@@ -69,7 +78,7 @@ pub fn instructions(family: ChatTemplateFamily, tools: &[String]) -> String {
          {{\"name\": <function-name>, \"arguments\": <args-json-object>}}\n</tool_call>",
         list(false)
     );
-    if matches!(family, ChatTemplateFamily::Llama3 | ChatTemplateFamily::Gemma | ChatTemplateFamily::Phi3 | ChatTemplateFamily::Phi4) {
+    if matches!(family, ChatTemplateFamily::Llama3 | ChatTemplateFamily::Gemma | ChatTemplateFamily::Phi3 | ChatTemplateFamily::Phi4 | ChatTemplateFamily::Phi4Sep) {
         // These call again after the result, or when nothing is to be called.
         s.push_str("\n\nThe result comes back to you: use it to answer the user. Answer everything that needs no function in plain words.");
     }
@@ -79,6 +88,11 @@ pub fn instructions(family: ChatTemplateFamily, tools: &[String]) -> String {
 /// The reply without its calls, and the calls. A reply that is only bare `{"name": ..., "parameters": ...}` objects naming
 /// offered tools (Llama 3, Gemma 3) counts too. The arguments get the types that `tools` asks for.
 pub fn extract(text: &str, tools: &[String]) -> (String, Vec<ToolCall>) {
+    // A call that the model only thinks about is not one.
+    if let Some(end) = text.find("</think>").map(|e| e + "</think>".len()) {
+        let (rest, calls) = extract(&text[end..], tools);
+        return ([&text[..end], &rest].concat(), calls);
+    }
     let offered: Vec<JsonValue> = tools.iter().filter_map(|t| parse_json(t).ok()).collect();
     let offered: Vec<&JsonValue> = offered.iter().map(|t| t.get("function").unwrap_or(t)).collect();
     let (mut rest, mut calls, mut s) = (String::new(), Vec::new(), text);
@@ -217,6 +231,18 @@ pub fn atem(call: &ToolCall) -> String {
     s + "</atem:invoke>\n</atem:function_calls>"
 }
 
+/// The form of Qwen3-Coder and Qwen4 for an earlier call that the model sees again.
+pub fn tagged(call: &ToolCall) -> String {
+    let mut s = format!("<tool_call>\n<function={}>\n", call.name);
+    if let Ok(JsonValue::Object(args)) = parse_json(&call.args) {
+        for (k, v) in &args {
+            let v = v.as_str().map_or_else(|| spaced_json(&to_text(v)), str::to_string);
+            s.push_str(&format!("<parameter={k}>\n{v}\n</parameter>\n"));
+        }
+    }
+    s + "</function>\n</tool_call>"
+}
+
 /// Gemma 4: `call:name{key:<|"|>text<|"|>,n:5}`; it also puts JSON there.
 fn gemma_call(s: &str) -> Option<(Call, &str)> {
     let t = s.trim_start();
@@ -315,6 +341,16 @@ mod tests {
 
     fn tools() -> Vec<String> {
         vec![r#"{"type":"function","function":{"name":"set","description":"d","parameters":{"type":"object","properties":{"item":{"type":"string"},"n":{"type":"integer"},"tags":{"type":"array"}}}}}"#.into()]
+    }
+
+    #[test]
+    fn a_call_in_the_thoughts_is_not_one() {
+        let call = |n: u32| format!("<tool_call>\n{{\"name\": \"set\", \"arguments\": {{\"n\": {n}}}}}\n</tool_call>");
+        let (text, calls) = extract(&format!("<think>\nmaybe {}\n</think>\n\n{}", call(1), call(2)), &tools());
+        assert_eq!(calls, [ToolCall { name: "set".into(), args: r#"{"n":2}"#.into() }]);
+        assert!(text.starts_with("<think>\nmaybe <tool_call>") && text.trim_end().ends_with("</think>"), "{text}");
+        // One that is only thought about.
+        assert!(extract(&format!("<think>{}</think>No.", call(1)), &tools()).1.is_empty());
     }
 
     #[test]

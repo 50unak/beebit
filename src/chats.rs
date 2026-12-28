@@ -38,6 +38,32 @@ pub fn list(dir: &Path) -> String {
     })
 }
 
+/// What became of a chat that a window wanted to save.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Saved {
+    Yes,
+    /// Another window saved it meanwhile; nothing was written.
+    Newer,
+}
+
+/// `rev` counts the saves of a chat. A window that has seen all of them sends the next number.
+fn rev(chat: &str) -> usize {
+    crate::server::json_get_usize(chat, "rev").unwrap_or(0)
+}
+
+/// Saves the chat unless the file holds a save that the window has not seen. A chat without `rev` is always saved,
+/// and so is one whose file is gone.
+pub fn save_next(dir: &Path, id: &str, chat: &str) -> std::io::Result<Saved> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    check(id)?;
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let new = rev(chat);
+    if new > 0 && std::fs::read_to_string(dir.join(format!("{id}.json"))).is_ok_and(|old| rev(&old) >= new) {
+        return Ok(Saved::Newer);
+    }
+    save(dir, id, chat).map(|()| Saved::Yes)
+}
+
 /// Writes the chat next to its old file and then swaps them: a power cut leaves the old or the new one.
 pub fn save(dir: &Path, id: &str, chat: &str) -> std::io::Result<()> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
@@ -100,6 +126,23 @@ mod tests {
         delete(&dir, "c_2").unwrap();
         delete(&dir, "c_2").unwrap();
         assert_eq!(list(&dir).lines().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_window_does_not_overwrite_what_another_one_saved() {
+        let dir = std::env::temp_dir().join(format!("beebit chats two {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let chat = |rev: usize, who: &str| format!(r#"{{"id":"c_1","rev":{rev},"messages":[{{"rev":99}}],"title":"{who}"}}"#);
+        assert_eq!(save_next(&dir, "c_1", &chat(1, "a")).unwrap(), Saved::Yes);
+        assert_eq!(save_next(&dir, "c_1", &chat(2, "a")).unwrap(), Saved::Yes);
+        assert_eq!(save_next(&dir, "c_1", &chat(2, "b")).unwrap(), Saved::Newer);
+        assert!(list(&dir).contains(r#""rev":2"#) && list(&dir).contains(r#""title":"a""#));
+        assert_eq!(save_next(&dir, "c_1", &chat(3, "b")).unwrap(), Saved::Yes);
+        // Files and pages of older versions have no number.
+        save(&dir, "c_2", r#"{"id":"c_2","messages":[{"rev":5}]}"#).unwrap();
+        assert_eq!(save_next(&dir, "c_2", r#"{"id":"c_2","rev":1}"#).unwrap(), Saved::Yes);
+        assert_eq!(save_next(&dir, "c_2", r#"{"id":"c_2"}"#).unwrap(), Saved::Yes);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

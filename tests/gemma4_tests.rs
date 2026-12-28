@@ -28,10 +28,7 @@ const D: usize = 256;
 const N_LAYERS: usize = 4;
 const N_HEADS: usize = 4;
 const SWA: [bool; N_LAYERS] = [true, false, true, false];
-const KV_HEADS: [usize; N_LAYERS] = [2, 1, 2, 1];
 const FFN: [usize; N_LAYERS] = [256, 512, 256, 512];
-const HD_SWA: usize = 64;
-const HD_FULL: usize = 128;
 const SHARED: usize = 2;
 const PLE: usize = 32;
 const VOCAB: usize = 320;
@@ -47,32 +44,41 @@ const N_EXP: usize = 8;
 const N_USED: usize = 2;
 const EXP_FF: usize = 320;
 
-fn hd(l: usize) -> usize {
-    if SWA[l] {
-        HD_SWA
-    } else {
-        HD_FULL
-    }
-}
-
-/// Layer whose K/V layer `l` reads.
-fn kv_src(l: usize) -> usize {
-    let from = N_LAYERS - SHARED;
-    if l < from {
-        l
-    } else {
-        from - if SWA[l] { 2 } else { 1 }
-    }
-}
-
 /// Weights by name: `(gguf dims, values)`.
 struct Model {
     t: Vec<(String, Vec<u64>, Vec<f32>)>,
     moe: bool,
+    /// Like E2B and E4B: inputs of their own for every layer, and layers that read the K/V of earlier ones.
+    small: bool,
 }
 
 impl Model {
-    fn new(moe: bool) -> Self {
+    /// Head size in layers with a window and in full layers; the large one has the sizes of the real models.
+    fn head_dims(&self) -> (usize, usize) {
+        if self.small { (64, 128) } else { (256, 512) }
+    }
+
+    /// The large models keep more values per token in layers with a window than in full ones.
+    fn kv_heads(&self, l: usize) -> usize {
+        if !SWA[l] { 1 } else if self.small { 2 } else { 4 }
+    }
+
+    fn hd(&self, l: usize) -> usize {
+        if SWA[l] { self.head_dims().0 } else { self.head_dims().1 }
+    }
+
+    /// Layer whose K/V layer `l` reads.
+    fn kv_src(&self, l: usize) -> usize {
+        let from = N_LAYERS - SHARED;
+        if l < from || !self.small {
+            l
+        } else {
+            from - if SWA[l] { 2 } else { 1 }
+        }
+    }
+
+    fn new(moe: bool, small: bool) -> Self {
+        let shape = Self { t: Vec::new(), moe, small };
         let mut t = Vec::new();
         let mut seed = 1u64;
         let add = |t: &mut Vec<(String, Vec<u64>, Vec<f32>)>, name: String, dims: Vec<u64>, v: Vec<f32>| {
@@ -86,18 +92,21 @@ impl Model {
         add(&mut t, "token_embd.weight".into(), vec![D as u64, VOCAB as u64], rnd(VOCAB * D, 0.05));
         add(&mut t, "output_norm.weight".into(), vec![D as u64], norm(D, 900));
         // Proportional RoPE of the full layers: the second half of the pairs does not rotate.
-        let ff: Vec<f32> = (0..HD_FULL / 2).map(|i| if i < HD_FULL / 4 { 1.0 } else { 1e30 }).collect();
-        add(&mut t, "rope_freqs.weight".into(), vec![(HD_FULL / 2) as u64], ff);
-        add(
-            &mut t,
-            "per_layer_token_embd.weight".into(),
-            vec![(PLE * N_LAYERS) as u64, VOCAB as u64],
-            rnd(VOCAB * PLE * N_LAYERS, 0.5),
-        );
-        add(&mut t, "per_layer_model_proj.weight".into(), vec![D as u64, (PLE * N_LAYERS) as u64], rnd(PLE * N_LAYERS * D, 0.1));
-        add(&mut t, "per_layer_proj_norm.weight".into(), vec![PLE as u64], norm(PLE, 901));
+        let hd_full = shape.head_dims().1;
+        let ff: Vec<f32> = (0..hd_full / 2).map(|i| if i < hd_full / 4 { 1.0 } else { 1e30 }).collect();
+        add(&mut t, "rope_freqs.weight".into(), vec![(hd_full / 2) as u64], ff);
+        if small {
+            add(
+                &mut t,
+                "per_layer_token_embd.weight".into(),
+                vec![(PLE * N_LAYERS) as u64, VOCAB as u64],
+                rnd(VOCAB * PLE * N_LAYERS, 0.5),
+            );
+            add(&mut t, "per_layer_model_proj.weight".into(), vec![D as u64, (PLE * N_LAYERS) as u64], rnd(PLE * N_LAYERS * D, 0.1));
+            add(&mut t, "per_layer_proj_norm.weight".into(), vec![PLE as u64], norm(PLE, 901));
+        }
         for l in 0..N_LAYERS {
-            let (h, nkv, m) = (hd(l), KV_HEADS[l], FFN[l]);
+            let (h, nkv, m) = (shape.hd(l), shape.kv_heads(l), FFN[l]);
             let (q, kv) = (N_HEADS * h, nkv * h);
             let b = |s: &str| format!("blk.{l}.{s}");
             add(&mut t, b("attn_norm.weight"), vec![D as u64], norm(D, 100 + l as u64));
@@ -106,7 +115,7 @@ impl Model {
             // models, so the softmax is not an argmax that Q8 noise can flip.
             let small = |n: usize, seed: u64| norm(n, seed).into_iter().map(|v| v * 0.3).collect::<Vec<f32>>();
             add(&mut t, b("attn_q_norm.weight"), vec![h as u64], small(h, 200 + l as u64));
-            if kv_src(l) == l {
+            if shape.kv_src(l) == l {
                 add(&mut t, b("attn_k.weight"), vec![D as u64, kv as u64], rnd(kv * D, 0.08));
                 add(&mut t, b("attn_k_norm.weight"), vec![h as u64], small(h, 300 + l as u64));
                 if l != 1 {
@@ -139,12 +148,27 @@ impl Model {
                     add(&mut t, b("ffn_up_exps.weight"), vec![d, f, e], up.to_vec());
                 }
             }
-            add(&mut t, b("inp_gate.weight"), vec![D as u64, PLE as u64], rnd(PLE * D, 0.1));
-            add(&mut t, b("proj.weight"), vec![PLE as u64, D as u64], rnd(D * PLE, 0.1));
-            add(&mut t, b("post_norm.weight"), vec![D as u64], norm(D, 700 + l as u64));
+            if shape.small {
+                add(&mut t, b("inp_gate.weight"), vec![D as u64, PLE as u64], rnd(PLE * D, 0.1));
+                add(&mut t, b("proj.weight"), vec![PLE as u64, D as u64], rnd(D * PLE, 0.1));
+                add(&mut t, b("post_norm.weight"), vec![D as u64], norm(D, 700 + l as u64));
+            }
             add(&mut t, b("layer_output_scale.weight"), vec![1], vec![0.5 + 0.2 * l as f32]);
         }
-        Self { t, moe }
+        Self { t, moe, small }
+    }
+
+    /// Matrices that 8 bits hold without loss: whole numbers up to 127 times a power of two, with a 127 in every group of 16.
+    fn in_8_bits(mut self) -> Self {
+        for (_, dims, v) in self.t.iter_mut().filter(|t| t.1.len() > 1 && !t.0.contains("gate_inp")) {
+            assert!(dims[0] % 32 == 0);
+            let top = v.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+            let step = (top / 127.0).log2().ceil().exp2();
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = if i % 16 == 3 { x.signum() * 127.0 } else { (*x / step).round() } * step;
+            }
+        }
+        self
     }
 
     fn get(&self, name: &str) -> &[f32] {
@@ -166,6 +190,7 @@ impl Model {
             u64_(b, s.len() as u64);
             b.extend_from_slice(s.as_bytes());
         }
+        let (hd_swa, hd_full) = self.head_dims();
         let mut kvs: Vec<Box<dyn Fn(&mut Vec<u8>)>> = Vec::new();
         let kv_u32 = |k: &'static str, v: u32| -> Box<dyn Fn(&mut Vec<u8>)> {
             Box::new(move |b| {
@@ -201,17 +226,17 @@ impl Model {
         kvs.push(kv_i32s("feed_forward_length", FFN.iter().map(|&x| x as i32).collect()));
         kvs.push(kv_u32("block_count", N_LAYERS as u32));
         kvs.push(kv_u32("attention.head_count", N_HEADS as u32));
-        kvs.push(kv_i32s("attention.head_count_kv", KV_HEADS.iter().map(|&x| x as i32).collect()));
-        kvs.push(kv_u32("attention.key_length", HD_FULL as u32));
-        kvs.push(kv_u32("attention.key_length_swa", HD_SWA as u32));
-        kvs.push(kv_u32("rope.dimension_count", HD_FULL as u32));
-        kvs.push(kv_u32("rope.dimension_count_swa", HD_SWA as u32));
+        kvs.push(kv_i32s("attention.head_count_kv", (0..N_LAYERS).map(|l| self.kv_heads(l) as i32).collect()));
+        kvs.push(kv_u32("attention.key_length", hd_full as u32));
+        kvs.push(kv_u32("attention.key_length_swa", hd_swa as u32));
+        kvs.push(kv_u32("rope.dimension_count", hd_full as u32));
+        kvs.push(kv_u32("rope.dimension_count_swa", hd_swa as u32));
         kvs.push(kv_f32("rope.freq_base", 1_000_000.0));
         kvs.push(kv_f32("rope.freq_base_swa", 10_000.0));
         kvs.push(kv_f32("attention.layer_norm_rms_epsilon", EPS));
         kvs.push(kv_u32("attention.sliding_window", WINDOW as u32));
-        kvs.push(kv_u32("attention.shared_kv_layers", SHARED as u32));
-        kvs.push(kv_u32("embedding_length_per_layer_input", PLE as u32));
+        kvs.push(kv_u32("attention.shared_kv_layers", if self.small { SHARED as u32 } else { 0 }));
+        kvs.push(kv_u32("embedding_length_per_layer_input", if self.small { PLE as u32 } else { 0 }));
         kvs.push(kv_f32("final_logit_softcapping", SOFTCAP));
         kvs.push(kv_u32("context_length", 4096));
         if self.moe {
@@ -332,19 +357,21 @@ fn reference_logits(m: &Model, tokens: &[u32]) -> Vec<Vec<f32>> {
     for (p, &tok) in tokens.iter().enumerate() {
         let mut x: Vec<f32> = emb[tok as usize * D..(tok as usize + 1) * D].iter().map(|v| v * (D as f32).sqrt()).collect();
         // Per-layer inputs.
+        let ple = m.small.then(|| {
         let proj = m.matvec("per_layer_model_proj.weight", &x, PLE * N_LAYERS);
         let tab = &m.get("per_layer_token_embd.weight")[tok as usize * PLE * N_LAYERS..(tok as usize + 1) * PLE * N_LAYERS];
         let pn = m.get("per_layer_proj_norm.weight");
-        let ple: Vec<Vec<f32>> = (0..N_LAYERS)
+        (0..N_LAYERS)
             .map(|l| {
                 let s: Vec<f32> = proj[l * PLE..(l + 1) * PLE].iter().map(|v| v / (D as f32).sqrt()).collect();
                 let n = rmsnorm(&s, Some(pn), EPS);
-                (0..PLE).map(|j| (n[j] + tab[l * PLE + j] * (PLE as f32).sqrt()) / 2f32.sqrt()).collect()
+                (0..PLE).map(|j| (n[j] + tab[l * PLE + j] * (PLE as f32).sqrt()) / 2f32.sqrt()).collect::<Vec<f32>>()
             })
-            .collect();
+            .collect::<Vec<_>>()
+        });
         for l in 0..N_LAYERS {
             let b = |s: &str| format!("blk.{l}.{s}");
-            let (h, nkv) = (hd(l), KV_HEADS[l]);
+            let (h, nkv) = (m.hd(l), m.kv_heads(l));
             let (theta, ff) = if SWA[l] { (10_000.0, None) } else { (1_000_000.0, Some(m.get("rope_freqs.weight"))) };
             let xn = rmsnorm(&x, Some(m.get(&b("attn_norm.weight"))), EPS);
             let q = m.matvec(&b("attn_q.weight"), &xn, N_HEADS * h);
@@ -355,7 +382,7 @@ fn reference_logits(m: &Model, tokens: &[u32]) -> Vec<Vec<f32>> {
                     v
                 })
                 .collect();
-            if kv_src(l) == l {
+            if m.kv_src(l) == l {
                 let k = m.matvec(&b("attn_k.weight"), &xn, nkv * h);
                 let v = if m.has(&b("attn_v.weight")) { m.matvec(&b("attn_v.weight"), &xn, nkv * h) } else { k.clone() };
                 let mut kk = Vec::new();
@@ -369,7 +396,7 @@ fn reference_logits(m: &Model, tokens: &[u32]) -> Vec<Vec<f32>> {
                 cache_k[l].push(kk);
                 cache_v[l].push(vv);
             }
-            let src = kv_src(l);
+            let src = m.kv_src(l);
             let w0 = if SWA[l] { (p + 1).saturating_sub(WINDOW) } else { 0 };
             let mut att = vec![0.0f32; N_HEADS * h];
             for hh in 0..N_HEADS {
@@ -404,10 +431,15 @@ fn reference_logits(m: &Model, tokens: &[u32]) -> Vec<Vec<f32>> {
             for i in 0..D {
                 x[i] += y[i];
             }
-            let gt = m.matvec(&b("inp_gate.weight"), &x, PLE);
-            let gt: Vec<f32> = gt.iter().zip(&ple[l]).map(|(&g, &e)| gelu(g) * e).collect();
-            let y = m.matvec(&b("proj.weight"), &gt, D);
-            let y = rmsnorm(&y, Some(m.get(&b("post_norm.weight"))), EPS);
+            let y = match &ple {
+                Some(ple) => {
+                    let gt = m.matvec(&b("inp_gate.weight"), &x, PLE);
+                    let gt: Vec<f32> = gt.iter().zip(&ple[l]).map(|(&g, &e)| gelu(g) * e).collect();
+                    let y = m.matvec(&b("proj.weight"), &gt, D);
+                    rmsnorm(&y, Some(m.get(&b("post_norm.weight"))), EPS)
+                }
+                None => vec![0.0; D],
+            };
             let sc = m.get(&b("layer_output_scale.weight"))[0];
             for i in 0..D {
                 x[i] = (x[i] + y[i]) * sc;
@@ -447,12 +479,12 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 
 #[test]
 fn gemma4_synthetic_matches_reference() {
-    check_synthetic(Model::new(false), "beebit_test_gemma4_synth.gguf");
+    check_synthetic(Model::new(false, true), "beebit_test_gemma4_synth.gguf");
 }
 
 #[test]
 fn gemma4_moe_synthetic_matches_reference() {
-    check_synthetic(Model::new(true), "beebit_test_gemma4_moe_synth.gguf");
+    check_synthetic(Model::new(true, true), "beebit_test_gemma4_moe_synth.gguf");
 }
 
 fn check_synthetic(m: Model, file: &str) {
@@ -523,6 +555,114 @@ fn check_synthetic(m: Model, file: &str) {
         assert!((got.1 - one.1).abs() <= 1e-5 * one.1.abs(), "cut {cut}: score {} vs {}", got.1, one.1);
     }
 
+    let _ = std::fs::remove_file(&path);
+}
+
+/// How many tokens are read together, and the places after them that are read one by one.
+fn score_places(len: usize) -> impl Iterator<Item = (usize, std::ops::Range<usize>)> {
+    [0, 1, 2, 7, len - 3].into_iter().map(move |n| (n, n..(n + 6).min(len)))
+}
+
+/// Scores after every token of `tokens`: read together up to several places, then one by one.
+fn scores(eng: &Engine, pool: &SubCorePool, tokens: &[u32]) -> Vec<Vec<f32>> {
+    let mut sc = eng.new_scratch(pool);
+    let mut out = Vec::new();
+    for (n, places) in score_places(tokens.len()) {
+        let mut kv = eng.new_kv_cache();
+        eng.prefill_hidden_only(&tokens[..n], 0, &mut kv, &mut sc, pool, EngineMode::Exact);
+        for i in places {
+            let mut lg = Vec::new();
+            eng.forward_token_logits(tokens[i], i, &mut kv, &mut sc, pool, EngineMode::Exact, &mut lg);
+            out.push(lg);
+        }
+    }
+    out
+}
+
+/// Largest distance of two lists of scores, 0 = the same, about 1.4 = nothing in common.
+fn apart(a: &[Vec<f32>], b: &[Vec<f32>]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| (2.0 - 2.0 * cosine(a, b)).max(0.0).sqrt()).fold(0.0, f64::max)
+}
+
+#[test]
+fn gemma4_on_the_card_matches_the_processor() {
+    card_matches_the_processor(Model::new(false, false).in_8_bits(), "beebit_test_gemma4_card.gguf");
+}
+
+#[test]
+fn gemma4_moe_on_the_card_matches_the_processor() {
+    card_matches_the_processor(Model::new(true, false).in_8_bits(), "beebit_test_gemma4moe_card.gguf");
+}
+
+/// On every card of this computer: whole, with the last layers on the processor, the experts on the processor, two cards.
+/// The past goes from the card to memory and back.
+fn card_matches_the_processor(m: Model, file: &str) {
+    use beebit::gpu::{list_gpu_devices, GpuLayersMode};
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let path = std::env::temp_dir().join(file);
+    m.write(&path);
+    let gguf = GgufFile::open(&path).unwrap();
+    let pool = SubCorePool::new(4);
+    let tokens = clear_tokens(&m, 20);
+    let load = |mode, dev| Engine::load_with_gpu(&gguf, &pool, EngineMode::Exact, 64, None, mode, dev).unwrap();
+    let cpu = load(GpuLayersMode::CpuOnly, None);
+    let want = scores(&cpu, &pool, &tokens);
+    let exact = reference_logits(&m, &tokens);
+    let exact: Vec<Vec<f32>> = score_places(tokens.len()).flat_map(|(_, p)| p).map(|i| exact[i].clone()).collect();
+    // The processor rounds the inputs of the matrices to 8 bits; a card without whole-number products does not.
+    let rounding = apart(&want, &exact);
+    for dev in list_gpu_devices() {
+        let check = |what: &str, eng: &Engine, on_card: usize, experts: usize| {
+            assert_eq!(eng.gpu_layers, on_card, "{}, {what}", dev.name);
+            assert_eq!(eng.expert_layers_on_card().0, if m.moe { experts } else { 0 }, "{}, {what}: experts", dev.name);
+            let got = scores(eng, &pool, &tokens);
+            let (d, e) = (apart(&got, &want), apart(&got, &exact));
+            println!("{file}, {}, {what}: largest distance to the processor {d:.4}, to the exact result {e:.4} (processor {rounding:.4})", dev.name);
+            // NVIDIA cards round the inputs to 8 bits too, in another way than the processor, unless told not to. Without that a
+            // card must be exact, where it does all of the work.
+            let floats = !dev.name.contains("NVIDIA") || std::env::var_os("BEEBIT_GPU_FLOAT").is_some();
+            let limit = if floats && !eng.cfg.kv_q8 && eng.is_full_gpu() && !eng.processor_works() { 0.01 } else { 1.5 * rounding };
+            assert!(e < limit, "{file}, {}, {what}: distance {d}, {e}", dev.name);
+            got
+        };
+        let whole = load(GpuLayersMode::All, Some(dev.index));
+        assert!(whole.is_full_gpu(), "{}", dev.name);
+        let one = check("all on the card", &whole, N_LAYERS, N_LAYERS);
+        if dev.name.contains("NVIDIA") && std::env::var_os("BEEBIT_GPU_FLOAT").is_none() {
+            std::env::set_var("BEEBIT_GPU_FLOAT", "1");
+            check("all on the card, floats", &load(GpuLayersMode::All, Some(dev.index)), N_LAYERS, N_LAYERS);
+            std::env::remove_var("BEEBIT_GPU_FLOAT");
+        }
+        check("three layers on the card", &load(GpuLayersMode::Exact(3), Some(dev.index)), 3, 3);
+        std::env::set_var("BEEBIT_GPU_CARDS", format!("{0},{0}", dev.index));
+        let two = check("two cards", &load(GpuLayersMode::All, None), N_LAYERS, N_LAYERS);
+        std::env::remove_var("BEEBIT_GPU_CARDS");
+        assert!(one == two, "{}: two cards give other scores than one", dev.name);
+        if m.moe {
+            std::env::set_var("BEEBIT_GPU_EXPERTS", "1");
+            check("experts of one layer on the card", &load(GpuLayersMode::All, Some(dev.index)), N_LAYERS, 1);
+            std::env::remove_var("BEEBIT_GPU_EXPERTS");
+        }
+
+        // The past comes back with the same bits, with 16 tokens and with a few more.
+        let (last, mut sc) = (tokens.len() - 1, whole.new_scratch(&pool));
+        let next = |kv: &mut KvCache, sc: &mut _| {
+            let mut lg = Vec::new();
+            whole.forward_token_logits(tokens[last], last, kv, sc, &pool, EngineMode::Exact, &mut lg);
+            lg
+        };
+        let mut kv = whole.new_kv_cache();
+        whole.prefill_hidden_only(&tokens[..last], 0, &mut kv, &mut sc, &pool, EngineMode::Exact);
+        let first = next(&mut kv, &mut sc);
+        assert!(whole.sync_kv_range_from_gpu(&mut kv, 0, 16) && whole.sync_kv_range_from_gpu(&mut kv, 16, last));
+        let other: Vec<u32> = tokens.iter().map(|t| t ^ 1).collect();
+        whole.prefill_hidden_only(&other, 0, &mut whole.new_kv_cache(), &mut sc, &pool, EngineMode::Exact);
+        assert!(next(&mut whole.new_kv_cache(), &mut sc) != first);
+        whole.sync_kv_prefix_to_gpu(&kv, last);
+        assert!(next(&mut kv, &mut sc) == first, "{}: the past came back with other bits", dev.name);
+    }
+    drop(gguf);
     let _ = std::fs::remove_file(&path);
 }
 

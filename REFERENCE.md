@@ -40,7 +40,8 @@ the phone to the computer's hotspot, or the computer to the phone's. Internet is
 ### Chats
 
 BeeBit keeps the chats of the app in `~/.beebit/chats` (`C:\Users\<you>\.beebit\chats` on Windows), one JSON file per chat. They do not
-leave the computer, and deleting a chat deletes its file. `BEEBIT_HOME` moves the whole folder. A phone keeps its own chats in its browser.
+leave the computer, and deleting a chat deletes its file. The app also remembers the last model and the
+computer settings (`~/.beebit/app.txt`) and starts with them. `BEEBIT_HOME` moves the whole folder. A phone keeps its own chats in its browser.
 If other people have an account on the same computer, start with `--api-key`: without it they can open the page and read the chats.
 
 ## Models and formats
@@ -65,10 +66,10 @@ Names for `beebit pull`, checked with SHA-256 after the download:
 | `nemotron-bolt-e2b` | `NVIDIA-Nemotron-3.5-Bolt-E2B-BF16.i1-Q4_K_M.gguf` | 3267.9 MiB | Nemotron 3.5 Bolt (Gemma 4) / `Q4_K` + `Q6_K` |
 | `nemotron-bolt-e4b` | `NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf` | 4826.1 MiB | Nemotron 3.5 Bolt (Gemma 4) / `Q4_K` and larger |
 
-- **Dense families:** Qwen 2.5, Qwen3 (0.6B to 32B), Qwen3.5 (0.8B to 27B), Qwen3.8-27B, Ornith 1.5 9B, DeepSeek-R1-Distill, Llama 3.x, Gemma 3, Gemma 4 (E2B to 12B), NVIDIA Nemotron 3.5 Bolt (E2B, E4B), Mistral 7B / Nemo / Small 3, Ministral 3, Phi-4-mini, BitNet b1.58.
-- **Mixture-of-experts:** Qwen3-30B-A3B, Qwen3.5-35B-A3B, Qwen3.6-35B-A3B, Ornith 1.5 35B-A3B, Gemma 4 26B-A4B, Qwen1.5-MoE-A2.7B.
+- **Dense families:** Qwen 2.5, Qwen3 (0.6B to 32B), Qwen3.5 (0.8B to 27B), Qwen3.8-27B, Ornith 1.5 9B, DeepSeek-R1-Distill, Llama 3.x, Gemma 3, Gemma 4 (E2B to 12B), NVIDIA Nemotron 3.5 Bolt (E2B, E4B), Mistral 7B / Nemo / Small 3, Ministral 3, Phi-4, Phi-4-mini, BitNet b1.58. A model in several files (`-00001-of-00002.gguf`) is downloaded whole and opened by its first file.
+- **Mixture-of-experts:** Qwen3-30B-A3B, Qwen3.5-35B-A3B, Qwen3.6-35B-A3B, Ornith 1.5 35B-A3B, Gemma 4 26B-A4B, Qwen4-35B-A3B (processor only), Qwen1.5-MoE-A2.7B.
 - **Formats in their original bits:** `Q2_K`, `Q3_K`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q5_1`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ1_S` to `IQ4_XS`, `IQ4_NL`, `I2_S`, and files that mix them. `F16`, `BF16` and `F32` are packed to 8 bits when loaded.
-- **Not supported yet:** Gemma 2, Phi-3, DeepSeek V2/V3, gpt-oss, Qwen4, Mamba, RWKV, vision files, GGUF files split into parts, `TQ1_0`, `TQ2_0`.
+- **Not supported yet:** Gemma 2, Phi-3, DeepSeek V2/V3, gpt-oss, Mamba, RWKV, vision files, `TQ1_0`, `TQ2_0`.
 
 **Where models are kept.** Downloads go to `~/.beebit/models` (`C:\Users\<you>\.beebit\models` on Windows). If there is a `models`
 folder next to the program, for example on a USB stick, that one is used. BeeBit looks for a model in this order: the given path,
@@ -231,7 +232,7 @@ The best kernels for the CPU are chosen when the program starts.
 | Any other 64-bit CPU | Plain Rust code, several times slower |
 | OpenCL 1.2 GPU, optional | NVIDIA MX230, Intel UHD 620 |
 
-`BEEBIT_SCALAR=1` turns SIMD off, `BEEBIT_NO_AVX512=1` turns AVX-512 off. Gemma, Phi, Qwen3.5, Ministral and Muse run on the CPU only.
+`BEEBIT_SCALAR=1` turns SIMD off, `BEEBIT_NO_AVX512=1` turns AVX-512 off. Gemma 4 E2B and E4B run on the CPU only.
 A model that is too large for one graphics card is shared among all that have their own memory; `--gpu-device N` uses only card `N`.
 
 | `--mode` | What it does |

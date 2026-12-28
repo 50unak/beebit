@@ -591,3 +591,146 @@ fn qwen35_resumes_from_saved_state() {
     assert_eq!(kv.resume_recurrent(&next), 0, "a restart at position 0 drops the saved state");
     let _ = std::fs::remove_file(&path);
 }
+
+/// How many tokens are read together, and the places after them that are read one by one.
+fn score_places(len: usize) -> impl Iterator<Item = (usize, std::ops::Range<usize>)> {
+    [0, 1, 2, 7, len - 3].into_iter().map(move |n| (n, n..(n + 6).min(len)))
+}
+
+/// Scores after every token of `tokens`: read together up to several places, then one by one.
+fn scores(eng: &Engine, pool: &SubCorePool, tokens: &[u32]) -> Vec<Vec<f32>> {
+    let mut sc = eng.new_scratch(pool);
+    let mut out = Vec::new();
+    for (n, places) in score_places(tokens.len()) {
+        let mut kv = eng.new_kv_cache();
+        eng.prefill_hidden_only(&tokens[..n], 0, &mut kv, &mut sc, pool, EngineMode::Exact);
+        for i in places {
+            let mut lg = Vec::new();
+            eng.forward_token_logits(tokens[i], i, &mut kv, &mut sc, pool, EngineMode::Exact, &mut lg);
+            out.push(lg);
+        }
+    }
+    out
+}
+
+/// Largest distance of two lists of scores, 0 = the same, about 1.4 = nothing in common.
+fn apart(a: &[Vec<f32>], b: &[Vec<f32>]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| (2.0 - 2.0 * cosine(a, b)).max(0.0).sqrt()).fold(0.0, f64::max)
+}
+
+#[test]
+fn qwen35_on_the_card_matches_the_processor() {
+    card_matches_the_processor(Model::new(false), "beebit_test_qwen35_card.gguf");
+}
+
+#[test]
+fn qwen35_moe_on_the_card_matches_the_processor() {
+    card_matches_the_processor(Model::new(true), "beebit_test_qwen35moe_card.gguf");
+}
+
+/// On every card of this computer: whole, with the last layers on the processor, the experts on the processor, two cards.
+/// A chat goes on from the saved state.
+fn card_matches_the_processor(m: Model, file: &str) {
+    use beebit::gpu::{list_gpu_devices, GpuLayersMode};
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let path = std::env::temp_dir().join(file);
+    m.write(&path);
+    let gguf = GgufFile::open(&path).unwrap();
+    let pool = SubCorePool::new(4);
+    let tokens = clear_tokens(&m, 20);
+    let load = |mode, dev| Engine::load_with_gpu(&gguf, &pool, EngineMode::Exact, 64, None, mode, dev).unwrap();
+    let cpu = load(GpuLayersMode::CpuOnly, None);
+    let want = scores(&cpu, &pool, &tokens);
+    let exact = reference_logits(&m, &tokens);
+    let exact: Vec<Vec<f32>> = score_places(tokens.len()).flat_map(|(_, p)| p).map(|i| exact[i].clone()).collect();
+    // The processor rounds the inputs of the matrices to 8 bits; a card without whole-number products does not.
+    let rounding = apart(&want, &exact);
+    for dev in list_gpu_devices() {
+        let check = |what: &str, eng: &Engine, on_card: usize, experts: usize| {
+            assert_eq!(eng.gpu_layers, on_card, "{}, {what}", dev.name);
+            assert_eq!(eng.expert_layers_on_card().0, if m.moe { experts } else { 0 }, "{}, {what}: experts", dev.name);
+            let got = scores(eng, &pool, &tokens);
+            let (d, e) = (apart(&got, &want), apart(&got, &exact));
+            println!("{file}, {}, {what}: largest distance to the processor {d:.4}, to the exact result {e:.4} (processor {rounding:.4})", dev.name);
+            assert!(d < 0.03 || e < 0.7 * rounding, "{file}, {}, {what}: distance {d}, {e}", dev.name);
+            got
+        };
+        let whole = load(GpuLayersMode::All, Some(dev.index));
+        assert!(whole.is_full_gpu() && !whole.card_checks_guesses(), "{}", dev.name);
+        let one = check("all on the card", &whole, N_LAYERS, N_LAYERS);
+        check("three layers on the card", &load(GpuLayersMode::Exact(3), Some(dev.index)), 3, 3);
+        std::env::set_var("BEEBIT_GPU_CARDS", format!("{0},{0}", dev.index));
+        let two = check("two cards", &load(GpuLayersMode::All, None), N_LAYERS, N_LAYERS);
+        std::env::remove_var("BEEBIT_GPU_CARDS");
+        assert!(one == two, "{}: two cards give other scores than one", dev.name);
+        if m.moe {
+            std::env::set_var("BEEBIT_GPU_EXPERTS", "1");
+            check("experts of one layer on the card", &load(GpuLayersMode::All, Some(dev.index)), N_LAYERS, 1);
+            std::env::remove_var("BEEBIT_GPU_EXPERTS");
+        }
+
+        // The state is saved, other tokens follow, and the next prompt goes on from there with the same scores.
+        for eng in [&whole, &load(GpuLayersMode::Exact(3), Some(dev.index))] {
+            let (mut kv, mut sc) = (eng.new_kv_cache(), eng.new_scratch(&pool));
+            let mut run = |kv: &mut beebit::engine::KvCache, from: usize| {
+                let mut lg = Vec::new();
+                eng.prefill_tokens_logits(&tokens[from..], from, kv, &mut sc, &pool, EngineMode::Exact, &mut lg);
+                lg
+            };
+            let mut sc = eng.new_scratch(&pool);
+            eng.prefill_hidden_only(&tokens[..9], 0, &mut kv, &mut sc, &pool, EngineMode::Exact);
+            eng.save_recurrent(&mut kv, &tokens[..9]);
+            let first = run(&mut kv, 9);
+            eng.prefill_hidden_only(&[3, 4, 5], tokens.len(), &mut kv, &mut sc, &pool, EngineMode::Exact);
+            assert_eq!(eng.resume_recurrent(&mut kv, &tokens), 9);
+            assert!(run(&mut kv, 9) == first, "{}: other scores after going on from the saved state", dev.name);
+            // A new sequence starts from nothing, and the saved state is gone.
+            let fresh = run(&mut kv, 0);
+            assert_eq!(eng.resume_recurrent(&mut kv, &tokens), 0);
+            assert!(fresh == run(&mut eng.new_kv_cache(), 0), "{}: something of the old sequence is left", dev.name);
+        }
+    }
+    drop(gguf);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The card stops in the middle of an answer: the processor reads all tokens again and goes on with its own scores. The test
+/// runs in a process of its own, because calls to a card that stopped may hang.
+#[test]
+fn qwen35_goes_on_when_the_card_stops() {
+    for dev in beebit::gpu::list_gpu_devices() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["card_stops_in_this_process", "--exact", "--ignored", "--nocapture"])
+            .env("BEEBIT_GPU_TEST_STOP", "6")
+            .env("BEEBIT_GPU_CARDS", dev.index.to_string())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("The processor goes on"), "{}:\n{text}", dev.name);
+    }
+}
+
+#[test]
+#[ignore = "started by the test above"]
+fn card_stops_in_this_process() {
+    let m = Model::new(false);
+    let path = std::env::temp_dir().join(format!("beebit_test_qwen35_stop_{}.gguf", std::process::id()));
+    m.write(&path);
+    let gguf = GgufFile::open(&path).unwrap();
+    let pool = SubCorePool::new(4);
+    let tokens: Vec<u32> = (0..16u32).map(|i| (i * 37 + 5) % VOCAB as u32).collect();
+    let run = |mode| {
+        let eng = Engine::load_with_gpu(&gguf, &pool, EngineMode::Exact, 64, None, mode, None).unwrap();
+        let (mut kv, mut sc, mut lg) = (eng.new_kv_cache(), eng.new_scratch(&pool), Vec::new());
+        eng.prefill_hidden_only(&tokens[..4], 0, &mut kv, &mut sc, &pool, EngineMode::Exact);
+        eng.save_recurrent(&mut kv, &tokens[..4]);
+        for i in 4..tokens.len() {
+            eng.forward_token_logits(tokens[i], i, &mut kv, &mut sc, &pool, EngineMode::Exact, &mut lg);
+        }
+        lg
+    };
+    let (card, cpu) = (run(beebit::gpu::GpuLayersMode::All), run(beebit::gpu::GpuLayersMode::CpuOnly));
+    let _ = std::fs::remove_file(&path);
+    assert!(card == cpu, "after the stop the scores are not those of the processor");
+}

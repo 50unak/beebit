@@ -1116,6 +1116,8 @@ fn test_radix_kv_cache_disk_persistence_and_exact_restore() {
         final_softcap: 0.0,
         ple_dim: 0,
         gdn: None,
+        qwen4: None,
+        turbo_q4: false,
         attn_out_gate: false,
         logit_scale: 1.0,
         embed_norm: false,
@@ -2063,6 +2065,10 @@ fn test_sampler_temperature_topk_topp_minp_repeat_penalty_and_seed() {
     let mut s_greedy = Sampler::new(p_greedy);
     assert_eq!(run_sample(&mut s_greedy, &[]), 1);
 
+    // `top_p = 0` is the narrowest choice, not none.
+    let mut s_narrow = Sampler::new(SamplingParams { temperature: 5.0, top_k: 0, top_p: 0.0, min_p: 0.0, repeat_penalty: 1.0, ..SamplingParams::greedy() });
+    assert!((0..50).all(|_| run_sample(&mut s_narrow, &[]) == 1));
+
     // 2. Deterministic seed reproducibility
     let p_rand = SamplingParams {
         temperature: 0.9,
@@ -2514,6 +2520,91 @@ fn test_adversarial_corrupt_gguf_and_server_resilience() {
     let _ = std::fs::remove_file(&model_p);
 }
 
+/// A client that leaves while its long prompt is read stops the reading, and what was read is kept for the next question.
+#[test]
+fn test_client_that_leaves_stops_the_reading() {
+    use beebit::radix_kv::RadixKvCache;
+    use beebit::sampler::SamplingParams;
+    use beebit::server::{handle_connection, Server, ServerSecurity, ServerState};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+
+    let model_p = std::env::temp_dir().join("beebit_test_server_leaves.gguf");
+    write_synthetic_gguf(&model_p, "qwen2", 256, 256, 4, 2, 64, 256, true, 0.2, None);
+    let gguf = GgufFile::open(&model_p).expect("open model");
+    let tokenizer = BpeTokenizer::from_gguf(&gguf).expect("load tokenizer");
+    let pool = SubCorePool::new(2);
+    let engine = Engine::load(&gguf, &pool, EngineMode::Turbo, 4096, None).expect("load engine");
+    let kv = engine.new_kv_cache();
+    let scratch = engine.new_scratch(&pool);
+    let radix_kv = RadixKvCache::new(&model_p, &engine.cfg, None, 1024);
+    let state = Arc::new(Server::new(ServerState {
+        engine,
+        tokenizer,
+        pool,
+        kv,
+        scratch,
+        radix_kv,
+        draft_runner: None,
+        mode: EngineMode::Turbo,
+        head_strategy: LmHeadStrategy::FullDense,
+        mode_name: "turbo".to_string(),
+        model_name: "tiny-qwen2".to_string(),
+        default_max_tokens: 6,
+        default_sampling: SamplingParams::greedy(),
+        temp_explicit: false,
+        use_speculative: false,
+        security: ServerSecurity::default(),
+        dynamic_models: None,
+        cool_ms: 0,
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    // `leave`: the client goes away when this text has come; an empty one: before the server takes the connection.
+    let ask = |stream: bool, prompt: &str, leave: Option<&'static str>| -> String {
+        let body = format!(r#"{{"prompt":"{prompt}","stream":{stream},"temperature":0,"max_tokens":2}}"#);
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+        write!(client, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let reader = std::thread::spawn(move || {
+            let (mut got, mut buf) = (String::new(), [0u8; 256]);
+            while leave.is_none_or(|t| !got.contains(t)) {
+                match client.read(&mut buf) {
+                    Ok(n @ 1..) => got.push_str(&String::from_utf8_lossy(&buf[..n])),
+                    _ => break,
+                }
+            }
+            got
+        });
+        let (server_side, _) = listener.accept().expect("accept");
+        if leave == Some("") {
+            let _ = reader.join();
+            let _ = handle_connection(server_side, Arc::clone(&state));
+            return String::new();
+        }
+        let _ = handle_connection(server_side, Arc::clone(&state));
+        reader.join().unwrap()
+    };
+    let kept = |prompt: &str| {
+        let mut st = state.lock().unwrap();
+        let st = &mut *st;
+        let ids = st.tokenizer.encode(prompt);
+        assert!(ids.len() > 3500, "{} tokens", ids.len());
+        st.radix_kv.restore_prefix(&ids, &mut st.kv).matched_tokens
+    };
+    let long = |first: &str| format!("{first}{}", "cdefgh".repeat(600));
+    for (stream, first) in [(true, "a"), (false, "b")] {
+        ask(stream, &long(first), Some(""));
+        assert_eq!(kept(&long(first)), 0, "stream {stream}: read for nobody");
+    }
+    ask(true, &long("i"), Some(": read 256 of "));
+    let n = kept(&long("i"));
+    assert!((240..3000).contains(&n), "kept {n} tokens");
+    // The reply is the one of a prompt that is read at once.
+    let resp = ask(true, &long("i"), None);
+    assert!(resp.contains(": read ") && resp.contains("[DONE]"), "{resp}");
+    let _ = std::fs::remove_file(&model_p);
+}
+
 /// Tests per-family chat template detection & formatting across Qwen3, Qwen2/ChatML,
 /// DeepSeek-R1, Llama-3, BitNet, Gemma, Phi-3, and Mistral!
 #[test]
@@ -2542,6 +2633,13 @@ fn test_chat_templates_all_families() {
             ChatTemplateFamily::ChatMl,
             "<|im_start|>user\nHello<|im_end|>",
             "<|im_start|>assistant\n",
+        ),
+        (
+            "qwen4exp",
+            Some("{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}{%- set enable_thinking = none -%}"),
+            ChatTemplateFamily::Qwen4,
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n",
+            "<|im_start|>assistant\n<think></think>",
         ),
         (
             "qwen2",
@@ -2607,6 +2705,13 @@ fn test_chat_templates_all_families() {
             "<|end|><|assistant|>",
         ),
         (
+            "phi3",
+            Some("{{'<|im_start|>user<|im_sep|>' + message['content'] + '<|im_end|>'}}{{ '<|im_start|>assistant<|im_sep|>' }}"),
+            ChatTemplateFamily::Phi4Sep,
+            "<|im_start|>user<|im_sep|>Hello<|im_end|>",
+            "<|im_end|><|im_start|>assistant<|im_sep|>",
+        ),
+        (
             "llama",
             Some("[INST] {{content}} [/INST]"),
             ChatTemplateFamily::MistralInst,
@@ -2654,6 +2759,35 @@ fn test_chat_templates_all_families() {
             assert!(next.starts_with(&format!("{formatted}Hi there.<|im_end|>\n<|im_start|>user\nMore")), "{next:?}");
             let thought = tok.format_chat_messages(arch, &[msgs[0].clone(), turn("assistant", "<think>\nhm\n</think>\n\nHi"), turn("user", "More")]);
             assert_eq!(thought.matches("<think>").count(), 2, "a reply with its own thoughts gets no second block: {thought:?}");
+        }
+        if fam == ChatTemplateFamily::Qwen4 {
+            let turn = |r: &str, c: &str| (r.to_string(), c.to_string());
+            let next = tok.format_chat_messages(arch, &[msgs[0].clone(), turn("assistant", "Hi there."), turn("user", "More")]);
+            assert!(next.starts_with(&format!("{formatted}Hi there.<|im_end|>\n<|im_start|>user\nMore")), "{next:?}");
+            // Tools, a call and its result, thoughts: the text that its own template gives.
+            let tools = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are";
+            let call = "<think>\nhm\n</think>\n\nLet me look.\n<tool_call>\n{\"name\": \"get\", \"arguments\": {\"city\": \"Bakı\", \"days\": 2}}\n</tool_call>";
+            let chat = [turn("system", tools), turn("system", "Be brief."), msgs[0].clone(), turn("assistant", call), turn("user", "<tool_response>\n17\n</tool_response>")];
+            assert_eq!(
+                tok.format_chat_messages(arch, &chat),
+                format!(
+                    "<|im_start|>system\nReasoning effort is set to off.\n\n{tools}<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n\
+                     <|im_start|>assistant\n<think>hm</think>Let me look.<tool_call>\n<function=get>\n<parameter=city>\nBakı\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n\
+                     <|im_start|>tool\n17\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+                )
+            );
+        }
+        if fam == ChatTemplateFamily::DeepSeekR1 {
+            let turn = |r: &str, c: &str| (r.to_string(), c.to_string());
+            let thought = tok.format_chat_messages(arch, &[msgs[0].clone(), turn("assistant", "<think>\nhm\n</think>\n\nHi"), turn("user", "More")]);
+            assert!(thought.contains("<｜Assistant｜>Hi<｜end▁of▁sentence｜>"), "{thought:?}");
+        }
+        if fam == ChatTemplateFamily::Gemma4 {
+            let turn = |r: &str, c: &str| (r.to_string(), c.to_string());
+            let next = tok.format_chat_messages(arch, &[msgs[0].clone(), turn("assistant", "Hi there."), turn("user", "More")]);
+            assert!(next.starts_with(&format!("{formatted}Hi there.<turn|>\n<|turn>user\nMore")), "{next:?}");
+            let thought = tok.format_chat_messages(arch, &[msgs[0].clone(), turn("assistant", "<think>\nhm\n</think>\n\nHi"), turn("user", "More")]);
+            assert!(thought.contains("<|turn>model\nHi<turn|>"), "{thought:?}");
         }
         let _ = std::fs::remove_file(&p);
     }
@@ -3731,6 +3865,7 @@ fn test_utf8_stream_split_emoji_cjk_azerbaijani_and_invalid_bytes() {
 /// local GGUF models, and Ollama `temperature: 0.0` greedy path resolution.
 #[test]
 fn test_server_cors_origin_api_key_ollama_endpoints_and_dynamic_switch() {
+    let _turn = TOOL_SERVERS.lock().unwrap_or_else(|e| e.into_inner());
     use beebit::fast_head::LmHeadStrategy;
     use beebit::gpu::GpuLayersMode;
     use beebit::radix_kv::RadixKvCache;
@@ -4239,9 +4374,13 @@ fn test_sparse_sampler_parity_f4_f5_f6_and_thermal_pool() {
     assert!(line.contains("20.1 pp") && line.contains("5.0 tg/s") && line.contains("96 tok") && line.contains("cached 12"));
 }
 
+/// Tests that start or stop the tool servers of the whole program take turns.
+static TOOL_SERVERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The client for MCP servers, with `beebit mcp` as the server: start, list, call, a wrong tool, a changed file, an end.
 #[test]
 fn test_mcp_client_runs_the_tools_of_a_server() {
+    let _turn = TOOL_SERVERS.lock().unwrap_or_else(|e| e.into_inner());
     use beebit::mcp_client::{call, start_all, stop_all};
     let dir = std::env::temp_dir().join(format!("beebit_mcp_client_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

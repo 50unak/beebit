@@ -91,7 +91,8 @@
     padding: 2px 4px;
     border-radius: 4px;
   }
-  .chat-item:hover .chat-del { opacity: 1; }
+  .chat-item:hover .chat-del, .chat-del.ask, .chat-del:focus-visible { opacity: 1; }
+  .chat-del.ask { color: #ff9b8f; font-size: 12px; }
   .chat-del:hover { color: var(--text); background: var(--border); }
 
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--amber); flex-shrink: 0; }
@@ -821,6 +822,16 @@ function askForKey() {
   modal.classList.add('open');
 }
 
+// Small choices of this window. Where the browser keeps nothing they last until the page is closed.
+const kept = new Map();
+function recall(key) {
+  if (kept.has(key)) return kept.get(key);
+  try { return localStorage.getItem(key); } catch (_) { return null; }
+}
+function remember(key, value) {
+  kept.set(key, value);
+  try { localStorage.setItem(key, value); } catch (_) {}
+}
 const STORAGE_KEY = 'beebit_chats_v1';
 const TABS_KEY = 'beebit_tabs_v1';
 const MORE_MODELS = '__more__';
@@ -835,6 +846,7 @@ const state = {
   tabs: [],  // ids of the open chats, in order
   parked: new Map(), // chat id -> { text, files, scroll } of a tab that is not in front
   live: null, // the reply being written: { chat, msg, node, paint }
+  waiting: null, // id of the chat whose next question goes out when the reply ends
 };
 
 const elList = document.getElementById('chat-list');
@@ -1033,6 +1045,10 @@ function renderMarkdown(text) {
   }
   return renderMarkdownBody(text);
 }
+// What went wrong with a reply. It is not part of the text, so the model does not read it later.
+function errorNote(m) {
+  return m.error ? '<p style="color:var(--muted)">Error: ' + escapeHtml(m.error) + '</p>' : '';
+}
 // Shown instead of a blank reply, so an empty answer does not look like a hang.
 function emptyReplyNote(text) {
   const p = splitThink(text);
@@ -1062,7 +1078,7 @@ function renderMarkdownBody(text) {
   };
   for (const line of lines) {
     if (!inCode) {
-      const openM = line.match(/^\s*```([a-zA-Z0-9_+-]*)\s*$/);
+      const openM = line.match(/^\s*```\s*([^\s`]*)[^`]*$/);
       if (openM) {
         flushProse();
         inCode = true;
@@ -1115,7 +1131,8 @@ function formatInline(s) {
     mathSlots.push('<span class="math-inline">' + formatMathExpr(inner) + '</span>');
     return '\x00M' + id + '\x00';
   });
-  pre = pre.replace(/\$([^\n$]{1,140}?)\$/g, (full, inner) => {
+  // `$5 or $10-20` is money: a formula has no space inside its dollar signs and no digit after them.
+  pre = pre.replace(/\$(?!\s)([^\n$]{0,139}[^\s$])\$(?!\d)/g, (full, inner) => {
     const t = inner.trim();
     if (!t || (!/[\\=+\-*/^_{}()]/.test(t) && /\s/.test(t))) return full;
     const id = mathSlots.length;
@@ -1166,11 +1183,11 @@ let lastSave = Promise.resolve();
 const newChatId = () => 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
 const isChat = c => !!c && /^c_[a-z0-9_]{1,62}$/.test(c.id) && Array.isArray(c.messages);
 // One after another, so that an older text never replaces a newer one.
-function toDisk(path, data) {
-  const body = JSON.stringify(data);
+function toDisk(path, body, done) {
   lastSave = lastSave.then(async () => {
     try {
-      const r = await api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+      const r = await api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body() });
+      if (done && await done(r)) return true;
       if (r.ok) return true;
       const err = await r.json().catch(() => ({}));
       throw new Error((err.error && err.error.message) || `Failed (${r.status})`);
@@ -1181,7 +1198,72 @@ function toDisk(path, data) {
   });
   return lastSave;
 }
-const chatToDisk = c => toDisk('/api/beebit/chats', { id: c.id, title: c.title, messages: c.messages });
+// `rev` counts the saves of a chat. BeeBit refuses a save when another window made one that this window has not seen.
+function chatToDisk(c) {
+  const text = JSON.stringify({ title: c.title, messages: c.messages });
+  return toDisk('/api/beebit/chats', () => `{"id":"${c.id}","rev":${(c.rev || 0) + 1},${text.slice(1)}`, async (r) => {
+    if (r.ok) c.rev = (c.rev || 0) + 1;
+    if (r.status !== 409) return false;
+    await keepBoth(c, text);
+    return true;
+  });
+}
+// The chat went on in two windows: this one's goes on as a chat of its own, next to the other's.
+async function keepBoth(c, text) {
+  const theirs = (await readDisk() || []).find(d => d.id === c.id);
+  const old = c.id;
+  c.id = newChatId();
+  c.rev = 0;
+  if (!/ \(copy\)$/.test(c.title)) c.title += ' (copy)';
+  state.tabs = state.tabs.map(id => id === old ? c.id : id);
+  if (state.activeId === old) state.activeId = c.id;
+  if (state.waiting === old) state.waiting = c.id;
+  for (const m of [state.parked, allowedTools]) if (m.has(old)) { m.set(c.id, m.get(old)); m.delete(old); }
+  if (theirs) state.chats.splice(state.chats.indexOf(c) + 1, 0, theirs);
+  const body = `{"id":"${c.id}","rev":1,"title":${JSON.stringify(c.title)},"messages":${JSON.stringify(JSON.parse(text).messages)}}`;
+  const r = await api('/api/beebit/chats', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+  if (!r.ok) throw new Error(`Failed (${r.status})`);
+  c.rev = 1;
+  saveTabs();
+  renderSidebar();
+  showNote('This chat was also changed in another window. Both are kept; this one goes on as a copy.');
+}
+// Takes over what other windows of BeeBit have saved meanwhile.
+let syncing = false;
+async function syncChats() {
+  const busy = () => state.streaming || !!state.toolRuns;
+  if (!chatsOnDisk || syncing || busy()) return;
+  syncing = true;
+  try {
+    let done;
+    do { done = lastSave; await done; } while (done !== lastSave);
+    const disk = await readDisk();
+    if (!disk || busy() || done !== lastSave) return;
+    let changed = false, front = false;
+    for (const d of disk) {
+      const mine = state.chats.find(c => c.id === d.id);
+      if (!mine) { state.chats.push(d); changed = true; continue; }
+      if ((d.rev || 0) <= (mine.rev || 0)) continue;
+      if (mine.id === state.activeId) {
+        if (elThread.querySelector('.editing')) continue; // a question is being changed here
+        front = true;
+      }
+      Object.assign(mine, { title: d.title, messages: d.messages, rev: d.rev });
+      changed = true;
+    }
+    // Deleted in another window. One that is open here stays.
+    const there = new Set(disk.map(d => d.id));
+    const left = state.chats.filter(c => there.has(c.id) || !c.rev || state.tabs.includes(c.id));
+    if (left.length !== state.chats.length) { state.chats = left; changed = true; }
+    if (!changed) return;
+    state.chats.sort((a, b) => madeAt(b) - madeAt(a));
+    renderSidebar();
+    if (front) renderThread();
+  } finally {
+    syncing = false;
+  }
+}
+const madeAt = c => parseInt(c.id.slice(2), 10) || 0;
 
 async function readDisk() {
   if (!isLocal) return null;
@@ -1211,8 +1293,7 @@ async function loadChats() {
       moved = await chatToDisk(c) && moved;
     }
     if (moved) try { localStorage.removeItem(STORAGE_KEY); } catch (_) {}
-    const made = c => parseInt(c.id.slice(2), 10) || 0;
-    chats = onDisk.sort((a, b) => made(b) - made(a));
+    chats = onDisk.sort((a, b) => madeAt(b) - madeAt(a));
   }
   state.chats = chats;
   state.tabs = [];
@@ -1230,14 +1311,23 @@ async function showChats() {
 function saveTabs() {
   try { localStorage.setItem(TABS_KEY, JSON.stringify({ open: state.tabs, active: state.activeId })); } catch (_) {}
 }
-// `chat` is the one that changed.
-function saveChats(chat) {
+// `chat` is the one that changed, `gone` the id of a deleted one.
+function saveChats(chat, gone) {
   if (chatsOnDisk) {
     if (chat && chat.messages.length && state.chats.includes(chat)) chatToDisk(chat);
     return;
   }
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state.chats.slice(0, 40)));
+    // Only this chat is replaced: another window may have changed the others.
+    let list = [];
+    try { list = JSON.parse(localStorage.getItem(STORAGE_KEY)) || []; } catch (_) {}
+    if (!Array.isArray(list)) list = [];
+    if (gone) list = list.filter(c => c.id !== gone);
+    if (chat && chat.messages.length && state.chats.includes(chat)) {
+      const at = list.findIndex(c => c.id === chat.id);
+      if (at < 0) list.unshift(chat); else list[at] = chat;
+    }
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(list.slice(0, 40)));
   } catch (e) {
     showNote(e && e.name === 'QuotaExceededError'
       ? 'The browser has no room left to save chats. Delete old chats to keep new ones.'
@@ -1307,10 +1397,19 @@ function leaveTab(id) {
   if (wasActive) showTab();
   else { saveTabs(); renderSidebar(); }
 }
-function deleteChat(id, ev) {
+// The first press asks, the second one deletes.
+function deleteChat(chat, button, ev) {
   ev.stopPropagation();
-  state.chats = state.chats.filter(c => c.id !== id);
-  if (chatsOnDisk) toDisk('/api/beebit/chats/delete', { id });
+  if (chat.messages.length && !button.classList.contains('ask')) {
+    button.classList.add('ask');
+    button.textContent = 'Delete?';
+    setTimeout(() => { button.classList.remove('ask'); button.textContent = '×'; }, 4000);
+    return;
+  }
+  const id = chat.id;
+  state.chats = state.chats.filter(c => c !== chat);
+  if (chatsOnDisk) toDisk('/api/beebit/chats/delete', () => JSON.stringify({ id }));
+  else saveChats(null, id);
   leaveTab(id);
 }
 
@@ -1327,8 +1426,8 @@ function renderSidebar() {
     const d = document.createElement('button');
     d.className = 'chat-del';
     d.textContent = '×';
-    d.title = 'Delete';
-    d.onclick = (ev) => deleteChat(c.id, ev);
+    d.title = 'Delete this chat';
+    d.onclick = (ev) => deleteChat(c, d, ev);
     div.appendChild(t);
     div.appendChild(d);
     elList.appendChild(div);
@@ -1367,6 +1466,7 @@ function formatStatsLine(s) {
   if (s.ttft_ms > 0) parts.push(`started in ${(s.ttft_ms / 1000).toFixed(1)} s`);
   if (s.rss_mb > 0) parts.push(`${fmtMem(s.rss_mb)} RAM`);
   if (s.cut) parts.push(s.cut === 'limit' ? 'cut: max tokens reached' : 'cut: context is full');
+  if (s.unread) parts.push(escapeHtml(s.unread));
   const tip = [];
   if (s.tok_s > 0) tip.push(`writing speed: ${s.tok_s.toFixed(1)} tokens/s`);
   if (s.ttft_ms > 0) tip.push(`time to first word: ${Math.round(s.ttft_ms)} ms`);
@@ -1414,9 +1514,9 @@ function renderThread() {
     } else {
       const a = document.createElement('div');
       a.className = 'msg-assistant';
-      a.innerHTML = (m.stats && !m.calls && !stripThink(m.content || '').trim())
+      a.innerHTML = ((m.stats && !m.calls && !stripThink(m.content || '').trim())
         ? renderMarkdown(m.content || '') + emptyReplyNote(m.content)
-        : renderMarkdown(m.content || '');
+        : renderMarkdown(m.content || '')) + errorNote(m);
       if (m.stats) {
         const meta = document.createElement('div');
         meta.className = 'msg-meta';
@@ -1493,8 +1593,10 @@ function editQuestion(chat, m, box) {
   field.focus();
 }
 
+let startNoteShown = false;
 function updateStatusUI(st) {
   state.status = st;
+  if (st.start_note && !startNoteShown && !st.phone) { startNoteShown = true; showNote(st.start_note); }
   document.body.classList.toggle('on-phone', !!st.phone);
   document.getElementById('brand-ver').textContent = st.version || '0.9';
   const short = shortModelName(st.model);
@@ -1608,6 +1710,14 @@ async function refreshServer() {
   }
 }
 
+// The reason why BeeBit refused something, above the text field.
+async function showFailure(r, what) {
+  const why = await r.json().catch(() => ({}));
+  const text = `${what}: ${String((why.error && why.error.message) || r.status).replace(/^Failed to (?:open|load) requested model '.*?': /, '')}`;
+  showNote(text);
+  return text;
+}
+
 elModelSel.addEventListener('change', async () => {
   const chosen = elModelSel.value;
   if (chosen === MORE_MODELS) {
@@ -1616,6 +1726,7 @@ elModelSel.addEventListener('change', async () => {
     return;
   }
   if (!chosen || state.streaming) return;
+  showNote('');
   elDot.classList.add('busy');
   elSideModel.textContent = `Loading ${shortModelName(chosen)}...`;
   try {
@@ -1629,11 +1740,11 @@ elModelSel.addEventListener('change', async () => {
       state.lastStats = null;
       updateStatusUI(st);
     } else {
-      const err = await r.json().catch(() => ({}));
-      elFoot.textContent = (err.error && err.error.message) || `Model switch failed (${r.status})`;
+      await showFailure(r, `${shortModelName(chosen)} did not open`);
     }
     await refreshServer();
-  } catch (_) {
+  } catch (e) {
+    showNote(`${shortModelName(chosen)} did not open: ${e.message}`);
     await refreshServer();
   } finally {
     elDot.classList.remove('busy');
@@ -1686,11 +1797,11 @@ elCtx.addEventListener('change', async () => {
       state.lastStats = null;
       updateStatusUI(await r.json());
     } else {
-      const err = await r.json().catch(() => ({}));
-      elFoot.textContent = (err.error && err.error.message) || `Context change failed (${r.status})`;
+      await showFailure(r, 'The memory of the chat was not changed');
       updateStatusUI(state.status);
     }
-  } catch (_) {
+  } catch (e) {
+    showNote('The memory of the chat was not changed: ' + e.message);
     updateStatusUI(state.status);
   } finally {
     elCtx.disabled = false;
@@ -1728,11 +1839,11 @@ elGpuBtn.addEventListener('click', async () => {
       state.lastStats = null;
       updateStatusUI(await r.json());
     } else {
-      const err = await r.json().catch(() => ({}));
-      elFoot.textContent = (err.error && err.error.message) || `GPU switch failed (${r.status})`;
+      await showFailure(r, `Not switched to the ${nextMode === 'gpu' ? 'graphics card' : 'processor'}`);
     }
     await refreshServer();
-  } catch (_) {
+  } catch (e) {
+    showNote('Not switched: ' + e.message);
     await refreshServer();
   } finally {
     elDot.classList.remove('busy');
@@ -1761,10 +1872,7 @@ async function selectModelByName(name) {
       closeModelsModal();
       showNote('');
     } else {
-      const why = await r.json().catch(() => ({}));
-      const text = `${shortModelName(name)} did not open: ${String((why.error && why.error.message) || r.status).replace(/^Failed to open requested model '.*?': /, '')}`;
-      showNote(text);
-      setHfMsg(text, true);
+      setHfMsg(await showFailure(r, `${shortModelName(name)} did not open`), true);
     }
     await refreshServer();
   } catch (_) {
@@ -2054,14 +2162,14 @@ elBrowseBtn.addEventListener('click', async () => {
 });
 
 function thinkOn() {
-  try { return localStorage.getItem('beebit_think') === 'on'; } catch (_) { return false; }
+  return recall('beebit_think') === 'on';
 }
 function syncThinkBtn() {
   elThink.textContent = 'Think: ' + (thinkOn() ? 'on' : 'off');
   elThink.classList.toggle('active-think', thinkOn());
 }
 elThink.addEventListener('click', () => {
-  try { localStorage.setItem('beebit_think', thinkOn() ? 'off' : 'on'); } catch (_) {}
+  remember('beebit_think', thinkOn() ? 'off' : 'on');
   syncThinkBtn();
 });
 syncThinkBtn();
@@ -2075,7 +2183,7 @@ const allowedTools = new Map(); // chat id -> names the user allowed for that ch
 const MAX_TOOL_ROUNDS = 10; // calls in a row without asking again
 
 function toolsOn() {
-  try { return isLocal && localStorage.getItem('beebit_tools') === 'on'; } catch (_) { return false; }
+  return isLocal && recall('beebit_tools') === 'on';
 }
 function syncToolsBtn() {
   elTools.textContent = 'Tools: ' + (!toolsOn() ? 'off' : state.toolsBusy ? 'starting' : state.tools.length);
@@ -2112,7 +2220,7 @@ async function startTools() {
 elTools.addEventListener('click', () => {
   if (state.toolsBusy) return;
   const on = !toolsOn();
-  try { localStorage.setItem('beebit_tools', on ? 'on' : 'off'); } catch (_) {}
+  remember('beebit_tools', on ? 'on' : 'off');
   showNote('');
   syncToolsBtn();
   if (on) return void startTools();
@@ -2213,6 +2321,11 @@ function resultForModel(m, ctx) {
 syncToolsBtn();
 // ---- end of tools ----
 
+for (const [field, key] of [[elInTemp, 'beebit_temp'], [elInMax, 'beebit_max'], [elInSys, 'beebit_sys']]) {
+  const old = recall(key);
+  if (old !== null) field.value = old;
+  field.addEventListener('input', () => remember(key, field.value));
+}
 const elSetBtn = document.getElementById('btn-settings');
 const elSetPop = document.getElementById('settings-pop');
 function toggleSettings(on) {
@@ -2240,11 +2353,21 @@ function fitInput() {
   elInput.style.height = 'auto';
   elInput.style.height = Math.min(elInput.scrollHeight, 180) + 'px';
 }
-elInput.addEventListener('input', fitInput);
+elInput.addEventListener('input', () => { fitInput(); stopWaiting(); });
 elInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.shiftKey && !onTouch) { e.preventDefault(); sendOrStop(); }
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !onTouch) { e.preventDefault(); sendWhenFree(); }
 });
 elSend.addEventListener('click', sendOrStop);
+// Enter never stops a reply: the question goes out when the reply has ended.
+function sendWhenFree() {
+  if (!state.live || state.live.chat.id !== state.activeId) return void sendOrStop();
+  if (!elInput.value.trim() && !state.files.length) return;
+  state.waiting = state.activeId;
+  showNote('Goes out when this reply ends. To send it now, stop the reply with the square button.');
+}
+function stopWaiting() {
+  if (state.waiting) { state.waiting = null; showNote(''); }
+}
 
 function setStreamingUI(on) {
   state.streaming = on;
@@ -2468,6 +2591,8 @@ function questionTexts(messages, ctx) {
     if (m.role !== 'user') { at += roughTokens(m.content || ''); continue; }
     const files = m.files || [];
     const out = [];
+    // Files whose question no longer fitted when this one was asked: their matching parts are looked for instead.
+    for (const i of m.lost || []) long.push(...((messages[i] || {}).files || []).filter(f => !long.includes(f)));
     if (files.length && filesFit(files, ctx)) {
       for (const f of files) out.push(`File: ${f.name}\n${fenced(f.text)}`);
     } else if (files.length) {
@@ -2527,6 +2652,20 @@ async function sendOrStop() {
   await runReply(chat);
 }
 
+// What to say about messages that no longer fitted into the context; `sent` holds the message behind each one that was
+// sent. Files among them are noted at the question, so that a new reply to it and later questions get parts of them.
+function noteUnread(chat, sent, leftOut, ctx) {
+  const gone = leftOut.map(i => sent[i]).filter(Boolean);
+  const question = chat.messages.filter(m => m.role === 'user').pop();
+  const whole = gone.filter(m => m.role === 'user' && m.files && m.files.length && filesFit(m.files, ctx)).map(m => chat.messages.indexOf(m));
+  const fresh = whole.filter(i => i >= 0 && !chat.messages.some(m => m.lost && m.lost.includes(i)));
+  if (fresh.length) question.lost = [...(question.lost || []), ...fresh];
+  const names = fresh.flatMap(i => chat.messages[i].files.map(f => f.name));
+  const n = leftOut.length;
+  if (names.length) return `${names.join(', ')} no longer ${names.length === 1 ? 'fits' : 'fit'}: from now on only matching parts are read`;
+  return `${n} old ${n === 1 ? 'message' : 'messages'} not read: the chat is longer than the context`;
+}
+
 // Writes a reply to the last question of the chat. `old` is the reply it replaces: it comes back
 // when nothing new was written.
 async function runReply(chat, old) {
@@ -2574,16 +2713,19 @@ async function runReply(chat, old) {
   state.live = { chat, msg: assistantMsg, node: activeNode, paint };
 
   const payloadMsgs = [];
+  const sent = []; // the message of the chat behind each one that is sent, without the system prompt
   const sysPrompt = elInSys.value.trim();
   if (sysPrompt) payloadMsgs.push({ role: 'system', content: sysPrompt });
   const questions = questionTexts(chat.messages, state.status && state.status.ctx_len);
   for (const m of chat.messages.slice(0, -1)) {
     if (m.role === 'tool') continue; // goes with its call
     if (m.calls) {
+      sent.push(m);
       payloadMsgs.push({ role: 'assistant', content: stripThink(m.content || ''), tool_calls: m.calls.map(c => ({ id: c.id, type: 'function', function: { name: c.name, arguments: c.args } })) });
       // In the order of the calls: the model tells them apart by nothing else.
       for (const c of m.calls) {
         const res = resultOf(chat, c);
+        sent.push(res);
         payloadMsgs.push({ role: 'tool', tool_call_id: c.id, content: res ? resultForModel(res, state.status && state.status.ctx_len) : 'Not run: the user went on without it.' });
       }
       continue;
@@ -2592,14 +2734,16 @@ async function runReply(chat, old) {
     // Earlier reasoning is not sent back (the models' own templates drop it too).
     const content = m.role === 'assistant' ? stripThink(m.content) : questions.get(m);
     if (m.role === 'assistant' && !content.trim()) continue;
+    sent.push(m);
     payloadMsgs.push({ role: m.role, content });
   }
 
   state.abortCtrl = new AbortController();
   setStreamingUI(true);
   metaWrap.textContent = 'working…';
-  const tStart = performance.now();
+  let tStart = 0;
   let streamedTokens = 0;
+  let savedAt = performance.now();
 
   const reqTemp = Math.min(2, Math.max(0, parseFloat(elInTemp.value || '0') || 0));
   const reqBody = {
@@ -2629,9 +2773,7 @@ async function runReply(chat, old) {
       let errTxt = await resp.text();
       try { errTxt = JSON.parse(errTxt).error.message || errTxt; } catch (_) {}
       if (/exceeds context window/.test(errTxt)) errTxt += state.status && state.status.phone ? '. Edit the question and make it shorter.' : '. Pick a longer ctx, or edit the question and make it shorter.';
-      if (old) throw new Error(errTxt);
-      assistantMsg.content = 'Error: ' + errTxt;
-      bodyWrap.innerHTML = renderMarkdown(assistantMsg.content);
+      throw new Error(errTxt);
     } else {
       const reader = resp.body.getReader();
       const dec = new TextDecoder();
@@ -2643,6 +2785,8 @@ async function runReply(chat, old) {
         const lines = buf.split('\n');
         buf = lines.pop();
         for (const line of lines) {
+          const read = /^: read (\d+) of (\d+)/.exec(line);
+          if (read) metaWrap.textContent = `reading… ${Math.floor(100 * read[1] / read[2])}% of ${read[2]} tokens`;
           if (!line.startsWith('data: ')) continue;
           const payload = line.slice(6).trim();
           if (payload === '[DONE]') continue;
@@ -2651,9 +2795,12 @@ async function runReply(chat, old) {
             const delta = obj.choices && obj.choices[0] && obj.choices[0].delta && obj.choices[0].delta.content;
             if (delta) {
               assistantMsg.content += delta;
+              if (!streamedTokens) tStart = performance.now();
               streamedTokens += 1;
               paintSoon();
-              const liveRate = streamedTokens / Math.max((performance.now() - tStart) / 1000, 0.05);
+              // Now and then to the disk, in case the window is closed or the computer goes off.
+              if (chatsOnDisk && performance.now() - savedAt > 10000) { savedAt = performance.now(); saveChats(chat); }
+              const liveRate = (streamedTokens - 1) / Math.max((performance.now() - tStart) / 1000, 0.05);
               metaWrap.textContent = `${streamedTokens} tok · ~${liveRate.toFixed(1)} tok/s`;
             }
             for (const t of obj.choices && obj.choices[0] && obj.choices[0].delta && obj.choices[0].delta.tool_calls || []) {
@@ -2662,6 +2809,9 @@ async function runReply(chat, old) {
             if (obj.beebit_stats) {
               if (obj.choices && obj.choices[0] && obj.choices[0].finish_reason === 'length') {
                 obj.beebit_stats.cut = obj.beebit_stats.completion_tokens >= reqBody.max_tokens ? 'limit' : 'context';
+              }
+              if ((obj.beebit_stats.left_out || []).length) {
+                obj.beebit_stats.unread = noteUnread(chat, sent, obj.beebit_stats.left_out, state.status && state.status.ctx_len);
               }
               assistantMsg.stats = obj.beebit_stats;
               state.lastStats = obj.beebit_stats;
@@ -2674,7 +2824,7 @@ async function runReply(chat, old) {
     }
     clearTimeout(drawTimer);
     paint();
-    if (resp.ok && !assistantMsg.calls && !stripThink(assistantMsg.content).trim()) {
+    if (!assistantMsg.calls && !stripThink(assistantMsg.content).trim()) {
       bodyWrap.innerHTML = renderMarkdown(assistantMsg.content) + emptyReplyNote(assistantMsg.content);
     }
   } catch (err) {
@@ -2691,11 +2841,11 @@ async function runReply(chat, old) {
       putBack();
       showNote('No new reply, the old one is kept. ' + err.message);
     } else {
-      assistantMsg.content += (assistantMsg.content ? '\n\n' : '') + 'Error: ' + err.message;
-      bodyWrap.innerHTML = renderMarkdown(assistantMsg.content);
+      assistantMsg.error = err.message;
+      bodyWrap.innerHTML = renderMarkdown(assistantMsg.content) + errorNote(assistantMsg);
     }
   } finally {
-    if (metaWrap.textContent === 'working…') metaWrap.textContent = '';
+    if (/^(working|reading)…/.test(metaWrap.textContent)) metaWrap.textContent = '';
     state.live = null;
     setStreamingUI(false);
     state.abortCtrl = null;
@@ -2708,6 +2858,10 @@ async function runReply(chat, old) {
   }
   if (assistantMsg.calls && chat.messages.includes(assistantMsg)) {
     if (activeChat() === chat) { renderThread(); await goOn(chat, assistantMsg); }
+  } else if (state.waiting === chat.id) {
+    const go = activeChat() === chat && !assistantMsg.error;
+    stopWaiting();
+    if (go) await sendOrStop();
   }
 }
 
@@ -2715,9 +2869,9 @@ async function runReply(chat, old) {
 document.getElementById('btn-nav').addEventListener('click', () => {
   if (matchMedia('(max-width: 720px)').matches) { document.body.classList.toggle('nav-open'); return; }
   const closed = document.body.classList.toggle('nav-closed');
-  try { localStorage.setItem('beebit_nav', closed ? 'closed' : 'open'); } catch (_) {}
+  remember('beebit_nav', closed ? 'closed' : 'open');
 });
-try { document.body.classList.toggle('nav-closed', localStorage.getItem('beebit_nav') === 'closed'); } catch (_) {}
+document.body.classList.toggle('nav-closed', recall('beebit_nav') === 'closed');
 document.getElementById('nav-shade').addEventListener('click', closeNav);
 if (toolsOn()) startTools();
 if (!isLocal) document.querySelectorAll('.local-only').forEach(el => { el.style.display = 'none'; });
@@ -2773,6 +2927,7 @@ document.getElementById('key-form').addEventListener('submit', (e) => {
 window.addEventListener('hashchange', () => { if (takeKeyFromLink()) connectWithKey(); });
 // The other device may have loaded another model meanwhile.
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !state.streaming) refreshServer(); });
+window.addEventListener('focus', syncChats);
 // A phone uses the model that runs on the computer, so it shows a change made there.
 setInterval(async () => {
   if (!state.status || !state.status.phone || document.hidden || state.streaming) return;

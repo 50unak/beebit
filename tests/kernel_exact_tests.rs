@@ -7,7 +7,6 @@
 
 use beebit::gguf::GgufFile;
 use beebit::simd::{quantize_f32_to_q8_0, quantize_f32_to_q8k, transpose_q8k_subblocks, Q8KBlock, Q8_0SuperBlock, TiledMatrix};
-use std::fs::File;
 
 #[test]
 #[ignore]
@@ -18,12 +17,12 @@ fn gemm_matches_gemv_on_real_tensors() {
     let mut bad = Vec::new();
     for path in entries.iter().filter(|p| p.extension().is_some_and(|e| e == "gguf")) {
         let g = GgufFile::open(path).unwrap();
-        let mut f = File::open(path).unwrap();
+        let f = beebit::gguf::ModelFile::open(path).unwrap();
         for t in ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"] {
             let name = format!("blk.1.{t}.weight");
             let Some(info) = g.tensors.get(&name) else { continue };
             let (rows, cols) = (info.rows(), info.cols());
-            let raw = g.read_tensor_bytes(&mut f, &name).unwrap();
+            let raw = g.read_tensor_bytes(&f, &name).unwrap();
             let m = TiledMatrix::from_gguf_raw(&raw, info.ggml_type, rows, cols, false);
             let bpr = cols.div_ceil(256);
             let b = 6usize;

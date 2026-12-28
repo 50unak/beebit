@@ -12,6 +12,7 @@ use std::fs::OpenOptions;
 use std::io::{self, Read};
 #[cfg(windows)]
 use std::io::Write;
+use crate::gguf::{part_of_name, part_paths};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -267,7 +268,6 @@ pub fn resolve_model_spec(raw: &str, extra_dir: Option<&Path>) -> String {
     raw.to_string()
 }
 
-/// Lists all `.gguf` files discovered across BeeBit's model search directories `(short_name, size_bytes, path)`.
 /// Cheap check that a file starts like a GGUF model (skips broken or renamed files).
 fn has_gguf_magic(path: &Path) -> bool {
     use std::io::Read;
@@ -275,6 +275,15 @@ fn has_gguf_magic(path: &Path) -> bool {
     fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"GGUF"
 }
 
+/// A model in several files is listed once, by its first file, when all of them are there.
+fn is_whole_model(path: &Path) -> bool {
+    match part_of_name(path) {
+        Some((_, part, _)) => part == 1 && part_paths(path).iter().all(|p| p.is_file()),
+        None => true,
+    }
+}
+
+/// Lists all `.gguf` files discovered across BeeBit's model search directories `(short_name, size_bytes, path)`.
 pub fn discover_local_models(extra_dir: Option<&Path>) -> Vec<(Option<&'static str>, u64, PathBuf)> {
     let mut seen = std::collections::HashSet::new();
     let mut found = Vec::new();
@@ -287,13 +296,14 @@ pub fn discover_local_models(extra_dir: Option<&Path>) -> Vec<(Option<&'static s
             if path.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("gguf")).unwrap_or(false)
                 && path.is_file()
                 && has_gguf_magic(&path)
+                && is_whole_model(&path)
             {
                 let key = path
                     .file_name()
                     .map(|n| n.to_string_lossy().to_ascii_lowercase())
                     .unwrap_or_default();
                 if seen.insert(key) {
-                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    let size = crate::gguf::model_file_bytes(&path);
                     let short = path
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -396,6 +406,9 @@ pub struct PullProgress {
     pub downloaded_bytes: AtomicU64,
     pub total_bytes: AtomicU64,
     pub phase: Mutex<String>,
+    /// Bytes of the parts that are done and of all parts (0: not known), for a model in several files.
+    before: AtomicU64,
+    whole: AtomicU64,
 }
 
 impl PullProgress {
@@ -404,7 +417,20 @@ impl PullProgress {
             downloaded_bytes: AtomicU64::new(0),
             total_bytes: AtomicU64::new(total_hint),
             phase: Mutex::new("starting".to_string()),
+            before: AtomicU64::new(0),
+            whole: AtomicU64::new(0),
         }
+    }
+
+    /// Size of the file that is being downloaded.
+    fn set_total(&self, file: u64) {
+        let whole = self.whole.load(Ordering::Relaxed);
+        self.total_bytes.store(whole.max(self.before.load(Ordering::Relaxed) + file), Ordering::Relaxed);
+    }
+
+    /// Bytes of that file on the disk.
+    fn set_done(&self, file: u64) {
+        self.downloaded_bytes.store(self.before.load(Ordering::Relaxed) + file, Ordering::Relaxed);
     }
 
     pub fn set_phase(&self, p: &str) {
@@ -530,6 +556,15 @@ pub fn parse_hf_tree_json(repo_id: &str, body: &str) -> Vec<HfGgufFile> {
             i += 1;
         }
     }
+    // A model in several files is one entry: the first file, with the size of all.
+    let parts: Vec<(PathBuf, u64)> = files.iter().map(|f| (PathBuf::from(&f.path), f.size_bytes)).collect();
+    files.retain_mut(|f| {
+        let path = PathBuf::from(&f.path);
+        let Some((_, part, _)) = part_of_name(&path) else { return true };
+        let all = part_paths(&path);
+        f.size_bytes = parts.iter().filter(|(p, _)| all.contains(p)).map(|(_, n)| n).sum();
+        part == 1
+    });
     let quant_tier = |name: &str| -> u8 {
         let u = name.to_ascii_uppercase();
         if u.contains("MMPROJ") {
@@ -634,6 +669,7 @@ pub const SUPPORTED_FAMILIES: &[SupportedFamily] = &[
     SupportedFamily { arch: "qwen35", label: "Qwen3.8 (27B)", search: "Qwen3.8-27B", keep: &["qwen3.8-27b"] },
     SupportedFamily { arch: "qwen35", label: "Ornith 1.5 (9B)", search: "Ornith-1.5-9B", keep: &["ornith-1.5-9b"] },
     SupportedFamily { arch: "qwen35moe", label: "Ornith 1.5 MoE (35B-A3B)", search: "Ornith-1.5-35B", keep: &["ornith-1.5-35b"] },
+    SupportedFamily { arch: "qwen4exp", label: "Qwen4 MoE (35B-A3B)", search: "Qwen4-35B-A3B", keep: &["qwen4-35b-a3b"] },
     SupportedFamily { arch: "qwen3moe", label: "Qwen3 MoE (30B-A3B)", search: "Qwen3-30B-A3B", keep: &["qwen3-30b-a3b"] },
     SupportedFamily { arch: "qwen2", label: "Qwen2.5, DeepSeek-R1-Distill-Qwen", search: "Qwen2.5-", keep: &["qwen2.5-#", "r1-distill-qwen"] },
     SupportedFamily { arch: "llama", label: "Llama 3.x", search: "Llama-3", keep: &["llama-3.#-#", "llama-3-#", "r1-distill-llama"] },
@@ -987,7 +1023,7 @@ pub fn pull_model_with_progress(
     allow_insecure_http: bool,
     progress: Option<&PullProgress>,
 ) -> io::Result<PathBuf> {
-    pull_model_inner(spec, dest_dir, skip_verify, allow_insecure_http, progress)
+    pull_all_parts(spec, dest_dir, skip_verify, allow_insecure_http, progress)
         .map_err(|e| io::Error::new(e.kind(), explain_network_error(&e.to_string())))
 }
 
@@ -1019,6 +1055,39 @@ pub fn explain_network_error(msg: &str) -> String {
         Some(h) => format!("{h}\n  (details: {msg})"),
         None => msg.to_string(),
     }
+}
+
+/// Downloads a model; for one in several files, `spec` may be the address of any of them. Returns the (first) file.
+fn pull_all_parts(spec: &str, dest_dir: &Path, skip_verify: bool, allow_insecure_http: bool, progress: Option<&PullProgress>) -> io::Result<PathBuf> {
+    let address = spec.split(['?', '#']).next().unwrap_or(spec);
+    let (folder, name) = address.rsplit_once('/').unwrap_or(("", address));
+    let names = part_paths(Path::new(name));
+    if folder.is_empty() || names.len() == 1 {
+        return pull_model_inner(spec, dest_dir, skip_verify, allow_insecure_http, progress);
+    }
+    if let (Some(p), Some(size)) = (progress, hf_file_size(folder, &names[0])) {
+        p.whole.store(size, Ordering::Relaxed);
+        p.set_total(0);
+    }
+    let mut first = None;
+    for (i, part) in names.iter().enumerate() {
+        eprintln!("[BeeBit pull] File {} of {}", i + 1, names.len());
+        let url = format!("{folder}/{}{}", part.display(), &spec[address.len()..]);
+        let saved = pull_model_inner(&url, dest_dir, skip_verify, allow_insecure_http, progress)?;
+        if let Some(p) = progress {
+            p.before.store(p.downloaded_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        first.get_or_insert(saved);
+    }
+    first.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no files to download"))
+}
+
+/// Bytes of the model whose first file is `name` in `folder` of a HuggingFace repo (`https://huggingface.co/<owner>/<repo>/resolve/main/...`).
+fn hf_file_size(folder: &str, name: &Path) -> Option<u64> {
+    let (repo, dir) = folder.strip_prefix("https://huggingface.co/")?.split_once("/resolve/main")?;
+    let path = format!("{dir}/{}", name.display());
+    let (_, files) = list_hf_repo_ggufs(repo).ok()?;
+    files.iter().find(|f| f.path == path.trim_start_matches('/')).map(|f| f.size_bytes)
 }
 
 fn pull_model_inner(
@@ -1057,7 +1126,7 @@ fn pull_model_inner(
     };
 
     if let (Some(p), Some(es)) = (progress, expected_size) {
-        p.total_bytes.store(es, Ordering::Relaxed);
+        p.set_total(es);
     }
 
     fs::create_dir_all(dest_dir)?;
@@ -1072,8 +1141,8 @@ fn pull_model_inner(
                 eprintln!("[BeeBit pull] Already present: {}", dest_path.display());
                 if let Some(p) = progress {
                     let sz = fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
-                    p.total_bytes.store(sz, Ordering::Relaxed);
-                    p.downloaded_bytes.store(sz, Ordering::Relaxed);
+                    p.set_total(sz);
+                    p.set_done(sz);
                     p.set_phase("ready");
                 }
                 return Ok(dest_path);
@@ -1088,8 +1157,8 @@ fn pull_model_inner(
                     eprintln!("[BeeBit pull] Already up to date (SHA-256 verified): {}", dest_path.display());
                     if let Some(p) = progress {
                         let sz = fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
-                        p.total_bytes.store(sz, Ordering::Relaxed);
-                        p.downloaded_bytes.store(sz, Ordering::Relaxed);
+                        p.set_total(sz);
+                        p.set_done(sz);
                         p.set_phase("ready");
                     }
                     return Ok(dest_path);
@@ -1099,7 +1168,7 @@ fn pull_model_inner(
         }
     }
 
-    let part_path = dest_dir.join(format!("{filename}.part"));
+    let part_path = dest_dir.join(part_name(&filename, &url, expected_sha.is_some()));
     if let Some(p) = progress {
         p.set_phase("downloading");
     }
@@ -1131,14 +1200,23 @@ fn pull_model_inner(
     fs::rename(&part_path, &dest_path)?;
     if let Some(p) = progress {
         let sz = fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
-        if p.total_bytes.load(Ordering::Relaxed) == 0 {
-            p.total_bytes.store(sz, Ordering::Relaxed);
-        }
-        p.downloaded_bytes.store(sz, Ordering::Relaxed);
+        p.set_total(sz);
+        p.set_done(sz);
         p.set_phase("ready");
     }
     eprintln!("[BeeBit pull] Saved to {}", dest_path.display());
     Ok(dest_path)
+}
+
+/// Name of an unfinished download. Without a checksum it carries a mark of its address: two repositories may
+/// have files of the same name, and one must not go on where the other stopped.
+fn part_name(filename: &str, url: &str, checked: bool) -> String {
+    if checked {
+        return format!("{filename}.part");
+    }
+    let place = url.split(['?', '#']).next().unwrap_or(url);
+    let mark = place.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+    format!("{filename}.{mark:08x}.part")
 }
 
 /// Downloads `url` into `part_path`, resuming from existing bytes on disk when the server
@@ -1176,7 +1254,7 @@ fn curl_download(
 ) -> io::Result<()> {
     use std::process::{Command, Stdio};
     if let (Some(p), Some(tot)) = (progress, expected_total) {
-        p.total_bytes.store(tot, Ordering::Relaxed);
+        p.set_total(tot);
     }
     let mut cmd = Command::new("curl");
     cmd.args(["-fSL", "-C", "-", "-o"]).arg(part_path);
@@ -1195,7 +1273,7 @@ fn curl_download(
         loop {
             if let Ok(meta) = fs::metadata(part_path) {
                 if let Some(p) = progress {
-                    p.downloaded_bytes.store(meta.len(), Ordering::Relaxed);
+                    p.set_done(meta.len());
                 }
             }
             if let Some(status) = child.try_wait()? {
@@ -1207,7 +1285,7 @@ fn curl_download(
                 }
                 if let Ok(meta) = fs::metadata(part_path) {
                     if let Some(p) = progress {
-                        p.downloaded_bytes.store(meta.len(), Ordering::Relaxed);
+                        p.set_done(meta.len());
                     }
                 }
                 return Ok(());
@@ -1706,9 +1784,9 @@ fn winhttp_download(
         let total_bytes = expected_total.or_else(|| content_len.map(|c| c + start_offset));
         if let Some(p) = progress {
             if let Some(tot) = total_bytes {
-                p.total_bytes.store(tot, Ordering::Relaxed);
+                p.set_total(tot);
             }
-            p.downloaded_bytes.store(start_offset, Ordering::Relaxed);
+            p.set_done(start_offset);
         }
 
         let mut file = if resuming {
@@ -1751,7 +1829,7 @@ fn winhttp_download(
             file.write_all(&buf[..got as usize])?;
             downloaded += got as u64;
             if let Some(p) = progress {
-                p.downloaded_bytes.store(downloaded, Ordering::Relaxed);
+                p.set_done(downloaded);
             }
 
             if last_print.elapsed().as_millis() >= 250 {
@@ -1956,4 +2034,73 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
         h.update(&buf[..n]);
     }
     Ok(h.finalize_hex())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// A model in three files: any address downloads all, the size is that of all, and the list shows it once.
+    #[test]
+    fn a_model_in_several_files_is_downloaded_whole() {
+        let body = |i: usize| [b"GGUF".to_vec(), vec![i as u8; 1000 * i]].concat();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}/repo", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut c in server.incoming().flatten() {
+                let mut req = Vec::new();
+                let mut b = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") && c.read(&mut b).unwrap_or(0) == 1 {
+                    req.push(b[0]);
+                }
+                let req = String::from_utf8_lossy(&req).into_owned();
+                let part = (1..=3).find(|i| req.starts_with(&format!("GET /repo/m-{i:05}-of-00003.gguf")));
+                let (status, data) = part.map_or(("404 Not Found", Vec::new()), |i| ("200 OK", body(i)));
+                let _ = write!(c, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len());
+                let _ = c.write_all(&data);
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("beebit_parts_{}", std::process::id()));
+        let progress = PullProgress::new(0);
+        let saved = pull_model_with_progress(&format!("{at}/m-00002-of-00003.gguf"), &dir, false, true, Some(&progress)).unwrap();
+        assert_eq!(saved, dir.join("m-00001-of-00003.gguf"));
+        for (i, p) in part_paths(&saved).iter().enumerate() {
+            assert_eq!(fs::read(p).unwrap(), body(i + 1));
+        }
+        assert_eq!(progress.downloaded_bytes.load(Ordering::Relaxed), 6012);
+        assert_eq!(progress.total_bytes.load(Ordering::Relaxed), 6012);
+        let listed = || -> Vec<(u64, PathBuf)> {
+            discover_local_models(Some(&dir)).into_iter().filter(|m| m.2.starts_with(&dir)).map(|m| (m.1, m.2)).collect()
+        };
+        assert_eq!(listed(), [(6012, saved.clone())]);
+        // Not to be offered while a part is missing.
+        fs::remove_file(dir.join("m-00003-of-00003.gguf")).unwrap();
+        assert!(listed().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unfinished_downloads_of_two_repositories_do_not_mix() {
+        let a = part_name("model-Q4.gguf", "https://h.co/a/r/resolve/main/model-Q4.gguf", false);
+        assert_eq!(a, part_name("model-Q4.gguf", "https://h.co/a/r/resolve/main/model-Q4.gguf?download=true", false));
+        assert_ne!(a, part_name("model-Q4.gguf", "https://h.co/b/r/resolve/main/model-Q4.gguf", false));
+        assert!(a.starts_with("model-Q4.gguf.") && a.ends_with(".part"));
+        assert_eq!(part_name("m.gguf", "https://h.co/m.gguf", true), "m.gguf.part");
+    }
+
+    #[test]
+    fn a_repo_lists_a_model_in_several_files_once() {
+        let file = |path: &str, size: u32| format!("{{\"type\":\"file\",\"path\":\"{path}\",\"size\":{size}}}");
+        let json = format!(
+            "[{},{},{},{}]",
+            file("Q4/m-Q4_K_M-00001-of-00002.gguf", 100),
+            file("Q4/m-Q4_K_M-00002-of-00002.gguf", 30),
+            file("Q8/m-Q8_0-00001-of-00002.gguf", 200),
+            file("Q8/m-Q8_0-00002-of-00002.gguf", 40)
+        );
+        let got: Vec<_> = parse_hf_tree_json("o/r", &json).into_iter().map(|f| (f.path, f.size_bytes)).collect();
+        assert_eq!(got, [("Q4/m-Q4_K_M-00001-of-00002.gguf".to_string(), 130), ("Q8/m-Q8_0-00001-of-00002.gguf".to_string(), 240)]);
+        assert_eq!(quant_of_filename("m-UD-Q4_K_M-00001-of-00002.gguf"), Some(("Q4_K_M".into(), true)));
+    }
 }

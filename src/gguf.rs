@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +151,8 @@ pub enum MetadataValue {
     ArrayI32(Vec<i32>),
     ArrayU32(Vec<u32>),
     ArrayBool(Vec<bool>),
+    /// Also signed 64-bit arrays, with the same bits.
+    ArrayU64(Vec<u64>),
     ArrayOther(usize),
 }
 
@@ -199,6 +201,8 @@ impl MetadataValue {
         match self {
             Self::ArrayI32(a) => a.get(i).and_then(|&v| usize::try_from(v).ok()),
             Self::ArrayU32(a) => a.get(i).map(|&v| v as usize),
+            Self::ArrayU64(a) => a.get(i).and_then(|&v| usize::try_from(v).ok()),
+            Self::ArrayBool(a) => a.get(i).map(|&v| v as usize),
             _ => self.as_usize(),
         }
     }
@@ -216,7 +220,8 @@ pub struct TensorInfo {
     pub name: String,
     pub dims: Vec<u64>,
     pub ggml_type: GgmlType,
-    /// Relative offset from `GgufFile::data_offset`
+    /// Relative offset from `GgufFile::data_offset`. In a model stored in several files the later ones follow the first
+    /// (see [`ModelFile`]).
     pub rel_offset: u64,
     pub byte_len: usize,
 }
@@ -251,13 +256,115 @@ pub struct GgufFile {
     pub tensors: HashMap<String, TensorInfo>,
 }
 
-impl GgufFile {
+/// `(name before the number, part from 1, parts)` of a file of a model in several files: `model-00002-of-00003.gguf`.
+pub(crate) fn part_of_name(path: &Path) -> Option<(&str, usize, usize)> {
+    let name = path.file_name()?.to_str()?.strip_suffix(".gguf")?;
+    let (rest, count) = name.rsplit_once("-of-")?;
+    let (base, part) = rest.rsplit_once('-')?;
+    let num = |s: &str| s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse::<usize>().ok()).flatten().filter(|_| s.len() == 5);
+    let (part, count) = (num(part)?, num(count)?);
+    (part >= 1 && part <= count).then_some((base, part, count))
+}
+
+/// The files of the model that `path` is a part of, in order (just `path` for a model in one file).
+pub fn part_paths(path: &Path) -> Vec<PathBuf> {
+    match part_of_name(path) {
+        Some((base, _, count)) => (1..=count).map(|i| path.with_file_name(format!("{base}-{i:05}-of-{count:05}.gguf"))).collect(),
+        None => vec![path.to_path_buf()],
+    }
+}
+
+/// Bytes of all files of the model at `path`.
+pub fn model_file_bytes(path: &Path) -> u64 {
+    part_paths(path).iter().filter_map(|p| p.metadata().ok()).map(|m| m.len()).sum()
+}
+
+/// The open files of a model, read as one file in which every part begins where the part before it ends.
+#[derive(Debug)]
+pub struct ModelFile {
+    /// Start and handle of every part.
+    parts: Vec<(u64, File)>,
+}
+
+impl ModelFile {
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+        let paths = part_paths(path.as_ref());
+        let first = File::open(paths.first().map_or(path.as_ref(), PathBuf::as_path))?;
+        let mut end = first.metadata()?.len();
+        let mut parts = vec![(0, first)];
+        for p in &paths[1..] {
+            // `GgufFile::open` has named a part that is missing. A file that only has such a name needs no others.
+            let Ok(f) = File::open(p) else { break };
+            let len = f.metadata()?.len();
+            parts.push((end, f));
+            end += len;
+        }
+        Ok(Self { parts })
+    }
+
+    /// Reads `buf.len()` bytes at `offset`; no tensor lies in two parts.
+    pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        let (start, file) = &self.parts[self.parts.partition_point(|p| p.0 <= offset) - 1];
+        crate::moe::read_exact_at(file, buf, offset - start)
+    }
+
+    /// The first (or only) file.
+    pub fn first_mut(&mut self) -> &mut File {
+        &mut self.parts[0].1
+    }
+}
+
+impl GgufFile {
+    /// Opens a model; for one in several files, `path` may be any of them.
+    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+        let path = path.as_ref();
+        let asked = Self::open_one(path)?;
+        let count = asked.metadata.get("split.count").and_then(|v| v.as_usize()).unwrap_or(1);
+        if count <= 1 {
+            return Ok(asked);
+        }
+        let bad = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
+        let paths = part_paths(path);
+        if paths.len() != count {
+            return Err(bad(format!("this model is stored in {count} files; keep their names (…-00001-of-{count:05}.gguf)")));
+        }
+        let mut all: Option<Self> = None;
+        let mut end = 0u64;
+        for (i, p) in paths.iter().enumerate() {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            let len = p.metadata().map_err(|_| {
+                io::Error::new(io::ErrorKind::NotFound, format!("this model is stored in {count} files and {name} is not next to the others"))
+            })?.len();
+            let one = Self::open_one(p).map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))?;
+            if one.metadata.get("split.no").and_then(|v| v.as_usize()) != Some(i) {
+                return Err(bad(format!("{name} is not part {} of the model", i + 1)));
+            }
+            match all {
+                None => all = Some(one),
+                Some(ref mut a) => {
+                    for (name, mut t) in one.tensors {
+                        t.rel_offset += end + one.data_offset - a.data_offset;
+                        if a.tensors.insert(name.clone(), t).is_some() {
+                            return Err(bad(format!("tensor '{name}' is in two files")));
+                        }
+                    }
+                }
+            }
+            end += len;
+        }
+        let all = all.expect("at least two parts");
+        match all.metadata.get("split.tensors.count").and_then(|v| v.as_usize()) {
+            Some(n) if n != all.tensors.len() => Err(bad(format!("the files hold {} of the model's {n} tensors", all.tensors.len()))),
+            _ => Ok(all),
+        }
+    }
+
+    fn open_one(path: &Path) -> io::Result<Self> {
         const MAX_TENSORS: u64 = 262_144;
         const MAX_KV: u64 = 262_144;
         const MAX_DIMS: u32 = 8;
 
-        let path_buf = path.as_ref().to_path_buf();
+        let path_buf = path.to_path_buf();
         let file = File::open(&path_buf)?;
         let file_len = file.metadata()?.len();
         let mut r = BufReader::with_capacity(256 * 1024, file);
@@ -392,7 +499,7 @@ impl GgufFile {
     }
 
     /// Reads raw bytes of a specific tensor from disk.
-    pub fn read_tensor_bytes(&self, reader: &mut File, name: &str) -> io::Result<Vec<u8>> {
+    pub fn read_tensor_bytes(&self, reader: &ModelFile, name: &str) -> io::Result<Vec<u8>> {
         let info = self.tensors.get(name).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("Missing tensor: {name}"))
         })?;
@@ -401,13 +508,12 @@ impl GgufFile {
             .checked_add(info.rel_offset)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Tensor offset overflow"))?;
         let mut buf = vec![0u8; info.byte_len];
-        reader.seek(SeekFrom::Start(off))?;
-        reader.read_exact(&mut buf)?;
+        reader.read_at(&mut buf, off)?;
         Ok(buf)
     }
 
     /// Reads a 1D or small tensor directly into `Vec<f32>`.
-    pub fn read_tensor_f32(&self, reader: &mut File, name: &str) -> io::Result<Vec<f32>> {
+    pub fn read_tensor_f32(&self, reader: &ModelFile, name: &str) -> io::Result<Vec<f32>> {
         let info = self.tensors.get(name).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("Missing tensor: {name}"))
         })?;
@@ -1052,6 +1158,13 @@ fn read_metadata_value<R: Read>(r: &mut R, vtype: u32, depth: usize) -> io::Resu
                     }
                     Ok(MetadataValue::ArrayBool(v))
                 }
+                10 | 11 => {
+                    let mut v = Vec::with_capacity(len.min(65_536));
+                    for _ in 0..len {
+                        v.push(read_u64(r)?);
+                    }
+                    Ok(MetadataValue::ArrayU64(v))
+                }
                 other => {
                     for _ in 0..len {
                         let _ = read_metadata_value(r, other, depth + 1)?;
@@ -1267,6 +1380,14 @@ fn write_metadata_value(out: &mut Vec<u8>, key: &str, v: &MetadataValue) -> io::
             out.extend_from_slice(&(a.len() as u64).to_le_bytes());
             out.extend(a.iter().map(|&x| x as u8));
         }
+        MetadataValue::ArrayU64(a) => {
+            tag(out, 9);
+            out.extend_from_slice(&10u32.to_le_bytes());
+            out.extend_from_slice(&(a.len() as u64).to_le_bytes());
+            for x in a {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
         MetadataValue::ArrayOther(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1275,4 +1396,51 @@ fn write_metadata_value(out: &mut Vec<u8>, key: &str, v: &MetadataValue) -> io::
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    /// A model in three files must read like the same model in one, from whichever file it is opened.
+    #[test]
+    fn parts_read_like_one_file() {
+        let dir = std::env::temp_dir().join(format!("beebit_split_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = |i: usize| dir.join(format!("m-{i:05}-of-00003.gguf"));
+        let vals = |i: usize| (0..40 + 8 * i).map(|j| (i * 100 + j) as f32).collect::<Vec<_>>();
+        for p in 0..3 {
+            let mut w = GgufWriter::new();
+            if p == 0 {
+                w.add_kv("general.architecture", MetadataValue::String("x".into()));
+                w.add_kv("x.big", MetadataValue::ArrayU64(vec![23703573157769, 7]));
+            }
+            w.add_kv("split.no", MetadataValue::U16(p as u16));
+            w.add_kv("split.count", MetadataValue::U16(3));
+            w.add_kv("split.tensors.count", MetadataValue::I32(6));
+            for i in [2 * p, 2 * p + 1] {
+                w.add_tensor_f32(&format!("t{i}"), &[vals(i).len() as u64], &vals(i)).unwrap();
+            }
+            w.write_to(part(p + 1)).unwrap();
+        }
+        for from in 1..=3 {
+            let g = GgufFile::open(part(from)).unwrap();
+            assert_eq!(g.path, part(1));
+            assert!(matches!(g.metadata.get("x.big"), Some(MetadataValue::ArrayU64(v)) if v[0] == 23703573157769));
+            let f = ModelFile::open(&g.path).unwrap();
+            for i in 0..6 {
+                assert_eq!(g.read_tensor_f32(&f, &format!("t{i}")).unwrap(), vals(i), "tensor {i} from file {from}");
+            }
+        }
+        assert_eq!(model_file_bytes(&part(2)), (1..=3).map(|i| part(i).metadata().unwrap().len()).sum::<u64>());
+        // Two parts swapped, then one missing.
+        std::fs::rename(part(2), dir.join("t")).unwrap();
+        std::fs::rename(part(3), part(2)).unwrap();
+        std::fs::rename(dir.join("t"), part(3)).unwrap();
+        assert!(GgufFile::open(part(1)).unwrap_err().to_string().contains("not part 2"));
+        std::fs::remove_file(part(3)).unwrap();
+        std::fs::remove_file(part(2)).unwrap();
+        assert!(GgufFile::open(part(1)).unwrap_err().to_string().contains("m-00002-of-00003.gguf is not next to"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

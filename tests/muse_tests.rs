@@ -223,11 +223,9 @@ fn distance(a: &[f64], b: &[f64]) -> f64 {
     (d / b.iter().map(|b| b * b).sum::<f64>()).sqrt()
 }
 
-#[test]
-fn muse_synthetic_matches_reference() {
-    let t = weights();
+fn metadata() -> Vec<(&'static str, Kv)> {
     let k = |s: &str| -> &'static str { Box::leak(format!("muse-glimmer.{s}").into_boxed_str()) };
-    let mut kvs = vec![
+    vec![
         ("general.architecture", Kv::S("muse-glimmer")),
         (k("block_count"), Kv::U(LAYERS as u32)),
         (k("context_length"), Kv::U(4096)),
@@ -241,7 +239,12 @@ fn muse_synthetic_matches_reference() {
         (k("rope.freq_base"), Kv::F(THETA as f32)),
         (k("final_logit_softcapping"), Kv::F(SOFTCAP as f32)),
         (k("logit_scale"), Kv::F(LOGIT_SCALE as f32)),
-    ];
+    ]
+}
+
+#[test]
+fn muse_synthetic_matches_reference() {
+    let (t, mut kvs) = (weights(), metadata());
     let tokens: Vec<u32> = (0..20u32).map(|i| (i * 37 + 5) % VOCAB as u32).collect();
     let (want, wrong) = (reference(&t, &tokens, false, false), reference(&t, &tokens, false, true));
     // What 8-bit inputs alone change: random weights carry it further than trained ones.
@@ -250,7 +253,7 @@ fn muse_synthetic_matches_reference() {
     // With the layer pattern in the file, and without it.
     for with_pattern in [false, true] {
         if with_pattern {
-            kvs.push((k("attention.sliding_window_pattern"), Kv::Bools((0..LAYERS).map(|l| l % 4 != 3).collect())));
+            kvs.push(("muse-glimmer.attention.sliding_window_pattern", Kv::Bools((0..LAYERS).map(|l| l % 4 != 3).collect())));
         }
         let path = write_gguf("muse", &kvs, &t);
         let eng = Engine::load(&GgufFile::open(&path).unwrap(), &pool, EngineMode::Exact, 64, None).expect("load synthetic muse");
@@ -283,6 +286,159 @@ fn muse_synthetic_matches_reference() {
         }
         let _ = std::fs::remove_file(&path);
     }
+}
+
+#[test]
+fn muse_on_the_card_matches_the_processor() {
+    // What 8-bit inputs alone change, see above.
+    let (t, few): (_, Vec<u32>) = (weights(), (0..20u32).map(|i| (i * 37 + 5) % VOCAB as u32).collect());
+    let exact = reference(&t, &few, false, false);
+    let noise = reference(&t, &few, true, false).iter().zip(&exact).map(|(a, b)| distance(a, b)).fold(0.0, f64::max);
+    card_matches_the_processor("muse_card", &metadata(), &t, LAYERS, 1.5 * noise);
+}
+
+/// Gemma 3 has the windows and the norms of Muse, but GELU, words times a factor that are the head too, and another RoPE
+/// base in the layers with a window; the sixth layer has none.
+#[test]
+fn gemma3_on_the_card_matches_the_processor() {
+    let mut t = weights();
+    t.retain(|(n, ..)| n != "output.weight" && !n.contains("attn_gate"));
+    let more: Vec<_> = t.iter().filter(|(n, ..)| n.starts_with("blk.0.") || n.starts_with("blk.1.")).cloned().collect();
+    t.extend(more.into_iter().map(|(n, d, v)| (n.replace("blk.0.", "blk.5.").replace("blk.1.", "blk.6."), d, v)));
+    let mut kvs: Vec<(&'static str, Kv)> = metadata()
+        .into_iter()
+        .filter(|(k, _)| !k.contains("logit"))
+        .map(|(k, v)| (&*Box::leak(k.replace("muse-glimmer", "gemma3").into_boxed_str()), v))
+        .collect();
+    kvs[0].1 = Kv::S("gemma3");
+    kvs[1].1 = Kv::U(7);
+    card_matches_the_processor("gemma3_card", &kvs, &t, 7, 0.01);
+}
+
+/// Metadata of a small model of another family with the sizes of the Muse one.
+fn sizes(arch: &'static str, more: Vec<(&str, Kv)>) -> Vec<(&'static str, Kv)> {
+    let named = |k: &str| -> &'static str { Box::leak(k.to_string().into_boxed_str()) };
+    let mut kvs: Vec<(&'static str, Kv)> = metadata()
+        .into_iter()
+        .filter(|(k, _)| !k.contains("logit") && !k.contains("sliding"))
+        .map(|(k, v)| (named(&k.replace("muse-glimmer", arch)), v))
+        .collect();
+    kvs[0].1 = Kv::S(arch);
+    kvs.extend(more.into_iter().map(|(k, v)| (named(&format!("{arch}.{k}")), v)));
+    kvs
+}
+
+/// Layers with two norms, as most families have them.
+fn plain_weights() -> Vec<(String, Vec<usize>, Vec<f32>)> {
+    let mut t = weights();
+    t.retain(|(n, ..)| !["attn_gate", "post_", "attn_q_norm", "attn_k_norm"].iter().any(|p| n.contains(p)));
+    t
+}
+
+/// How far apart the card and the processor are with these weights: the measure for the two families below.
+#[test]
+fn llama_on_the_card_matches_the_processor() {
+    card_matches_the_processor("llama_card", &sizes("llama", vec![]), &plain_weights(), LAYERS, 0.04);
+}
+
+/// Ministral 3: RoPE stretched by YaRN, and queries that grow with the place from token 32 on.
+#[test]
+fn ministral_on_the_card_matches_the_processor() {
+    let kvs = sizes("mistral3", vec![
+        ("rope.scaling.type", Kv::S("yarn")),
+        ("rope.scaling.factor", Kv::F(16.0)),
+        ("rope.scaling.original_context_length", Kv::U(32)),
+        ("attention.temperature_scale", Kv::F(0.5)),
+    ]);
+    card_matches_the_processor("ministral_card", &kvs, &plain_weights(), LAYERS, 0.04);
+}
+
+/// Phi: queries, keys and values in one matrix, gate and up in another, a window in every layer, LongRoPE that turns three
+/// quarters of a head.
+#[test]
+fn phi_on_the_card_matches_the_processor() {
+    let mut t = plain_weights();
+    let mut take = |name: String| t.remove(t.iter().position(|(n, ..)| *n == name).unwrap()).2;
+    let mut fused = Vec::new();
+    for l in 0..LAYERS {
+        let qkv: Vec<f32> = ["attn_q", "attn_k", "attn_v"].iter().flat_map(|n| take(format!("blk.{l}.{n}.weight"))).collect();
+        let up: Vec<f32> = ["ffn_gate", "ffn_up"].iter().flat_map(|n| take(format!("blk.{l}.{n}.weight"))).collect();
+        fused.push((format!("blk.{l}.attn_qkv.weight"), vec![D, (HEADS + 2 * KV_HEADS) * HD], qkv));
+        fused.push((format!("blk.{l}.ffn_up.weight"), vec![D, 2 * FFN], up));
+    }
+    t.extend(fused);
+    for (name, by) in [("rope_factors_short.weight", 0.02), ("rope_factors_long.weight", 0.5)] {
+        t.push((name.to_string(), vec![24], (0..24).map(|i| 1.0 + by * i as f32).collect()));
+    }
+    let kvs = sizes("phi3", vec![
+        ("rope.dimension_count", Kv::U(48)),
+        ("rope.scaling.original_context_length", Kv::U(128)),
+        ("rope.scaling.attn_factor", Kv::F(1.2)),
+        ("attention.sliding_window", Kv::U(60)),
+    ]);
+    card_matches_the_processor("phi_card", &kvs, &t, LAYERS, 0.04);
+}
+
+/// On every card of this computer, whole and with the last layers on the processor: the scores of the processor alone, one
+/// token at a time and in batches of several sizes, also far behind the window.
+fn card_matches_the_processor(name: &str, meta: &[(&str, Kv)], t: &[(String, Vec<usize>, Vec<f32>)], layers: usize, most: f64) {
+    use beebit::gpu::{list_gpu_devices, GpuLayersMode};
+    // The test of two cards sets a variable that others must not see.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let path = write_gguf(name, meta, t);
+    let gguf = GgufFile::open(&path).unwrap();
+    let pool = SubCorePool::new(4);
+    let tokens: Vec<u32> = (0..150u32).map(|i| (i * 37 + i * i % 11) % VOCAB as u32).collect();
+    let load = |mode, dev| Engine::load_with_gpu(&gguf, &pool, EngineMode::Exact, 256, None, mode, dev).unwrap();
+    let scores = |eng: &Engine| {
+        let mut sc = eng.new_scratch(&pool);
+        let mut out: Vec<Vec<f64>> = Vec::new();
+        // Read `n` tokens at once, then five one by one.
+        for n in [0usize, 1, 4, 23, 145] {
+            let mut kv = eng.new_kv_cache();
+            eng.prefill_hidden_only(&tokens[..n], 0, &mut kv, &mut sc, &pool, EngineMode::Exact);
+            for i in n..n + 5 {
+                let mut lg = Vec::new();
+                eng.forward_token_logits(tokens[i], i, &mut kv, &mut sc, &pool, EngineMode::Exact, &mut lg);
+                out.push(lg.iter().map(|&z| z as f64).collect());
+            }
+        }
+        out
+    };
+    let want = scores(&load(GpuLayersMode::CpuOnly, None));
+    for dev in list_gpu_devices() {
+        let check = |what: &str, eng: &Engine, on_card: usize| {
+            assert_eq!(eng.gpu_layers, on_card, "{}, {what}", dev.name);
+            let got = scores(eng);
+            let worst = got.iter().zip(&want).map(|(g, w)| distance(g, w)).fold(0.0, f64::max);
+            println!("{name}, {}, {what}: largest distance to the processor {worst:.4}, allowed {most:.4}", dev.name);
+            assert!(worst < most, "{name}, {}, {what}: distance {worst}, allowed {most}", dev.name);
+            got
+        };
+        let whole = load(GpuLayersMode::All, Some(dev.index));
+        let one = check("all on the card", &whole, layers);
+        assert!(whole.is_full_gpu(), "{}", dev.name);
+        check("three layers on the card", &load(GpuLayersMode::Exact(3), Some(dev.index)), 3);
+        // The same card twice stands for two cards: every layer keeps its kind, so the same bits.
+        std::env::set_var("BEEBIT_GPU_CARDS", format!("{0},{0}", dev.index));
+        let two = check("two cards", &load(GpuLayersMode::All, None), layers);
+        std::env::remove_var("BEEBIT_GPU_CARDS");
+        assert!(one == two, "{}: two cards give other scores than one", dev.name);
+
+        // The greedy words, one by one and as guesses checked together.
+        let (mut kv, mut sc) = (whole.new_kv_cache(), whole.new_scratch(&pool));
+        let mut words = vec![whole.prefill_tokens_greedy(&tokens[..40], 0, &mut kv, &mut sc, &pool, EngineMode::Exact, LmHeadStrategy::FullDense).0];
+        for i in 0..7 {
+            words.push(whole.forward_token_greedy(words[i], 40 + i, &mut kv, &mut sc, &pool, EngineMode::Exact, LmHeadStrategy::FullDense).0);
+        }
+        let (mut kv, mut sc) = (whole.new_kv_cache(), whole.new_scratch(&pool));
+        whole.prefill_hidden_only(&tokens[..40], 0, &mut kv, &mut sc, &pool, EngineMode::Exact);
+        let together = whole.speculative_verify_greedy(words[0], &words[1..7], 40, &mut kv, &mut sc, &pool, LmHeadStrategy::FullDense);
+        assert_eq!(together, words[1..], "{}: guesses checked together", dev.name);
+    }
+    drop(gguf);
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

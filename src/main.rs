@@ -22,6 +22,7 @@ use beebit::pull::{
 };
 use beebit::engine::{Engine, EngineMode, AUTO_CONTEXT};
 use beebit::radix_kv::RadixKvCache;
+use beebit::remembered::Remembered;
 use beebit::sampler::{Sampler, SamplingParams};
 use beebit::server::{
     run_server_with_listener, DynamicModelConfig, ServerSecurity, ServerState,
@@ -87,6 +88,7 @@ fn cmd_double_click() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default_hook(info);
+        tell_window("BeeBit stopped because of an error inside it.");
         wait_for_enter();
     }));
 
@@ -162,8 +164,12 @@ fn open_folder(dir: &Path) {
 
 /// Opens a model file, explaining the usual problems in plain words.
 fn open_gguf_or_die(path: &str) -> GgufFile {
+    open_gguf(path).unwrap_or_else(|why| die(&format!("cannot open model {path}: {why}")))
+}
+
+fn open_gguf(path: &str) -> Result<GgufFile, String> {
     match GgufFile::open(path) {
-        Ok(g) => g,
+        Ok(g) => Ok(g),
         Err(e) => {
             let msg = e.to_string();
             let why = if msg.contains("magic") {
@@ -177,7 +183,7 @@ fn open_gguf_or_die(path: &str) -> GgufFile {
             } else {
                 "the model file could not be read"
             };
-            die(&format!("cannot open model {path}: {why}\n  (details: {msg})"))
+            Err(format!("{why}\n  (details: {msg})"))
         }
     }
 }
@@ -310,19 +316,9 @@ fn cmd_pull(args: &[String]) {
     println!("Ready: {}", saved.display());
 }
 
+/// Beside the models, never in the folder BeeBit happens to be started from.
 fn default_kv_cache_dir() -> PathBuf {
-    if let Ok(env_dir) = env::var("BEEBIT_MODELS_DIR") {
-        if !env_dir.trim().is_empty() {
-            return PathBuf::from(env_dir).join(".beekv");
-        }
-    }
-    #[cfg(windows)]
-    {
-        if std::path::Path::new(r"D:\models").exists() {
-            return PathBuf::from(r"D:\models\.beekv");
-        }
-    }
-    PathBuf::from("models/.beekv")
+    default_models_dir().join(".beekv")
 }
 
 fn cmd_gpu() {
@@ -392,12 +388,20 @@ fn format_backend_label(engine: &Engine) -> String {
 
 struct CliOpts {
     model_path: String,
+    /// Tried in turn when `model_path` does not open: the other local models, smallest first, if none was named.
+    other_models: Vec<String>,
+    /// The model was named on the command line.
+    model_named: bool,
+    /// Context and layers on the card as the flags say, for models that nobody chose in the window.
+    by_flags: (usize, GpuLayersMode),
     models_dir: Option<PathBuf>,
     draft_path: Option<String>,
     draft_k: usize,
     prompt: String,
     prompt_file: Option<String>,
     n_predict: usize,
+    /// `-n` was given.
+    n_given: bool,
     /// `bench --pauses`: real text, cold and warm, instead of the speed table.
     pauses: bool,
     n_prompt_bench: usize,
@@ -455,12 +459,16 @@ impl CliOpts {
 
         let mut opts = Self {
             model_path: String::new(),
+            other_models: Vec::new(),
+            model_named: false,
+            by_flags: (AUTO_CONTEXT, GpuLayersMode::Auto),
             models_dir: None,
             draft_path: None,
             draft_k: 4,
             prompt: "The capital of France is".to_string(),
             prompt_file: None,
             n_predict: 128,
+            n_given: false,
             pauses: false,
             n_prompt_bench: 64,
             reps: 3,
@@ -601,6 +609,7 @@ impl CliOpts {
                 }
                 "-n" | "--n-predict" => {
                     opts.n_predict = parse_arg(args, &mut i, "-n");
+                    opts.n_given = true;
                 }
                 "-r" | "--reps" => {
                     opts.reps = parse_arg(args, &mut i, "-r");
@@ -693,23 +702,18 @@ impl CliOpts {
         }
 
         opts.cool_ms = cool_ms_explicit.unwrap_or_else(|| opts.thermal.default_cool_ms());
+        opts.model_named = !opts.model_path.is_empty();
+        opts.by_flags = (opts.ctx_len, opts.gpu_mode);
 
         if opts.model_path.is_empty() && !require_model {
             let mut found = discover_local_models(opts.models_dir.as_deref());
             // Pick the smallest local GGUF first for instant startup (e.g. Qwen3-0.6B in ~3s
             // instead of waiting 20s on a large alphabetically-first model).
             found.sort_by_key(|&(_, size, _)| size);
-            if let Some((_, size, first_path)) = found.into_iter().next() {
-                let fname = first_path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| first_path.display().to_string());
-                eprintln!(
-                    "[BeeBit] Model: {} ({:.0} MiB)",
-                    fname,
-                    size as f64 / (1024.0 * 1024.0)
-                );
-                opts.model_path = first_path.to_string_lossy().into_owned();
+            let mut paths = found.into_iter().map(|(_, _, p)| p.to_string_lossy().into_owned());
+            if let Some(first) = paths.next() {
+                opts.model_path = first;
+                opts.other_models = paths.collect();
             }
         }
         if opts.model_path.is_empty()
@@ -1707,24 +1711,84 @@ fn cmd_gui(args: &[String]) {
     }
 }
 
-fn build_server_state(opts: CliOpts) -> (ServerState, String, u16) {
+/// Name of a model file, for messages.
+fn file_label(path: &str) -> String {
+    Path::new(path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string())
+}
+
+/// What the app window shows while no model is loaded.
+struct Opening {
+    model: String,
+    failed: String,
+    /// The window has asked since `failed` was set.
+    told: bool,
+}
+static OPENING: std::sync::Mutex<Opening> =
+    std::sync::Mutex::new(Opening { model: String::new(), failed: String::new(), told: false });
+/// The window shows the loading page now.
+static LOADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Shows `why` in the app window instead of the loading sign, and waits until the window has it.
+fn tell_window(why: &str) {
+    if !LOADING.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let lock = || OPENING.lock().unwrap_or_else(|e| e.into_inner());
+    lock().failed = why.to_string();
+    let t = Instant::now();
+    while !lock().told && t.elapsed() < Duration::from_secs(8) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Loads `opts.model_path`, or the first of `opts.other_models` that opens; `opts` then says which.
+fn load_first_that_opens(opts: &mut CliOpts, pool: &SubCorePool, mode: EngineMode) -> (GgufFile, BpeTokenizer, Engine) {
+    let (wanted, others) = (opts.model_path.clone(), std::mem::take(&mut opts.other_models));
+    let mut whys: Vec<String> = Vec::new();
+    let mut tries = vec![(wanted.clone(), opts.ctx_len, opts.gpu_mode)];
+    let (ctx, gpu) = opts.by_flags;
+    if (opts.ctx_len, opts.gpu_mode) != (ctx, gpu) {
+        tries.push((wanted.clone(), ctx, gpu));
+    }
+    tries.extend(others.into_iter().filter(|p| *p != wanted).map(|p| (p, ctx, gpu)));
+    for (path, ctx, gpu) in tries {
+        let name = file_label(&path);
+        eprintln!("[BeeBit] Model: {name} ({:.0} MiB)", beebit::gguf::model_file_bytes(Path::new(&path)) as f64 / (1024.0 * 1024.0));
+        OPENING.lock().unwrap_or_else(|e| e.into_inner()).model = name.clone();
+        let got = open_gguf(&path).and_then(|g| {
+            let tok = BpeTokenizer::from_gguf(&g).map_err(|e| e.to_string())?;
+            let eng = Engine::load_with_gpu(&g, pool, mode, ctx, opts.ram_budget_mb, gpu, opts.gpu_device).map_err(|e| e.to_string())?;
+            Ok((g, tok, eng))
+        });
+        match got {
+            Ok(got) => {
+                if !whys.is_empty() && path != wanted {
+                    let more = if whys.len() > 1 { format!(" ({} more files did not open either)", whys.len() - 1) } else { String::new() };
+                    let short = whys[0].split("\n").next().unwrap_or("");
+                    let note = format!("{short}. {name} was opened instead.{more}");
+                    *beebit::server::START_NOTE.lock().unwrap_or_else(|e| e.into_inner()) = note;
+                }
+                (opts.model_path, opts.ctx_len, opts.gpu_mode) = (path, ctx, gpu);
+                return got;
+            }
+            Err(e) => {
+                let why = format!("{name} did not open: {e}");
+                eprintln!("[BeeBit] {why}");
+                if whys.last() != Some(&why) {
+                    whys.push(why);
+                }
+            }
+        }
+    }
+    tell_window(&whys.join("\n"));
+    die(if whys.len() == 1 { "the model did not open, see above" } else { "none of the models opened, see above" })
+}
+
+fn build_server_state(mut opts: CliOpts) -> (ServerState, String, u16) {
     let (engine_mode, head_strategy) = opts.engine_and_head_mode();
     let t0 = Instant::now();
-    let gguf = open_gguf_or_die(&opts.model_path);
-    let tokenizer = or_die(BpeTokenizer::from_gguf(&gguf), "Failed to load BPE tokenizer");
     let pool = SubCorePool::with_thermal(opts.threads, opts.thermal);
-    let engine = or_die(
-        Engine::load_with_gpu(
-            &gguf,
-            &pool,
-            engine_mode,
-            opts.ctx_len,
-            opts.ram_budget_mb,
-            opts.gpu_mode,
-            opts.gpu_device,
-        ),
-        "Failed to load engine",
-    );
+    let (gguf, tokenizer, engine) = load_first_that_opens(&mut opts, &pool, engine_mode);
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let model_name = gguf
         .path
@@ -1777,7 +1841,7 @@ fn build_server_state(opts: CliOpts) -> (ServerState, String, u16) {
         head_strategy,
         mode_name: opts.mode_str,
         model_name,
-        default_max_tokens: opts.n_predict,
+        default_max_tokens: if opts.n_given { opts.n_predict } else { beebit::server::NO_LIMIT },
         default_sampling: opts.sampling,
         temp_explicit: opts.temp_explicit,
         use_speculative,
@@ -1923,8 +1987,12 @@ color:#ececef;font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',sy
 justify-content:center}.b{text-align:center}.s{width:30px;height:30px;margin:0 auto 16px;\
 border:2.5px solid #26262a;border-top-color:#d49b2a;border-radius:50%;animation:r .9s linear infinite}\
 @keyframes r{to{transform:rotate(360deg)}}h2{margin:0 0 6px;font-size:17px;font-weight:600}p{margin:0;color:#8a8a93;font-size:13px;font-family:ui-monospace,Consolas,monospace}</style></head><body>\
-<div class=\"b\"><div class=\"s\"></div><h2>BeeBit</h2><p>Loading model...</p></div>\
-<script>(function p(){fetch('/api/beebit/status',{cache:'no-store'}).then(function(r){if(r.ok)location.replace('/');else setTimeout(p,350);}).catch(function(){setTimeout(p,350);});})();</script>\
+<div class=\"b\"><div class=\"s\"></div><h2>BeeBit</h2><p id=\"t\">Loading model...</p></div>\
+<script>(function(){var gone=0,t=document.getElementById('t');\
+function stop(s){t.textContent=s;t.style.cssText='white-space:pre-wrap;max-width:640px;text-align:left;overflow-wrap:anywhere';document.querySelector('.s').style.display='none';}\
+(function p(){fetch('/api/beebit/status',{cache:'no-store'}).then(function(r){if(r.ok)return location.replace('/');gone=0;\
+return r.json().then(function(j){if(j.failed)return stop(j.failed+'\\n\\nRemove or replace the file, then start BeeBit again.');if(j.loading)t.textContent='Loading '+j.loading+'...';setTimeout(p,350);});\
+}).catch(function(){if(++gone>25)return stop('BeeBit has stopped. The window it was started from says why.');setTimeout(p,350);});})();})();</script>\
 </body></html>";
 
 /// Answers every request with `LOADING_PAGE` (or 503 for API calls) until `loading` is false.
@@ -1964,9 +2032,17 @@ fn serve_loading_page(
                 }
                 let is_page = head.starts_with("GET / ") || head.starts_with("GET /index.html ");
                 let (status, ctype, body) = if is_page {
-                    ("200 OK", "text/html; charset=utf-8", LOADING_PAGE)
+                    ("200 OK", "text/html; charset=utf-8", LOADING_PAGE.to_string())
                 } else {
-                    ("503 Service Unavailable", "application/json", "{\"error\":\"model is loading\",\"beebit\":true}")
+                    let mut now = OPENING.lock().unwrap_or_else(|e| e.into_inner());
+                    now.told |= !now.failed.is_empty();
+                    let esc = beebit::server::json_escape;
+                    let body = format!(
+                        "{{\"error\":\"model is loading\",\"beebit\":true,\"loading\":\"{}\",\"failed\":\"{}\"}}",
+                        esc(&now.model),
+                        esc(&now.failed)
+                    );
+                    ("503 Service Unavailable", "application/json", body)
                 };
                 let resp = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nRetry-After: 1\r\nConnection: close\r\n\r\n{body}",
@@ -1990,9 +2066,31 @@ fn browser_connect_url(bound_addr: &str) -> String {
     }
 }
 
+/// Starts the app with what its window was last told to use; flags given now go first. After two starts in a row
+/// that never got a model loaded the smallest one is taken, as on the first day.
+fn use_remembered(opts: &mut CliOpts, last: &Remembered, args: &[String]) {
+    let given = |flags: &[&str]| args.iter().any(|a| flags.contains(&a.as_str()));
+    if let Some(p) = last.power.filter(|_| !given(&["--thermal", "--cool-ms"]) && env::var("BEEBIT_THERMAL").is_err()) {
+        opts.thermal = p;
+        opts.cool_ms = p.default_cool_ms();
+    }
+    if last.unfinished >= 2 {
+        return;
+    }
+    if let Some(g) = last.gpu.filter(|_| !given(&["--gpu-layers", "-ngl"])) {
+        opts.gpu_mode = g;
+    }
+    let Some(m) = last.model.as_ref().filter(|m| !opts.model_named && m.is_file()) else { return };
+    let first = std::mem::replace(&mut opts.model_path, m.to_string_lossy().into_owned());
+    opts.other_models.insert(0, first);
+    if opts.ctx_len == AUTO_CONTEXT {
+        opts.ctx_len = last.ctx.unwrap_or(AUTO_CONTEXT);
+    }
+}
+
 fn cmd_app(args: &[String]) {
     OFFER_DOWNLOAD.store(true, std::sync::atomic::Ordering::Relaxed);
-    let opts = CliOpts::parse_allow_auto_model(args);
+    let mut opts = CliOpts::parse_allow_auto_model(args);
     // Bind and open the window first, then load the model: the window shows a loading page
     // right away instead of appearing only after the model is in RAM.
     let preferred = format!("{}:{}", opts.host, opts.port);
@@ -2034,8 +2132,18 @@ fn cmd_app(args: &[String]) {
     let url_launch = url.clone();
     std::thread::spawn(move || open_desktop_app_window(&url_launch));
 
+    LOADING.store(true, std::sync::atomic::Ordering::Release);
+    let choices = beebit::remembered::file();
+    let mut last = Remembered::read(&choices);
+    use_remembered(&mut opts, &last, args);
+    last.unfinished += 1;
+    let _ = last.write(&choices);
+    beebit::remembered::turn_on();
     let (state, _host, _port) = build_server_state(opts);
+    last.unfinished = 0;
+    let _ = last.write(&choices);
 
+    LOADING.store(false, std::sync::atomic::Ordering::Release);
     loading.store(false, std::sync::atomic::Ordering::Release);
     if let Some(t) = loader {
         let _ = t.join();
@@ -2077,7 +2185,7 @@ fn cmd_tui(args: &[String]) {
         head_strategy,
         mode_name: opts.mode_str,
         kv_cache_dir: cache_dir,
-        max_tokens: opts.n_predict.max(256),
+        max_tokens: if opts.n_given { opts.n_predict } else { 4096 },
         sampling: opts.sampling,
     };
     or_die(run_tui(cfg), "BeeBit TUI failed");

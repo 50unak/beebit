@@ -520,6 +520,10 @@ fn compute_model_fingerprint(path: &Path, cfg: &ModelConfig) -> u128 {
         cfg.kv_dim as u64,
         cfg.vocab_size as u64,
         cfg.rope_theta.to_bits() as u64,
+        // What else changes keys and values: the factors of a LongRoPE model, their storage, packed weights.
+        (cfg.rope_orig_ctx > 0 && cfg.max_seq_len > cfg.rope_orig_ctx) as u64,
+        cfg.kv_q8 as u64,
+        cfg.turbo_q4 as u64,
     ] {
         h1 = (h1 ^ v).wrapping_mul(0x100000001b3);
         h2 = (h2.rotate_left(13) ^ v).wrapping_mul(0x9e3779b185ebca87);

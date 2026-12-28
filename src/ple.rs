@@ -4,10 +4,9 @@
 //!
 //! Decode and prefill call the same per-token functions, so both give the same bits.
 
-use crate::gguf::{dequantize_row_slice, GgmlType, GgufFile};
+use crate::gguf::{dequantize_row_slice, GgmlType, GgufFile, ModelFile};
 use crate::simd::{dot_bf16_rows, dot_f32_rows, gelu_mul_inplace_f32, rmsnorm_inplace};
 use crate::threadpool::SubCorePool;
-use std::fs::File;
 use std::io;
 
 /// Rows handled together, so that a block of the matrix stays in cache for all tokens.
@@ -28,7 +27,7 @@ pub struct F32Rows {
 }
 
 impl F32Rows {
-    pub fn load(gguf: &GgufFile, file: &mut File, name: &str, rows: usize, cols: usize) -> io::Result<Self> {
+    pub fn load(gguf: &GgufFile, file: &mut ModelFile, name: &str, rows: usize, cols: usize) -> io::Result<Self> {
         let info = gguf
             .tensors
             .get(name)
@@ -115,7 +114,7 @@ pub struct PleModel {
     /// Width per layer.
     pub dim: usize,
     pub n_layers: usize,
-    file: File,
+    file: ModelFile,
     table_off: u64,
     table_type: GgmlType,
     table_row_bytes: usize,
@@ -130,7 +129,7 @@ pub struct PleModel {
 }
 
 impl PleModel {
-    pub fn load(gguf: &GgufFile, file: &mut File, dim: usize, n_layers: usize, hidden: usize, eps: f32) -> io::Result<Self> {
+    pub fn load(gguf: &GgufFile, file: &mut ModelFile, dim: usize, n_layers: usize, hidden: usize, eps: f32) -> io::Result<Self> {
         let total = dim * n_layers;
         let name = "per_layer_token_embd.weight";
         let info = gguf
@@ -153,7 +152,7 @@ impl PleModel {
         Ok(Self {
             dim,
             n_layers,
-            file: File::open(&gguf.path)?,
+            file: ModelFile::open(&gguf.path)?,
             table_off: gguf.data_offset + info.rel_offset,
             table_type: info.ggml_type,
             table_row_bytes: info.byte_len / rows,
@@ -227,7 +226,7 @@ impl PleModel {
             rmsnorm_inplace(o, &self.proj_norm, self.proj_eps);
         }
         let mut raw = vec![0u8; self.table_row_bytes];
-        crate::moe::read_exact_at(&self.file, &mut raw, self.table_off + token as u64 * self.table_row_bytes as u64)?;
+        self.file.read_at(&mut raw, self.table_off + token as u64 * self.table_row_bytes as u64)?;
         let mut row = vec![0.0f32; self.dim * self.n_layers];
         dequantize_row_slice(&raw, self.table_type, &mut row);
         for (o, &t) in out.iter_mut().zip(row.iter()) {
@@ -247,7 +246,7 @@ pub struct PleLayer {
 }
 
 impl PleLayer {
-    pub fn load(gguf: &GgufFile, file: &mut File, l: usize, dim: usize, hidden: usize) -> io::Result<Self> {
+    pub fn load(gguf: &GgufFile, file: &mut ModelFile, l: usize, dim: usize, hidden: usize) -> io::Result<Self> {
         let post_norm = gguf.read_tensor_f32(file, &format!("blk.{l}.post_norm.weight"))?;
         if post_norm.len() != hidden {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("blk.{l}.post_norm.weight: wrong length")));

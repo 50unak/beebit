@@ -17,7 +17,7 @@ use crate::engine::{EngineMode, Engine};
 use crate::radix_kv::RadixKvCache;
 use crate::sampler::SamplingParams;
 use crate::server::{
-    format_backend_short, generate_streamed, prepare_prompt_ids, DynamicModelConfig,
+    format_backend_short, generate_streamed, prepare_chat_prompt_ids, DynamicModelConfig, Piece,
     ServerSecurity, ServerState,
 };
 use crate::threadpool::{SubCorePool, ThermalProfile};
@@ -556,8 +556,8 @@ fn current_rss_mib(st: &ServerState) -> f64 {
 fn active_disk_mib(st: &ServerState) -> f64 {
     st.dynamic_models
         .as_ref()
-        .and_then(|d| std::fs::metadata(&d.active_path).ok())
-        .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+        .map(|d| crate::gguf::model_file_bytes(&d.active_path) as f64 / (1024.0 * 1024.0))
+        .filter(|&mib| mib > 0.0)
         .unwrap_or_else(|| st.engine.resident_layer_bytes as f64 / (1024.0 * 1024.0))
 }
 
@@ -811,9 +811,7 @@ pub fn run_tui(cfg: TuiConfig) -> io::Result<()> {
                     out.flush()?;
                     match pull_model_with_opts(&spec, &dest, false, false) {
                         Ok(saved) => {
-                            let sz = std::fs::metadata(&saved)
-                                .map(|m| format_mem_mib(m.len() as f64 / (1024.0 * 1024.0)))
-                                .unwrap_or_default();
+                            let sz = format_mem_mib(crate::gguf::model_file_bytes(&saved) as f64 / (1024.0 * 1024.0));
                             let short = lookup_catalog(&spec)
                                 .map(|c| c.name.to_string())
                                 .or_else(|| saved.file_name().map(|s| s.to_string_lossy().into_owned()))
@@ -883,34 +881,21 @@ pub fn run_tui(cfg: TuiConfig) -> io::Result<()> {
             continue;
         }
 
-        // Append user message and trim oldest history turns if approaching context limit.
+        // A chat longer than the context leaves out its oldest messages, with the same rule as the server.
         history.push(("user".to_string(), input.to_string()));
-        let mut prompt_ids = loop {
-            let formatted = st.tokenizer.format_chat_messages(&st.engine.cfg.arch, &history);
-            match prepare_prompt_ids(&mut st, &formatted, true) {
-                Ok(ids) if ids.len() + 32 < st.engine.cfg.max_seq_len || history.len() <= 1 => {
-                    break ids;
-                }
-                _ if history.len() >= 3 => {
-                    history.drain(0..2);
-                }
-                Ok(ids) => break ids,
-                Err(msg) => {
-                    writeln!(out, "{FG_AMBER}error:{RESET} {msg}\n")?;
-                    history.pop();
-                    break Vec::new();
-                }
+        let (prompt_ids, left_out) = match prepare_chat_prompt_ids(&mut st, &history, max_tokens, false, false) {
+            Ok(ids) => ids,
+            Err(msg) => {
+                writeln!(out, "{FG_AMBER}error:{RESET} {msg}\n")?;
+                history.pop();
+                continue;
             }
         };
-        if prompt_ids.is_empty() {
-            continue;
-        }
-        // Cap if single turn still exceeds ctx
-        if prompt_ids.len() >= st.engine.cfg.max_seq_len {
-            let keep = st.engine.cfg.max_seq_len.saturating_sub(16);
-            prompt_ids = prompt_ids[prompt_ids.len() - keep..].to_vec();
-        }
 
+        if !left_out.is_empty() {
+            let n = left_out.len();
+            writeln!(out, "  {FG_AMBER}the chat is longer than the context: the {n} oldest messages are left out{RESET}")?;
+        }
         writeln!(out)?;
         // OpenCode-style warm-amber left rail for the active streaming response
         write!(out, "{FG_AMBER}│{RESET} {FG_TEXT}")?;
@@ -918,7 +903,19 @@ pub fn run_tui(cfg: TuiConfig) -> io::Result<()> {
 
         let mut in_code_fence = false;
         let mut line_acc = String::new();
+        let mut reading = false;
         let gen_res = generate_streamed(&mut st, &prompt_ids, max_tokens, sampling.clone(), |piece| {
+            let piece = match piece {
+                Piece::Text(t) => t,
+                Piece::Read(n, all) => {
+                    reading = true;
+                    write!(out, "\r{FG_AMBER}│{RESET} {FG_DIM}read {n} of {all} tokens{RESET}")?;
+                    return out.flush();
+                }
+            };
+            if std::mem::take(&mut reading) {
+                write!(out, "\r\x1b[K{FG_AMBER}│{RESET} {FG_TEXT}")?;
+            }
             for ch in piece.chars() {
                 if ch == '\n' {
                     if line_acc.trim_start().starts_with("```") {

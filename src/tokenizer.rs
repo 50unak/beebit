@@ -16,7 +16,11 @@ pub enum PreTokenizer {
     Qwen2,
     /// Qwen3.5: Qwen2 with combining marks (`\p{M}`) counted as letters.
     Qwen35,
+    /// Qwen3.5 words, whole pre-tokens looked up before merges.
+    Qwen4,
     Llama3,
+    /// Llama 3 words, always merged (Phi-4 14B).
+    Dbrx,
     /// GPT-4o (Phi-4): words split on case, contractions after the word, `\p{N}{1,3}`.
     Gpt4o,
     /// GPT-4o words, whole pre-tokens looked up before merges (Muse Glimmer).
@@ -31,7 +35,9 @@ impl PreTokenizer {
         match name {
             Some("qwen2") | Some("deepseek-r1-qwen") => Self::Qwen2,
             Some("qwen35") => Self::Qwen35,
+            Some("qwen4") => Self::Qwen4,
             Some("llama3") | Some("llama-v3") | Some("llama-bpe") | Some("falcon3") => Self::Llama3,
+            Some("dbrx") | Some("smaug-bpe") => Self::Dbrx,
             Some("gpt-4o") => Self::Gpt4o,
             Some("inkling2") => Self::Inkling2,
             Some("tekken") | Some("pixtral") => Self::Tekken,
@@ -48,13 +54,13 @@ impl PreTokenizer {
 
     fn max_digits(self) -> usize {
         match self {
-            Self::Qwen2 | Self::Qwen35 | Self::Tekken => 1,
-            Self::Llama3 | Self::Gpt4o | Self::Inkling2 => 3,
+            Self::Qwen2 | Self::Qwen35 | Self::Qwen4 | Self::Tekken => 1,
+            Self::Llama3 | Self::Dbrx | Self::Gpt4o | Self::Inkling2 => 3,
         }
     }
 
     fn ignore_merges(self) -> bool {
-        matches!(self, Self::Llama3 | Self::Tekken | Self::Inkling2)
+        matches!(self, Self::Llama3 | Self::Tekken | Self::Inkling2 | Self::Qwen4)
     }
 }
 
@@ -63,6 +69,8 @@ pub enum ChatTemplateFamily {
     BitNet,
     DeepSeekR1,
     Qwen3,
+    /// Qwen4: a first system turn names the reasoning effort and the tools; `<think></think>` with no newlines.
+    Qwen4,
     ChatMl,
     Llama3,
     Gemma,
@@ -73,6 +81,8 @@ pub enum ChatTemplateFamily {
     Phi3,
     /// Phi-4-mini: `<|role|>content<|end|>` with no newlines.
     Phi4,
+    /// Phi-4 14B: `<|im_start|>role<|im_sep|>content<|im_end|>` with no newlines.
+    Phi4Sep,
     MistralInst,
 }
 
@@ -265,7 +275,6 @@ impl BpeTokenizer {
             "<turn|>",
             "<｜end▁of▁sentence｜>",
             "<|end|>",
-            "</s>",
             "<eos>",
             // Gemma 4 ends its calls with it and waits for the results.
             "<|tool_response>",
@@ -275,6 +284,11 @@ impl BpeTokenizer {
                     stop_tokens.push(id);
                 }
             }
+        }
+        // In Gemma it is the HTML tag that ends struck out text.
+        let gemma = token_to_id.contains_key("<end_of_turn>") || token_to_id.contains_key("<turn|>");
+        if let Some(&id) = token_to_id.get("</s>").filter(|id| !gemma && !stop_tokens.contains(id)) {
+            stop_tokens.push(id);
         }
 
         let chat_template = gguf
@@ -349,6 +363,12 @@ impl BpeTokenizer {
             if tpl.contains("<|user|>") && tpl.contains("<|end|>") {
                 return ChatTemplateFamily::Phi3;
             }
+            if tpl.contains("<|im_start|>") && tpl.contains("Reasoning effort is set to") {
+                return ChatTemplateFamily::Qwen4;
+            }
+            if tpl.contains("<|im_start|>") && tpl.contains("<|im_sep|>") {
+                return ChatTemplateFamily::Phi4Sep;
+            }
             if tpl.contains("<|im_start|>") {
                 // Only a model with a thinking switch gets the empty think block. Not by `arch`: after
                 // that block Qwen3-Coder ends the reply at once. Not by `<think>`: Qwen3 2507 files
@@ -363,12 +383,16 @@ impl BpeTokenizer {
             }
         }
         // Fallback by vocabulary & architecture when `tokenizer.chat_template` is absent
-        if arch == "muse-glimmer" {
+        if arch == "qwen4exp" {
+            ChatTemplateFamily::Qwen4
+        } else if arch == "muse-glimmer" {
             ChatTemplateFamily::Muse
         } else if self.token_to_id.contains_key("<｜User｜>") {
             ChatTemplateFamily::DeepSeekR1
         } else if arch.starts_with("qwen3") {
             ChatTemplateFamily::Qwen3
+        } else if self.token_to_id.contains_key("<|im_sep|>") {
+            ChatTemplateFamily::Phi4Sep
         } else if arch.starts_with("qwen") || self.token_to_id.contains_key("<|im_start|>") {
             ChatTemplateFamily::ChatMl
         } else if arch == "gemma4" || self.token_to_id.contains_key("<|turn>") {
@@ -410,7 +434,12 @@ impl BpeTokenizer {
                     if role.eq_ignore_ascii_case("system") {
                         out.push_str(content);
                     } else if role.eq_ignore_ascii_case("assistant") {
-                        out.push_str(&format!("<｜Assistant｜>{content}<｜end▁of▁sentence｜>"));
+                        // Earlier thinking is not shown back to the model, as in its own template.
+                        let answer = match content.find("</think>") {
+                            Some(e) if content.trim_start().starts_with("<think>") => content[e + "</think>".len()..].trim_start(),
+                            _ => content.as_str(),
+                        };
+                        out.push_str(&format!("<｜Assistant｜>{answer}<｜end▁of▁sentence｜>"));
                     } else {
                         out.push_str(&format!("<｜User｜>{content}"));
                     }
@@ -429,6 +458,29 @@ impl BpeTokenizer {
                     out.push_str(&format!("<|im_start|>{role}\n{block}{content}<|im_end|>\n"));
                 }
                 out.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
+            }
+            ChatTemplateFamily::Qwen4 => {
+                let mut rest = messages;
+                out.push_str(QWEN4_NO_THINKING);
+                // The tools belong to the turn that names the effort.
+                if let Some((role, tools)) = messages.first().filter(|m| m.1.starts_with(QWEN4_TOOLS)) {
+                    if role == "system" {
+                        out.push_str(&format!("\n\n{tools}"));
+                        rest = &messages[1..];
+                    }
+                }
+                out.push_str("<|im_end|>\n");
+                for (role, content) in rest {
+                    if role.eq_ignore_ascii_case("assistant") {
+                        out.push_str(&format!("<|im_start|>assistant\n{}<|im_end|>\n", qwen4_reply(content)));
+                    } else if let Some(result) = content.strip_prefix("<tool_response>\n").and_then(|c| c.strip_suffix("\n</tool_response>")) {
+                        out.push_str(&format!("<|im_start|>tool\n{result}\n<|im_end|>\n"));
+                    } else {
+                        let r = if role.eq_ignore_ascii_case("system") { "system" } else { "user" };
+                        out.push_str(&format!("<|im_start|>{r}\n{content}<|im_end|>\n"));
+                    }
+                }
+                out.push_str(QWEN4_ANSWER);
             }
             ChatTemplateFamily::ChatMl => {
                 for (role, content) in messages {
@@ -516,25 +568,26 @@ impl BpeTokenizer {
                         rest = &messages[1..];
                     }
                 }
+                // The 12B and 26B files close an empty thinking channel before the reply; without it those models write one
+                // themselves at the start of every reply. E2B and E4B do not.
+                let empty = self.chat_template.as_deref().is_some_and(|t| t.contains(r"'<|channel>thought\n<channel|>'"));
+                let empty = if empty { GEMMA4_NO_THINKING } else { "" };
                 for (role, content) in rest {
                     if role.eq_ignore_ascii_case("assistant") || role.eq_ignore_ascii_case("model") {
-                        // Earlier thinking is not shown back to the model.
-                        let answer = match content.find("</think>") {
-                            Some(e) if content.trim_start().starts_with("<think>") => &content[e + "</think>".len()..],
-                            _ => content.as_str(),
+                        // Earlier thinking is not shown back to the model. A reply without it keeps the empty channel it was
+                        // written after, so the next question does not read it again (as with Qwen3).
+                        let (empty, answer) = match content.find("</think>") {
+                            Some(e) if content.trim_start().starts_with("<think>") => ("", &content[e + "</think>".len()..]),
+                            _ => (empty, content.as_str()),
                         };
-                        out.push_str(&format!("<|turn>model\n{}<turn|>\n", answer.trim()));
+                        out.push_str(&format!("<|turn>model\n{empty}{}<turn|>\n", answer.trim()));
                     } else {
                         let r = if role.eq_ignore_ascii_case("system") { "system" } else { "user" };
                         out.push_str(&format!("<|turn>{r}\n{}<turn|>\n", content.trim()));
                     }
                 }
                 out.push_str("<|turn>model\n");
-                // The 12B and 26B files close an empty thinking channel here; without it those
-                // models write one themselves at the start of every reply. E2B and E4B do not.
-                if self.chat_template.as_deref().is_some_and(|t| t.contains(r"'<|channel>thought\n<channel|>'")) {
-                    out.push_str(GEMMA4_NO_THINKING);
-                }
+                out.push_str(empty);
             }
             ChatTemplateFamily::Phi3 => {
                 for (role, content) in messages {
@@ -549,7 +602,9 @@ impl BpeTokenizer {
                 }
                 out.push_str("<|assistant|>\n");
             }
-            ChatTemplateFamily::Phi4 => {
+            ChatTemplateFamily::Phi4 | ChatTemplateFamily::Phi4Sep => {
+                let sep = self.detect_chat_family(arch) == ChatTemplateFamily::Phi4Sep;
+                let (open, mid, end) = if sep { ("<|im_start|>", "<|im_sep|>", "<|im_end|>") } else { ("<|", "|>", "<|end|>") };
                 for (role, content) in messages {
                     let tag = if role.eq_ignore_ascii_case("system") {
                         "system"
@@ -558,9 +613,9 @@ impl BpeTokenizer {
                     } else {
                         "user"
                     };
-                    out.push_str(&format!("<|{tag}|>{content}<|end|>"));
+                    out.push_str(&format!("{open}{tag}{mid}{content}{end}"));
                 }
-                out.push_str("<|assistant|>");
+                out.push_str(&format!("{open}assistant{mid}"));
             }
             ChatTemplateFamily::MistralInst => {
                 // Mistral 7B v0.3: `[INST] user [/INST]`. Tekken models (Nemo, Small 3, Ministral 3)
@@ -645,7 +700,7 @@ impl BpeTokenizer {
             let pieces = if matches!(self.pre, PreTokenizer::Gpt4o | PreTokenizer::Inkling2 | PreTokenizer::Tekken) {
                 split_pretokens_o200k(segment, self.pre != PreTokenizer::Tekken, self.pre.max_digits())
             } else {
-                split_pretokens(segment, self.pre.max_digits(), self.pre == PreTokenizer::Qwen35)
+                split_pretokens(segment, self.pre.max_digits(), matches!(self.pre, PreTokenizer::Qwen35 | PreTokenizer::Qwen4))
             };
             for piece in pieces {
                 self.encode_piece(piece, &mut out);
@@ -1012,6 +1067,27 @@ fn muse_recipients(tool: Option<&str>) -> String {
          {line}- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n\
          # Valid recipients: \"self\", \"commentary\", {name}\"user\"."
     )
+}
+
+/// Start of a Qwen4 chat: the template always names an effort (`off`, `low`, `high`, `xhigh`).
+pub(crate) const QWEN4_NO_THINKING: &str = "<|im_start|>system\nReasoning effort is set to off.";
+/// The template's default.
+pub(crate) const QWEN4_THINKING: &str = "<|im_start|>system\nReasoning effort is set to high.";
+/// Header of a Qwen4 reply that does not think first.
+pub(crate) const QWEN4_ANSWER: &str = "<|im_start|>assistant\n<think></think>";
+/// How the text that offers tools to Qwen4 begins.
+pub(crate) const QWEN4_TOOLS: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n";
+
+/// An earlier Qwen4 reply: its thoughts (kept, as in the template), the text and the calls in the model's own form.
+pub(crate) fn qwen4_reply(answer: &str) -> String {
+    let (thoughts, text) = match answer.trim_start().strip_prefix("<think>").and_then(|a| a.split_once("</think>")) {
+        Some((t, a)) => (t.trim(), a),
+        None => ("", answer),
+    };
+    let (said, calls) = crate::tool_calls::extract(text, &[]);
+    let said = if calls.is_empty() { text } else { &said };
+    let calls: String = calls.iter().map(crate::tool_calls::tagged).collect();
+    format!("<think>{thoughts}</think>{}{calls}", said.trim())
 }
 
 /// Empty thinking channel of the larger Gemma 4 models: the reply starts at once.

@@ -461,6 +461,45 @@ pub(super) unsafe fn silu_mul_inplace_f32_avx2(g: &mut [f32], u: &[f32]) {
     }
 }
 
+/// `x[i] *= sigmoid(g[i])`. Like [`silu_mul_inplace_f32`], every element gets the same bits at any length or position.
+#[inline]
+pub fn sigmoid_mul_inplace_f32(x: &mut [f32], g: &[f32]) {
+    assert_eq!(x.len(), g.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            unsafe { sigmoid_mul_inplace_f32_avx2(x, g) };
+            return;
+        }
+    }
+    for (x, &g) in x.iter_mut().zip(g) {
+        *x /= 1.0 + (-g).exp();
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn sigmoid_mul_inplace_f32_avx2(x: &mut [f32], g: &[f32]) {
+    let eight = |x: __m256, g: __m256| {
+        _mm256_div_ps(x, _mm256_add_ps(_mm256_set1_ps(1.0), exp256_ps(_mm256_sub_ps(_mm256_setzero_ps(), g))))
+    };
+    let n = x.len();
+    let (xp, gp) = (x.as_mut_ptr(), g.as_ptr());
+    let mut i = 0usize;
+    while i + 8 <= n {
+        _mm256_storeu_ps(xp.add(i), eight(_mm256_loadu_ps(xp.add(i)), _mm256_loadu_ps(gp.add(i))));
+        i += 8;
+    }
+    if i < n {
+        let (mut tx, mut tg) = ([0.0f32; 8], [0.0f32; 8]);
+        std::ptr::copy_nonoverlapping(xp.add(i), tx.as_mut_ptr(), n - i);
+        std::ptr::copy_nonoverlapping(gp.add(i), tg.as_mut_ptr(), n - i);
+        let r = eight(_mm256_loadu_ps(tx.as_ptr()), _mm256_loadu_ps(tg.as_ptr()));
+        _mm256_storeu_ps(tx.as_mut_ptr(), r);
+        std::ptr::copy_nonoverlapping(tx.as_ptr(), xp.add(i), n - i);
+    }
+}
+
 /// Vectorized in-place ReLU^2 gated multiply: `g[i] = max(0, g[i])^2 * u[i]`.
 #[inline]
 pub fn relu2_mul_inplace_f32(g: &mut [f32], u: &[f32]) {

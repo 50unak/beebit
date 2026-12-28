@@ -15,13 +15,12 @@
 //! do not depend on each other, so a core runs all tokens of one head before the next head: its matrix
 //! stays in the cache. Every value is computed as in decode, so both agree bit for bit.
 
-use crate::gguf::GgufFile;
+use crate::gguf::{GgufFile, ModelFile};
 use crate::simd::{
-    dot_f32, quantize_f32_to_q8_0, quantize_f32_to_q8k, rmsnorm_inplace, silu, transpose_q8k_subblocks, Q8KBlock,
+    dot_f32, quantize_f32_to_q8_0, quantize_f32_to_q8k, rmsnorm_inplace, sigmoid_mul_inplace_f32, silu, transpose_q8k_subblocks, Q8KBlock,
     Q8_0SuperBlock, TiledMatrix,
 };
 use crate::threadpool::SubCorePool;
-use std::fs::File;
 use std::io;
 
 /// Shapes of the Gated DeltaNet layers of a model.
@@ -59,23 +58,25 @@ impl GdnDims {
 
 /// Weights of one Gated DeltaNet layer.
 pub struct GdnLayer {
-    w_qkv: TiledMatrix,
-    w_z: TiledMatrix,
-    w_alpha: TiledMatrix,
-    w_beta: TiledMatrix,
-    w_out: TiledMatrix,
+    pub(crate) w_qkv: TiledMatrix,
+    pub(crate) w_z: TiledMatrix,
+    pub(crate) w_alpha: TiledMatrix,
+    pub(crate) w_beta: TiledMatrix,
+    pub(crate) w_out: TiledMatrix,
     /// `conv_k x conv_dim`, oldest tap first.
-    conv_w: Vec<f32>,
-    dt_bias: Vec<f32>,
+    pub(crate) conv_w: Vec<f32>,
+    pub(crate) dt_bias: Vec<f32>,
     /// `-exp(A_log)`.
-    a: Vec<f32>,
+    pub(crate) a: Vec<f32>,
     /// Per-head output norm (`d`).
-    norm: Vec<f32>,
+    pub(crate) norm: Vec<f32>,
+    /// The output gate is `sigmoid(z)` (Qwen4), not `silu(z)`.
+    pub(crate) sigmoid_gate: bool,
 }
 
 /// Activations quantized for one matrix kind.
 #[derive(Default)]
-struct Acts {
+pub(crate) struct Acts {
     q8k: Vec<Q8KBlock>,
     q8k_t: Vec<Q8KBlock>,
     q8_0: Vec<Q8_0SuperBlock>,
@@ -94,17 +95,17 @@ pub struct GdnScratch {
 }
 
 #[derive(Clone, Copy)]
-struct SyncPtr(*mut f32);
+pub(crate) struct SyncPtr(pub(crate) *mut f32);
 unsafe impl Send for SyncPtr {}
 unsafe impl Sync for SyncPtr {}
 impl SyncPtr {
     #[inline]
-    fn get(self) -> *mut f32 {
+    pub(crate) fn get(self) -> *mut f32 {
         self.0
     }
 }
 
-fn read_f32(gguf: &GgufFile, file: &mut File, name: &str, len: usize) -> io::Result<Vec<f32>> {
+pub(crate) fn read_f32(gguf: &GgufFile, file: &mut ModelFile, name: &str, len: usize) -> io::Result<Vec<f32>> {
     let v = gguf.read_tensor_f32(file, name)?;
     if v.len() != len {
         return Err(io::Error::new(
@@ -115,7 +116,7 @@ fn read_f32(gguf: &GgufFile, file: &mut File, name: &str, len: usize) -> io::Res
     Ok(v)
 }
 
-fn load_matrix(gguf: &GgufFile, file: &mut File, name: &str, rows: usize, cols: usize) -> io::Result<TiledMatrix> {
+fn load_matrix(gguf: &GgufFile, file: &mut ModelFile, name: &str, rows: usize, cols: usize) -> io::Result<TiledMatrix> {
     let info = gguf
         .tensors
         .get(name)
@@ -132,7 +133,7 @@ fn load_matrix(gguf: &GgufFile, file: &mut File, name: &str, rows: usize, cols: 
 
 /// Quantizes `b` rows of `x` (`cols` each) for the matrices in `mats`: per-token blocks for
 /// `b == 1`, block-major `[blk * b + bi]` otherwise.
-fn quantize_acts(acts: &mut Acts, x: &[f32], b: usize, cols: usize, mats: &[&TiledMatrix]) {
+pub(crate) fn quantize_acts(acts: &mut Acts, x: &[f32], b: usize, cols: usize, mats: &[&TiledMatrix], pool: &SubCorePool) {
     let bpr = cols.div_ceil(256);
     let q8_0 = mats.iter().any(|m| m.uses_q8_0_act());
     let q8k = mats.iter().any(|m| !m.uses_q8_0_act());
@@ -146,39 +147,53 @@ fn quantize_acts(acts: &mut Acts, x: &[f32], b: usize, cols: usize, mats: &[&Til
     if q8_0 {
         acts.q8_0.resize(bpr * b, Q8_0SuperBlock::default());
     }
-    let mut row_k = vec![Q8KBlock::default(); if b > 1 && q8k { bpr } else { 0 }];
-    let mut row_0 = vec![Q8_0SuperBlock::default(); if b > 1 && q8_0 { bpr } else { 0 }];
-    for bi in 0..b {
-        let src = &x[bi * cols..(bi + 1) * cols];
+    if b == 1 {
         if q8k {
-            if b == 1 {
-                quantize_f32_to_q8k(src, &mut acts.q8k[..bpr]);
-            } else {
-                quantize_f32_to_q8k(src, &mut row_k);
-                for (blk, q) in row_k.iter().enumerate() {
-                    acts.q8k[blk * b + bi] = *q;
+            quantize_f32_to_q8k(&x[..cols], &mut acts.q8k[..bpr]);
+        }
+        if q8_0 {
+            quantize_f32_to_q8_0(&x[..cols], &mut acts.q8_0[..bpr]);
+        }
+        return;
+    }
+    let (to_k, to_t, to_0) = (Shared(acts.q8k.as_mut_ptr()), Shared(acts.q8k_t.as_mut_ptr()), Shared(acts.q8_0.as_mut_ptr()));
+    pool.parallel_for(b, |_tid, bi| {
+        let src = &x[bi * cols..(bi + 1) * cols];
+        // SAFETY: every token has places of its own in the buffers sized above.
+        if q8k {
+            let mut row = vec![Q8KBlock::default(); bpr];
+            quantize_f32_to_q8k(src, &mut row);
+            for (blk, q) in row.iter().enumerate() {
+                unsafe {
+                    *to_k.at(blk * b + bi) = *q;
                     if need_t {
-                        transpose_q8k_subblocks(q, &mut acts.q8k_t[blk * b + bi]);
+                        transpose_q8k_subblocks(q, &mut *to_t.at(blk * b + bi));
                     }
                 }
             }
         }
         if q8_0 {
-            if b == 1 {
-                quantize_f32_to_q8_0(src, &mut acts.q8_0[..bpr]);
-            } else {
-                quantize_f32_to_q8_0(src, &mut row_0);
-                for (blk, q) in row_0.iter().enumerate() {
-                    acts.q8_0[blk * b + bi] = *q;
-                }
+            let mut row = vec![Q8_0SuperBlock::default(); bpr];
+            quantize_f32_to_q8_0(src, &mut row);
+            for (blk, q) in row.iter().enumerate() {
+                unsafe { *to_0.at(blk * b + bi) = *q };
             }
         }
+    });
+}
+
+/// Start of a buffer whose places are written by different threads.
+struct Shared<T>(*mut T);
+unsafe impl<T> Sync for Shared<T> {}
+impl<T> Shared<T> {
+    unsafe fn at(&self, i: usize) -> *mut T {
+        self.0.add(i)
     }
 }
 
 /// `out[bi * stride + r] = (mat x_bi)[r]` for every token `bi` (GEMV for one token, the batched
 /// GEMM otherwise; both give the same bits).
-fn matmul(mat: &TiledMatrix, acts: &Acts, b: usize, out: &mut [f32], stride: usize, pool: &SubCorePool) {
+pub(crate) fn matmul(mat: &TiledMatrix, acts: &Acts, b: usize, out: &mut [f32], stride: usize, pool: &SubCorePool) {
     let groups = mat.rows() / 4;
     let step = if b == 1 { 16 } else { 4 };
     let out_ptr = SyncPtr(out.as_mut_ptr());
@@ -322,26 +337,36 @@ fn conv_token<'a>(x: &mut [f32], hist: &mut [f32], oldest: usize, w: impl Fn(usi
 }
 
 impl GdnLayer {
-    pub fn load(gguf: &GgufFile, file: &mut File, l: usize, hidden: usize, dims: &GdnDims) -> io::Result<Self> {
+    pub fn load(gguf: &GgufFile, file: &mut ModelFile, l: usize, hidden: usize, dims: &GdnDims, sigmoid_gate: bool) -> io::Result<Self> {
         let n = |s: &str| format!("blk.{l}.{s}");
         let (cd, vd, nv) = (dims.conv_dim(), dims.value_dim(), dims.n_v);
-        if !gguf.tensors.contains_key(&n("attn_qkv.weight")) || !gguf.tensors.contains_key(&n("ssm_alpha.weight")) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("layer {l}: fused Gated DeltaNet tensors are not supported; use a GGUF with attn_qkv, attn_gate, ssm_alpha and ssm_beta"),
-            ));
-        }
         if nv % 4 != 0 || cd % 4 != 0 || vd % 256 != 0 || hidden % 256 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("layer {l}: unsupported Gated DeltaNet sizes (value heads {nv}, value dim {vd})"),
             ));
         }
+        // Two matrices that read the same input may be stored as one, row after row (Qwen4).
+        let mut pair = |both: &str, a: (&str, usize), b: (&str, usize)| -> io::Result<(TiledMatrix, TiledMatrix)> {
+            let both = n(both);
+            let Some(info) = gguf.tensors.get(&both) else {
+                return Ok((load_matrix(gguf, file, &n(a.0), a.1, hidden)?, load_matrix(gguf, file, &n(b.0), b.1, hidden)?));
+            };
+            if (info.rows(), info.cols()) != (a.1 + b.1, hidden) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{both}: shape {}x{}, expected {}x{hidden}", info.rows(), info.cols(), a.1 + b.1)));
+            }
+            let raw = gguf.read_tensor_bytes(file, &both)?;
+            let (ra, rb) = raw.split_at(raw.len() / info.rows() * a.1);
+            let mat = |raw: &[u8], rows: usize| TiledMatrix::from_gguf_raw(raw, info.ggml_type, rows, hidden, false);
+            Ok((mat(ra, a.1), mat(rb, b.1)))
+        };
+        let (w_qkv, w_z) = pair("attn_qkv_gate.weight", ("attn_qkv.weight", cd), ("attn_gate.weight", vd))?;
+        let (w_beta, w_alpha) = pair("ssm_beta_alpha.weight", ("ssm_beta.weight", nv), ("ssm_alpha.weight", nv))?;
         Ok(Self {
-            w_qkv: load_matrix(gguf, file, &n("attn_qkv.weight"), cd, hidden)?,
-            w_z: load_matrix(gguf, file, &n("attn_gate.weight"), vd, hidden)?,
-            w_alpha: load_matrix(gguf, file, &n("ssm_alpha.weight"), nv, hidden)?,
-            w_beta: load_matrix(gguf, file, &n("ssm_beta.weight"), nv, hidden)?,
+            w_qkv,
+            w_z,
+            w_alpha,
+            w_beta,
             w_out: load_matrix(gguf, file, &n("ssm_out.weight"), hidden, vd)?,
             conv_w: {
                 let w = read_f32(gguf, file, &n("ssm_conv1d.weight"), cd * dims.conv_k)?;
@@ -350,6 +375,7 @@ impl GdnLayer {
             dt_bias: read_f32(gguf, file, &n("ssm_dt.bias"), nv)?,
             a: read_f32(gguf, file, &n("ssm_a"), nv)?,
             norm: read_f32(gguf, file, &n("ssm_norm.weight"), dims.d)?,
+            sigmoid_gate,
         })
     }
 
@@ -384,13 +410,13 @@ impl GdnLayer {
         scr.alpha.resize(b * nv, 0.0);
         scr.beta.resize(b * nv, 0.0);
         scr.o.resize(b * vd, 0.0);
-        quantize_acts(&mut scr.acts, xn, b, hidden, &[&self.w_qkv, &self.w_z, &self.w_alpha, &self.w_beta]);
+        quantize_acts(&mut scr.acts, xn, b, hidden, &[&self.w_qkv, &self.w_z, &self.w_alpha, &self.w_beta], pool);
         matmul(&self.w_qkv, &scr.acts, b, &mut scr.qkv, cd, pool);
         matmul(&self.w_z, &scr.acts, b, &mut scr.z, vd, pool);
         matmul(&self.w_alpha, &scr.acts, b, &mut scr.alpha, nv, pool);
         matmul(&self.w_beta, &scr.acts, b, &mut scr.beta, nv, pool);
         self.mix(dims, state, eps, b, &mut scr.qkv, &scr.z, &scr.alpha, &scr.beta, &mut scr.o, pool);
-        quantize_acts(&mut scr.acts_o, &scr.o, b, vd, &[&self.w_out]);
+        quantize_acts(&mut scr.acts_o, &scr.o, b, vd, &[&self.w_out], pool);
         matmul(&self.w_out, &scr.acts_o, b, out, out_stride, pool);
     }
 
@@ -454,8 +480,11 @@ impl GdnLayer {
                 let oh = unsafe { std::slice::from_raw_parts_mut(o_ptr.get().add(bi * vd + h * d), d) };
                 step.run(m, oh);
                 rmsnorm_inplace(oh, &self.norm, eps);
-                for (x, &g) in oh.iter_mut().zip(&z[bi * vd + h * d..]) {
-                    *x *= silu(g);
+                let z = &z[bi * vd + h * d..][..d];
+                if self.sigmoid_gate {
+                    sigmoid_mul_inplace_f32(oh, z);
+                } else {
+                    oh.iter_mut().zip(z).for_each(|(x, &g)| *x *= silu(g));
                 }
             }
         });
@@ -531,6 +560,7 @@ mod tests {
                 dt_bias: rnd(nv, 1.0),
                 a: rnd(nv, 0.5).iter().map(|v| -v.abs()).collect(),
                 norm: rnd(d, 1.0),
+                sigmoid_gate: false,
             };
             let mut state = rnd(dims.state_len(), 0.3);
             let mut want_state = state.clone();
