@@ -348,6 +348,86 @@ pub(super) unsafe fn hsum8_ps(a: [__m256; 8]) -> __m256 {
     )
 }
 
+/// [`exp256_ps`] for 16 values, the same bits.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
+#[inline]
+pub(super) unsafe fn exp512_ps(x: __m512) -> __m512 {
+    macro_rules! c {
+        ($v:expr) => {
+            _mm512_set1_ps($v)
+        };
+    }
+    let x = _mm512_min_ps(c!(88.376_26), _mm512_max_ps(c!(-87.336_55), x));
+    let fx = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC }>(_mm512_fmadd_ps(x, c!(std::f32::consts::LOG2_E), c!(0.5)));
+    let x = _mm512_fnmadd_ps(fx, c!(0.693_359_4), x);
+    let x = _mm512_fnmadd_ps(fx, c!(-2.121_944_4e-4), x);
+    let z = _mm512_mul_ps(x, x);
+    let mut y = c!(1.987_569_1e-4);
+    y = _mm512_fmadd_ps(y, x, c!(1.398_2e-3));
+    y = _mm512_fmadd_ps(y, x, c!(8.333_452e-3));
+    y = _mm512_fmadd_ps(y, x, c!(4.166_579_6e-2));
+    y = _mm512_fmadd_ps(y, x, c!(1.666_666_5e-1));
+    y = _mm512_fmadd_ps(y, x, c!(5.000_000_1e-1));
+    y = _mm512_fmadd_ps(y, z, _mm512_add_ps(x, c!(1.0)));
+    let pow2n = _mm512_slli_epi32::<23>(_mm512_add_epi32(_mm512_cvttps_epi32(fx), _mm512_set1_epi32(127)));
+    _mm512_mul_ps(y, _mm512_castsi512_ps(pow2n))
+}
+
+/// [`hsum8_ps`] of the lower halves, then of the upper halves; the same bits.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
+#[inline]
+pub(super) unsafe fn hsum8x2_ps(a: [__m512; 8]) -> __m512 {
+    macro_rules! hadd {
+        ($a:expr, $b:expr) => {{
+            let (a, b) = ($a, $b);
+            _mm512_add_ps(_mm512_shuffle_ps::<0x88>(a, b), _mm512_shuffle_ps::<0xDD>(a, b))
+        }};
+    }
+    let h0123 = hadd!(hadd!(a[0], a[1]), hadd!(a[2], a[3]));
+    let h4567 = hadd!(hadd!(a[4], a[5]), hadd!(a[6], a[7]));
+    let sum = _mm512_add_ps(_mm512_shuffle_f32x4::<0x88>(h0123, h4567), _mm512_shuffle_f32x4::<0xDD>(h0123, h4567));
+    _mm512_shuffle_f32x4::<0xD8>(sum, sum)
+}
+
+/// [`exp256_ps`] for 4 values, the same bits.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(super) unsafe fn exp_neon(x: float32x4_t) -> float32x4_t {
+    let x = vminq_f32(vdupq_n_f32(88.376_26), vmaxq_f32(vdupq_n_f32(-87.336_55), x));
+    let fx = vrndmq_f32(vfmaq_f32(vdupq_n_f32(0.5), x, vdupq_n_f32(std::f32::consts::LOG2_E)));
+    let x = vfmsq_f32(x, fx, vdupq_n_f32(0.693_359_4));
+    let x = vfmsq_f32(x, fx, vdupq_n_f32(-2.121_944_4e-4));
+    let z = vmulq_f32(x, x);
+    let mut y = vdupq_n_f32(1.987_569_1e-4);
+    y = vfmaq_f32(vdupq_n_f32(1.398_2e-3), y, x);
+    y = vfmaq_f32(vdupq_n_f32(8.333_452e-3), y, x);
+    y = vfmaq_f32(vdupq_n_f32(4.166_579_6e-2), y, x);
+    y = vfmaq_f32(vdupq_n_f32(1.666_666_5e-1), y, x);
+    y = vfmaq_f32(vdupq_n_f32(5.000_000_1e-1), y, x);
+    y = vfmaq_f32(vaddq_f32(x, vdupq_n_f32(1.0)), y, z);
+    let pow2n = vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(fx), vdupq_n_s32(127)));
+    vmulq_f32(y, vreinterpretq_f32_s32(pow2n))
+}
+
+/// Horizontal sums of four times 8 values, added in the order of [`hsum8_ps`].
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(super) unsafe fn hsum4x8_neon(a: [[float32x4_t; 2]; 4]) -> float32x4_t {
+    let low = vpaddq_f32(vpaddq_f32(a[0][0], a[1][0]), vpaddq_f32(a[2][0], a[3][0]));
+    let high = vpaddq_f32(vpaddq_f32(a[0][1], a[1][1]), vpaddq_f32(a[2][1], a[3][1]));
+    vaddq_f32(low, high)
+}
+
+/// Values 8 to 15.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
+#[inline]
+pub(super) unsafe fn upper_ps(x: __m512) -> __m256 {
+    _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(x)))
+}
+
 #[inline]
 pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
