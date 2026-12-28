@@ -9,7 +9,7 @@
 
 **Run AI models on your own computer. No graphics card, nothing to install, works offline.**
 
-One file of about 2.7 MB, written in pure Rust with no external crates.
+One file of about 3.3 MB, written in pure Rust with no external crates.
 
 [![CI](https://github.com/layer8labs8/beebit/actions/workflows/ci.yml/badge.svg)](https://github.com/layer8labs8/beebit/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/layer8labs8/beebit?include_prereleases&style=flat&color=d49b2a)](https://github.com/layer8labs8/beebit/releases)
@@ -17,7 +17,7 @@ One file of about 2.7 MB, written in pure Rust with no external crates.
 [![Downloads](https://img.shields.io/github/downloads/layer8labs8/beebit/total?style=flat&color=2c2c33&label=downloads)](https://github.com/layer8labs8/beebit/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20Commercial-2c2c33?style=flat)](LICENSE)
 [![Dependencies: 0](https://img.shields.io/badge/crates-0%20dependencies-1f1f23?style=flat)](Cargo.lock)
-[![Binary size](https://img.shields.io/badge/binary-~2.7%20MB-1f1f23?style=flat)](#quick-start)
+[![Binary size](https://img.shields.io/badge/binary-~3.3%20MB-1f1f23?style=flat)](#quick-start)
 
 [Quick start](#quick-start) · [Speed](#speed) · [Models](#models) · [API](#use-it-from-other-programs) · [Sponsors](#sponsors) · [Reference](REFERENCE.md) · [Roadmap](ROADMAP.md)
 
@@ -69,14 +69,15 @@ One file of about 2.7 MB, written in pure Rust with no external crates.
 | --- | --- |
 | Windows x64 | `beebit-windows-x64.zip` |
 | Linux x64 | `beebit-linux-x64.tar.gz` |
+| Linux x64 with a graphics card (Ubuntu 22.04 or newer) | `beebit-linux-x64-gpu.tar.gz` |
 | macOS (Apple Silicon) | `beebit-macos-arm64.tar.gz` |
 
 **2. Start it.** On Windows, double-click `beebit.exe`. It offers to download a small model and opens the chat window.
 On Linux and macOS:
 
 ```bash
-beebit pull qwen3-0.6b     # download a small model
-beebit app                 # open the chat window
+./beebit pull qwen3-0.6b     # download a small model
+./beebit app                 # open the chat window
 ```
 
 The program is not signed yet. Windows may show "unknown publisher": choose *More info*, then *Run anyway*.

@@ -325,7 +325,7 @@ fn cmd_gpu() {
     let devs = list_gpu_devices();
     println!("=== BeeBit Universal OpenCL GPU Discovery ===");
     if devs.is_empty() {
-        println!("No OpenCL GPU devices detected (will use AVX2 CPU engine).");
+        println!("{}. The processor does all the work.", beebit::gpu::no_card_reason());
         return;
     }
     for d in &devs {

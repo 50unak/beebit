@@ -1988,6 +1988,10 @@ impl Engine {
         };
         let fixed = crate::gpu::fixed_cards();
         let mut cards: Vec<GpuEngine> = start_card(fixed.first().copied().or(gpu_device)).into_iter().collect();
+        let asked = matches!(gpu_mode, GpuLayersMode::All | GpuLayersMode::Exact(1..));
+        if asked && cards.is_empty() && crate::gpu::list_gpu_devices().is_empty() {
+            eprintln!("[BeeBit] {}. The processor does all the work.", crate::gpu::no_card_reason());
+        }
         let max_gpu_layers = match gpu_mode {
             GpuLayersMode::CpuOnly => 0,
             GpuLayersMode::Auto | GpuLayersMode::All => num_layers,

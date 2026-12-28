@@ -2,6 +2,53 @@
 
 All notable changes to BeeBit are documented in this file.
 
+## [Unreleased]
+
+Speeds are tokens per second, v0.9.6 -> now unless it says otherwise.
+
+### Added
+- **Qwen4-35B-A3B** on the processor. On 4 cores the `UD-IQ2_XXS` file reads 27.7 and writes 8.6, `UD-Q4_K_M` 14.8 and 5.8.
+- **Muse Glimmer 1.5 30B** and **Phi-4 14B.**
+- **Models in several files** (`-00001-of-00002.gguf`) are downloaded whole and opened by the first file.
+- **A graphics card for almost every family.** Before, it was only for plain models in a few formats; now also for mixture-of-experts models, Qwen3.5 / 3.6, Gemma 3, Gemma 4 (12B and larger), Muse, Phi and Ministral 3, and for 2-bit and 3-bit files. Experts that do not fit on the card stay on the processor. Qwen4 and Gemma 4 E2B / E4B run on the processor only.
+- **A model too large for one card is shared among several.** Qwen3-30B-A3B on two Tesla T4 instead of one: reads 150 -> 936, writes 36 -> 69.
+- **Linux download that can use a graphics card,** `beebit-linux-x64-gpu.tar.gz` (Ubuntu 22.04 or newer). The other file still runs on every Linux and uses the processor.
+- **Tools in the app.** The model can use the tools of other MCP servers (`~/.beebit/mcp.json`). Every call is shown and asked for first.
+- **Files longer than the context** can be asked about: the model gets the parts that match the question.
+- The app starts with the last model and settings, and shows how much of a long prompt is read.
+- `--kv-type q8` works on the graphics card.
+
+### Changed
+- **The graphics card reads up to 15 times and writes about twice as fast.** Tesla T4, `Q4_K_M`:
+
+  | Model | Reading, 512 tokens | Reading, 4096 tokens | Writing |
+  | --- | ---: | ---: | ---: |
+  | Qwen3-1.7B | 259 -> 2290 | 126 -> 1920 | 75 -> 143 |
+  | Qwen3-8B | 57 -> 544 | 34 -> 430 | 19 -> 39 |
+
+- Text that repeats what the chat already holds, such as a changed file, is written faster on NVIDIA cards: Qwen3-8B 31.5 -> 65.7.
+- **ARM: long texts are read 3 times and written twice as fast.** Qwen3-1.7B `Q4_K_M` after 884 tokens on a 2-core server (Neoverse-N2): reads 17.5 -> 51.9, writes 7.1 -> 14.8.
+- **AVX-512: long texts are read 4 to 25% and answered 4 to 15% faster** (Qwen3-1.7B after 2000 tokens, four AMD and Intel servers).
+- A reply without a length limit from the client is no longer cut at 128 tokens.
+- The program file grew to about 3.3 MB (Qwen4, more model families on the card, tools); the size limit checked in CI is now 4 MiB instead of 3.
+- When a chat is longer than the context, the last question and the newest tool results always stay, and the app says what was left out.
+
+### Fixed
+- **macOS: BeeBit did not know how much RAM is free.** So experts were never read from disk, and the context had no limit. Now it works as on Windows and Linux.
+- Stop works while a long prompt is read, and a stopped reply is not read again.
+- Gemma 4 12B and 26B no longer read their last reply again before every question. Six conversations waited half as long.
+- Tool calls of Gemma 4, Muse, Phi and Llama models are understood.
+- Two windows with the same chat no longer overwrite each other. Deleting a chat asks first.
+- A model file that does not open no longer stops the app from starting.
+- A card that stops answering no longer freezes the program: the processor goes on.
+- `SHA256SUMS.txt` can be checked with `sha256sum -c` for the Windows file too.
+
+### Security
+- The server limits connections, slow clients and the size of a request's head.
+- Control tokens in messages, files and tool results are read as plain text.
+- Damaged model files are refused with a message.
+- The app's page can load nothing from other sites and cannot be put into another page.
+
 ## [0.9.6] - 2026-12-25
 
 Speeds are tokens per second, v0.9.5 -> v0.9.6. Unless another machine is named: Kaggle, Intel Xeon @ 2.20 GHz, 4 vCPUs, AVX2,

@@ -66,7 +66,7 @@ Names for `beebit pull`, checked with SHA-256 after the download:
 | `nemotron-bolt-e2b` | `NVIDIA-Nemotron-3.5-Bolt-E2B-BF16.i1-Q4_K_M.gguf` | 3267.9 MiB | Nemotron 3.5 Bolt (Gemma 4) / `Q4_K` + `Q6_K` |
 | `nemotron-bolt-e4b` | `NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf` | 4826.1 MiB | Nemotron 3.5 Bolt (Gemma 4) / `Q4_K` and larger |
 
-- **Dense families:** Qwen 2.5, Qwen3 (0.6B to 32B), Qwen3.5 (0.8B to 27B), Qwen3.8-27B, Ornith 1.5 9B, DeepSeek-R1-Distill, Llama 3.x, Gemma 3, Gemma 4 (E2B to 12B), NVIDIA Nemotron 3.5 Bolt (E2B, E4B), Mistral 7B / Nemo / Small 3, Ministral 3, Phi-4, Phi-4-mini, BitNet b1.58. A model in several files (`-00001-of-00002.gguf`) is downloaded whole and opened by its first file.
+- **Dense families:** Qwen 2.5, Qwen3 (0.6B to 32B), Qwen3.5 (0.8B to 27B), Qwen3.8-27B, Ornith 1.5 9B, DeepSeek-R1-Distill, Llama 3.x, Gemma 3, Gemma 4 (E2B to 12B), NVIDIA Nemotron 3.5 Bolt (E2B, E4B), Mistral 7B / Nemo / Small 3, Ministral 3, Phi-4, Phi-4-mini, Muse Glimmer 1.5 30B, BitNet b1.58. A model in several files (`-00001-of-00002.gguf`) is downloaded whole and opened by its first file.
 - **Mixture-of-experts:** Qwen3-30B-A3B, Qwen3.5-35B-A3B, Qwen3.6-35B-A3B, Ornith 1.5 35B-A3B, Gemma 4 26B-A4B, Qwen4-35B-A3B (processor only), Qwen1.5-MoE-A2.7B.
 - **Formats in their original bits:** `Q2_K`, `Q3_K`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q5_1`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ1_S` to `IQ4_XS`, `IQ4_NL`, `I2_S`, and files that mix them. `F16`, `BF16` and `F32` are packed to 8 bits when loaded.
 - **Not supported yet:** Gemma 2, Phi-3, DeepSeek V2/V3, gpt-oss, Mamba, RWKV, vision files, `TQ1_0`, `TQ2_0`.
@@ -233,6 +233,7 @@ The best kernels for the CPU are chosen when the program starts.
 | OpenCL 1.2 GPU, optional | NVIDIA MX230, Intel UHD 620 |
 
 `BEEBIT_SCALAR=1` turns SIMD off, `BEEBIT_NO_AVX512=1` turns AVX-512 off. Gemma 4 E2B and E4B run on the CPU only.
+On Linux only `beebit-linux-x64-gpu.tar.gz` can use a graphics card (Ubuntu 22.04 or newer); `beebit-linux-x64.tar.gz` runs on every Linux.
 A model that is too large for one graphics card is shared among all that have their own memory; `--gpu-device N` uses only card `N`.
 
 | `--mode` | What it does |
@@ -256,7 +257,7 @@ $env:BEEBIT_TEST_MODEL = "path\to\Qwen3-0.6B-Q4_0.gguf"; cargo test --release --
 Releases are built by GitHub Actions from this repository. Each one has `SHA256SUMS.txt` and a signed record of where it was built:
 
 ```bash
-sha256sum -c SHA256SUMS.txt        # macOS: shasum -a 256 -c SHA256SUMS.txt
+sha256sum --ignore-missing -c SHA256SUMS.txt        # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS.txt
 gh attestation verify beebit-windows-x64.zip --repo layer8labs8/beebit
 ```
 

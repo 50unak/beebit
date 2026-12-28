@@ -1728,7 +1728,7 @@ fn handle_beebit_gpu(
                 return write_json_error(
                     stream,
                     "400 Bad Request",
-                    "No OpenCL GPU detected on this machine",
+                    crate::gpu::no_card_reason(),
                     cors_origin,
                 );
             }

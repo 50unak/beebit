@@ -18,7 +18,8 @@ use std::thread::{self, JoinHandle};
 pub const CACHE_LINE: usize = 64;
 
 /// Physical memory currently available to new allocations, in bytes (`GlobalMemoryStatusEx`
-/// on Windows, `MemAvailable` on Linux). Returns `0` when unknown (e.g. macOS).
+/// on Windows, `MemAvailable` on Linux, on macOS free pages and those the system can drop at
+/// once: files kept in memory and purgeable ones). Returns `0` when unknown.
 pub fn available_ram_bytes() -> u64 {
     #[cfg(windows)]
     {
@@ -59,9 +60,62 @@ pub fn available_ram_bytes() -> u64 {
         }
         0
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        /// `vm_statistics64` of `mach/vm_statistics.h` without its last field, which old systems do not know.
+        #[repr(C)]
+        struct VmStatistics64 {
+            free: u32,
+            active: u32,
+            inactive: u32,
+            wired: u32,
+            counters: [u64; 9],
+            purgeable: u32,
+            /// Pages of files read ahead; they are also in `free`.
+            speculative: u32,
+            compressor_counters: [u64; 4],
+            compressor: u32,
+            throttled: u32,
+            /// Pages that hold files.
+            external: u32,
+            internal: u32,
+            uncompressed_in_compressor: u64,
+        }
+        const HOST_VM_INFO64: i32 = 4;
+        #[link(name = "System")]
+        extern "C" {
+            static vm_kernel_page_size: usize;
+            fn mach_host_self() -> u32;
+            fn host_statistics64(host: u32, flavor: i32, out: *mut core::ffi::c_void, count: *mut u32) -> i32;
+        }
+        // Every `mach_host_self` call hands out one more right to the same port.
+        static HOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        // SAFETY: the struct is plain data and `count` tells the system how many 32-bit words of it there are.
+        unsafe {
+            let mut vm: VmStatistics64 = std::mem::zeroed();
+            let mut count = (std::mem::size_of::<VmStatistics64>() / 4) as u32;
+            let host = *HOST.get_or_init(|| mach_host_self());
+            if host_statistics64(host, HOST_VM_INFO64, &mut vm as *mut _ as *mut core::ffi::c_void, &mut count) != 0 {
+                return 0;
+            }
+            let pages = vm.free.saturating_sub(vm.speculative) as u64 + vm.external as u64 + vm.purgeable as u64;
+            pages * vm_kernel_page_size as u64
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         0
+    }
+}
+
+/// Without it a model that does not fit is loaded as if it did, and the context has no limit.
+#[cfg(test)]
+#[test]
+fn free_ram_is_known() {
+    let free = available_ram_bytes();
+    println!("free RAM: {} MiB", free >> 20);
+    if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
+        assert!((32 << 20..64 << 40).contains(&free), "{free} bytes");
     }
 }
 

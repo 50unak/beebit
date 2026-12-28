@@ -326,6 +326,15 @@ impl GpuDeviceInfo {
 }
 
 /// Discovers all OpenCL GPUs on the system (NVIDIA, AMD, Intel, etc.) without any external SDK.
+/// Why there is no card to use. The static Linux file cannot load a driver, whatever is in the computer.
+pub fn no_card_reason() -> &'static str {
+    if cfg!(all(unix, target_env = "musl")) {
+        "This BeeBit file runs on every Linux but cannot use a graphics card. The file that can is beebit-linux-x64-gpu.tar.gz"
+    } else {
+        "No OpenCL GPU detected on this machine"
+    }
+}
+
 pub fn list_gpu_devices() -> Vec<GpuDeviceInfo> {
     let Some(api) = OpenClApi::load() else {
         return Vec::new();
