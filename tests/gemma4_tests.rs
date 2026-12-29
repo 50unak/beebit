@@ -613,6 +613,8 @@ fn card_matches_the_processor(m: Model, file: &str) {
     // The processor rounds the inputs of the matrices to 8 bits; a card without whole-number products does not.
     let rounding = apart(&want, &exact);
     for dev in list_gpu_devices() {
+        // The driver of a Tesla T4 leaves the maker out of the name.
+        let nvidia = dev.name.contains("NVIDIA") || dev.name.contains("Tesla");
         let check = |what: &str, eng: &Engine, on_card: usize, experts: usize| {
             assert_eq!(eng.gpu_layers, on_card, "{}, {what}", dev.name);
             assert_eq!(eng.expert_layers_on_card().0, if m.moe { experts } else { 0 }, "{}, {what}: experts", dev.name);
@@ -621,7 +623,7 @@ fn card_matches_the_processor(m: Model, file: &str) {
             println!("{file}, {}, {what}: largest distance to the processor {d:.4}, to the exact result {e:.4} (processor {rounding:.4})", dev.name);
             // NVIDIA cards round the inputs to 8 bits too, in another way than the processor, unless told not to. Without that a
             // card must be exact, where it does all of the work.
-            let floats = !dev.name.contains("NVIDIA") || std::env::var_os("BEEBIT_GPU_FLOAT").is_some();
+            let floats = !nvidia || std::env::var_os("BEEBIT_GPU_FLOAT").is_some();
             let limit = if floats && !eng.cfg.kv_q8 && eng.is_full_gpu() && !eng.processor_works() { 0.01 } else { 1.5 * rounding };
             assert!(e < limit, "{file}, {}, {what}: distance {d}, {e}", dev.name);
             got
@@ -629,7 +631,7 @@ fn card_matches_the_processor(m: Model, file: &str) {
         let whole = load(GpuLayersMode::All, Some(dev.index));
         assert!(whole.is_full_gpu(), "{}", dev.name);
         let one = check("all on the card", &whole, N_LAYERS, N_LAYERS);
-        if dev.name.contains("NVIDIA") && std::env::var_os("BEEBIT_GPU_FLOAT").is_none() {
+        if nvidia && std::env::var_os("BEEBIT_GPU_FLOAT").is_none() {
             std::env::set_var("BEEBIT_GPU_FLOAT", "1");
             check("all on the card, floats", &load(GpuLayersMode::All, Some(dev.index)), N_LAYERS, N_LAYERS);
             std::env::remove_var("BEEBIT_GPU_FLOAT");
