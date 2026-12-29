@@ -674,11 +674,12 @@ pub const SUPPORTED_FAMILIES: &[SupportedFamily] = &[
     SupportedFamily { arch: "qwen2", label: "Qwen2.5, DeepSeek-R1-Distill-Qwen", search: "Qwen2.5-", keep: &["qwen2.5-#", "r1-distill-qwen"] },
     SupportedFamily { arch: "llama", label: "Llama 3.x", search: "Llama-3", keep: &["llama-3.#-#", "llama-3-#", "r1-distill-llama"] },
     SupportedFamily { arch: "gemma3", label: "Gemma 3", search: "gemma-3-", keep: &["gemma-3-#"] },
-    SupportedFamily { arch: "gemma4", label: "Gemma 4 (E2B - 12B, 26B-A4B MoE)", search: "gemma-4-", keep: &["gemma-4-e#b", "gemma-4-12b", "gemma-4-26b-a4b"] },
+    SupportedFamily { arch: "gemma4", label: "Gemma 4 (E2B - 31B, 26B-A4B MoE)", search: "gemma-4-", keep: &["gemma-4-e#b", "gemma-4-12b", "gemma-4-31b", "gemma-4-26b-a4b"] },
     // NVIDIA's models built on Gemma 4.
     SupportedFamily { arch: "gemma4", label: "NVIDIA Nemotron 3.5 Bolt (E2B, E4B)", search: "Nemotron-3.5-Bolt-E", keep: &["nemotron-3.5-bolt-e#b"] },
     SupportedFamily { arch: "muse-glimmer", label: "Muse Glimmer 1.5 (30B)", search: "Muse-Glimmer-1.5-30B", keep: &["muse-glimmer-1.5-30b"] },
     SupportedFamily { arch: "phi3", label: "Phi-4-mini", search: "Phi-4-mini", keep: &["phi-4-mini"] },
+    SupportedFamily { arch: "phi3", label: "Phi-4 (14B)", search: "phi-4-gguf", keep: &["phi-4-gguf"] },
     SupportedFamily { arch: "mistral3", label: "Ministral 3 (3B - 14B)", search: "Ministral-3-", keep: &["ministral-3-#"] },
     // Older Mistral files say `llama`; the repo name tells them apart from Llama 3.
     SupportedFamily {

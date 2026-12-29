@@ -51,13 +51,15 @@ One file of about 3.3 MB, written in pure Rust with no external crates.
 - **Your choice of interface.** Desktop app, terminal, command line, HTTP API, MCP server and C library.
 - **Use it from your phone.** Scan a QR code and chat with the model that runs on your computer.
 
-## New in 0.9.6
+## New in 0.9.7
 
-- **Faster on Intel and AMD.** `Q4_K_M` files write 4 to 19% faster, 2-bit and 3-bit files 5 to 39%.
-- **Much faster on ARM.** Qwen3-1.7B `Q4_K_M` reads a prompt 2.6 times faster.
-- **Less waiting between questions.** Qwen3 and Qwen3.5 no longer read their own last reply again.
-- **Your chats stay with you.** They are kept in a folder on your computer, not in the browser.
-- **New models and files.** NVIDIA Nemotron 3.5 Bolt, and 1-bit files for big models.
+- **A graphics card for almost every model.** It is used by itself when it is faster than the processor, and you can switch it off.
+  A model too large for one card is shared among several, or between the card and the processor.
+- **New models.** Qwen4 35B, Muse Glimmer 1.5 30B, Phi-4 14B, and models that come in several files.
+- **Tools in the app.** The model can use your MCP servers. You are asked before every call.
+- **Files longer than the context** can be asked about: the model gets the parts that match your question.
+- **Long texts are read faster** on ARM (3 times) and on processors with AVX-512 (up to 25%).
+- **Safer.** The server limits connections and slow clients, and damaged model files are refused.
 
 [All changes](CHANGELOG.md)
 
@@ -130,23 +132,36 @@ With only 16 GB of RAM, a part of Qwen3-30B-A3B `Q4_K_M` stays on disk. The firs
 | Qwen3-14B | `Q4_K_M` | 8 | **2.5** |
 | Qwen3.8-27B | `UD-Q4_K_M` | 3 | **1.2** |
 
+**With a graphics card** (NVIDIA Tesla T4, 16 GB)
+
+| Model | File | Reading | Writing |
+| --- | --- | ---: | ---: |
+| Qwen3-8B | `Q4_K_M` | 604 | **41.6** |
+| Qwen3.5-9B | `Q4_K_M` | 442 | **34.9** |
+| Gemma 3 12B | `Q4_K_M` | 367 | **26.7** |
+| Phi-4 14B | `Q4_K_M` | 353 | **24.3** |
+| Qwen3.5-35B-A3B, a part of it on the processor | `Q4_K_M` | 109 | **28.0** |
+| Gemma 4 26B-A4B, two cards | `UD-Q4_K_M` | 341 | **19.4** |
+
 A dense model reads all its weights for every token, a mixture-of-experts model only a small part.
 That is why the 30B model writes faster than the 8B one. [More results](REFERENCE.md#speed).
 
 Measure your own computer with `beebit bench path/to/model.gguf`. Add `--pauses` to see the longest wait between two words
 and how fast your disk is.
 
-## How 0.9.6 was tested
+## How 0.9.7 was tested
 
-- **45 model files, 0.9.5 against 0.9.6** on the same machines: none got slower beyond the usual variation, and the quality score did not change.
-- **Two runs of two hours without a pause** (Qwen3 0.6B and 1.7B): 375 questions, no errors, and memory use stayed flat.
-- **A number hidden in a long text** of up to 8000 tokens: Qwen3 8B, 14B and 30B found it 21 out of 21 times.
-- **About 130 automatic tests** pass on x86 and on ARM.
+- **10 model files, 0.9.6 against 0.9.7** on the same processors: the same words, the same quality score, and none got slower.
+- **17 models on NVIDIA Tesla T4 cards and 15 files on a small laptop card** (MX230): sensible answers, and the quality score is that of
+  the processor within about 1%. Gemma 4 is the exception: its score swings more, so a difference of a few percent would not show.
+- **Every button of the app** was pressed on Windows.
+- **About 180 automatic tests** pass on Windows, Linux and macOS.
+- From 0.9.6, not repeated: two runs of two hours without a pause, and a number hidden in texts of up to 8000 tokens (found 21 out of 21 times).
 
 ## Models
 
-- **Dense:** Qwen 2.5, Qwen3, Qwen3.5, Qwen3.8, Llama 3, Gemma 3, Gemma 4, Nemotron 3.5 Bolt, Mistral, Ministral 3, Phi-4-mini, Ornith 1.5, DeepSeek-R1-Distill, BitNet b1.58
-- **Mixture-of-experts:** Qwen3 30B, Qwen3.5 35B, Qwen3.6 35B, Gemma 4 26B, Ornith 1.5 35B, Qwen1.5-MoE
+- **Dense:** Qwen 2.5, Qwen3, Qwen3.5, Qwen3.8, Llama 3, Gemma 3, Gemma 4, Nemotron 3.5 Bolt, Mistral, Ministral 3, Phi-4, Muse Glimmer 1.5, Ornith 1.5, DeepSeek-R1-Distill, BitNet b1.58
+- **Mixture-of-experts:** Qwen3 30B, Qwen3.5 35B, Qwen3.6 35B, Gemma 4 26B, Ornith 1.5 35B, Qwen4 35B, Qwen1.5-MoE
 - **Formats:** `Q2_K` to `Q8_0`, `IQ1` to `IQ4`, `I2_S`, and files that mix them
 
 `beebit pull --list` shows models that are ready to download. The app can also search HuggingFace.
@@ -174,7 +189,7 @@ It listens only on your own computer unless you allow more ([security](SECURITY.
 - Big dense models are slow on a CPU. For a big model, choose a mixture-of-experts one.
 - 1-bit and 2-bit files are smaller, but answer worse than 4-bit ones, mostly in small models. Use 1-bit files only for
   models of about 30B and larger. For Gemma 4 26B take Google's QAT `Q4_0` file.
-- The GPU path is optional (OpenCL) and does not cover every model. On weak laptop GPUs the CPU is faster.
+- A graphics card is optional (OpenCL). Qwen4 and Gemma 4 E2B / E4B run on the processor only. Tested on NVIDIA and Intel, not on AMD or Apple.
 - No pictures or audio, text only.
 
 ## Help and contributing
