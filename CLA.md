@@ -11,12 +11,14 @@ agree that:
    submit it under these terms. If it includes third-party material, you identify it and its
    license in the pull request.
 
-2. **Copyright license.** You grant the BeeBit maintainer (layer8labs8) and recipients of
-   BeeBit a perpetual, worldwide, non-exclusive, royalty-free, irrevocable license to use,
-   copy, modify, distribute and sublicense your contribution, as part of BeeBit or otherwise,
-   under the GNU AGPL-3.0 **and under any other license, including commercial licenses**.
+2. **Copyright license.** You grant the BeeBit maintainer (layer8labs8) a perpetual,
+   worldwide, non-exclusive, royalty-free, irrevocable license to use, copy, modify,
+   distribute and sublicense your contribution, as part of BeeBit or otherwise, under the
+   GNU AGPL-3.0 **and under any other license, including commercial licenses**. Everyone else
+   receives your contribution under the license that BeeBit is given to them with, normally
+   the GNU AGPL-3.0.
 
-3. **Patent license.** You grant the same parties a perpetual, worldwide, non-exclusive,
+3. **Patent license.** You grant the maintainer and all recipients of BeeBit a perpetual, worldwide, non-exclusive,
    royalty-free, irrevocable patent license for any of your patents that are necessarily
    infringed by your contribution alone or combined with BeeBit.
 

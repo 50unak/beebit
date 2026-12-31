@@ -341,6 +341,8 @@ fn cmd_gpu() {
             d.max_wg_size,
             if d.is_unified_memory {
                 "Integrated/Shared RAM (manual: --gpu-layers all|N)"
+            } else if !d.is_tested() {
+                "Dedicated VRAM (cards of this maker are not tested yet, manual: --gpu-layers all|N)"
             } else {
                 "Dedicated VRAM (auto-probed vs CPU)"
             }
@@ -2066,25 +2068,36 @@ fn browser_connect_url(bound_addr: &str) -> String {
 }
 
 /// Starts the app with what its window was last told to use; flags given now go first. After two starts in a row
-/// that never got a model loaded the smallest one is taken, as on the first day.
-fn use_remembered(opts: &mut CliOpts, last: &Remembered, args: &[String]) {
+/// that never got a model loaded the smallest one is taken, on the processor: the driver of a card can end the whole
+/// program. The processor then stays chosen, or the start after this one would fail again. `true`: such a start.
+fn use_remembered(opts: &mut CliOpts, last: &mut Remembered, args: &[String]) -> bool {
     let given = |flags: &[&str]| args.iter().any(|a| flags.contains(&a.as_str()));
     if let Some(p) = last.power.filter(|_| !given(&["--thermal", "--cool-ms"]) && env::var("BEEBIT_THERMAL").is_err()) {
         opts.thermal = p;
         opts.cool_ms = p.default_cool_ms();
     }
-    if last.unfinished >= 2 {
-        return;
+    let safe = last.unfinished >= 2;
+    let card_free = !given(&["--gpu-layers", "-ngl"]);
+    if safe && card_free {
+        last.gpu = Some(GpuLayersMode::CpuOnly);
     }
-    if let Some(g) = last.gpu.filter(|_| !given(&["--gpu-layers", "-ngl"])) {
+    if let Some(g) = last.gpu.filter(|_| card_free) {
         opts.gpu_mode = g;
+        if g == GpuLayersMode::CpuOnly {
+            // Nor may the other tries, after a file that does not open, wake the card.
+            opts.by_flags.1 = g;
+        }
     }
-    let Some(m) = last.model.as_ref().filter(|m| !opts.model_named && m.is_file()) else { return };
+    if safe {
+        return true;
+    }
+    let Some(m) = last.model.as_ref().filter(|m| !opts.model_named && m.is_file()) else { return false };
     let first = std::mem::replace(&mut opts.model_path, m.to_string_lossy().into_owned());
     opts.other_models.insert(0, first);
     if opts.ctx_len == AUTO_CONTEXT {
         opts.ctx_len = last.ctx.unwrap_or(AUTO_CONTEXT);
     }
+    false
 }
 
 fn cmd_app(args: &[String]) {
@@ -2134,13 +2147,18 @@ fn cmd_app(args: &[String]) {
     LOADING.store(true, std::sync::atomic::Ordering::Release);
     let choices = beebit::remembered::file();
     let mut last = Remembered::read(&choices);
-    use_remembered(&mut opts, &last, args);
+    let safe = use_remembered(&mut opts, &mut last, args);
     last.unfinished += 1;
     let _ = last.write(&choices);
     beebit::remembered::turn_on();
     let (state, _host, _port) = build_server_state(opts);
     last.unfinished = 0;
     let _ = last.write(&choices);
+    let mut note = beebit::server::START_NOTE.lock().unwrap_or_else(|e| e.into_inner());
+    if safe && note.is_empty() {
+        *note = "The last two starts did not finish, so BeeBit started without your last model and without the graphics card. You can choose both again.".to_string();
+    }
+    drop(note);
 
     LOADING.store(false, std::sync::atomic::Ordering::Release);
     loading.store(false, std::sync::atomic::Ordering::Release);

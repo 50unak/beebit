@@ -41,6 +41,13 @@ jobs:
             exit 1
           fi
 
+      - name: Check that the file needs no Visual C++ runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path target\release\beebit.exe)))
+          if ($text -match "(?i)(vcruntime|msvcp|ucrtbase|api-ms-win-crt)[\w-]*\.dll") { throw "beebit.exe needs $($Matches[0])" }
+
       - name: Verify embedded Windows .exe icon (MSVC .res)
         if: runner.os == 'Windows'
         shell: pwsh

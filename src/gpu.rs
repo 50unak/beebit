@@ -229,6 +229,8 @@ impl OpenClApi {
 const NO_ANSWER: i32 = i32::MIN;
 /// A card that does not finish one layer (or one token) in this time has stopped.
 const NO_ANSWER_AFTER: Duration = Duration::from_secs(20);
+/// The same for the short measurement at the start, which takes milliseconds.
+const PROBE_ANSWER_AFTER: Duration = Duration::from_secs(5);
 
 impl OpenClApi {
     fn stopped(&self) -> bool {
@@ -241,6 +243,36 @@ impl OpenClApi {
             let _ = self.fault.compare_exchange(0, err, Ordering::Relaxed, Ordering::Relaxed);
         }
         err == CL_SUCCESS
+    }
+
+    /// Waits for a command that was sent to the card (`clFlush` first). The waiting is done here and not inside the
+    /// driver, which may never come back when the card is reset. `false`: the card has stopped.
+    unsafe fn wait_event(&self, ev: ClEvent, limit: Duration) -> bool {
+        let (mut waited, mut last) = (Duration::ZERO, Instant::now());
+        loop {
+            let mut state: ClInt = 0;
+            let p = &mut state as *mut ClInt as *mut c_void;
+            let err = (self.clGetEventInfo)(ev, CL_EVENT_COMMAND_EXECUTION_STATUS, 4, p, ptr::null_mut());
+            // A finished command is 0, a waiting one more, a failed one less.
+            if !self.check(err) || !self.check(state.min(0)) {
+                return false;
+            }
+            if state == 0 {
+                let _ = (self.clReleaseEvent)(ev);
+                return true;
+            }
+            if waited < Duration::from_millis(50) {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // A computer that slept in between must not look like a card that did.
+            waited += last.elapsed().min(Duration::from_millis(100));
+            last = Instant::now();
+            if waited > limit {
+                return self.check(NO_ANSWER);
+            }
+        }
     }
 }
 
@@ -304,6 +336,22 @@ unsafe impl Send for GpuDeviceInfo {}
 unsafe impl Sync for GpuDeviceInfo {}
 
 impl GpuDeviceInfo {
+    /// Whether BeeBit was tried on cards of this maker. `auto` takes no others: a wrong answer is worse than a slow one.
+    pub fn is_tested(&self) -> bool {
+        let v = self.vendor.to_ascii_lowercase();
+        v.contains("nvidia") || v.contains("intel")
+    }
+
+    /// Whether `mode` may take this card without being told its number.
+    fn allowed(&self, mode: GpuLayersMode) -> bool {
+        !self.is_unified_memory && (mode != GpuLayersMode::Auto || self.is_tested())
+    }
+
+    /// The best card has the largest value.
+    fn rank(&self) -> (bool, u64) {
+        (self.is_tested(), self.vram_bytes.saturating_mul(self.compute_units as u64))
+    }
+
     /// Tokens of a prompt that are read at once. A small matrix gives too few groups for a card with many units,
     /// more tokens fill them; on a small card they would only take memory.
     fn batch_tokens(&self) -> usize {
@@ -333,6 +381,11 @@ pub fn no_card_reason() -> &'static str {
     } else {
         "No OpenCL GPU detected on this machine"
     }
+}
+
+/// The card that is taken when the user asks for one without a number.
+pub fn best_card() -> Option<GpuDeviceInfo> {
+    list_gpu_devices().into_iter().max_by_key(|d| (!d.is_unified_memory, d.rank()))
 }
 
 pub fn list_gpu_devices() -> Vec<GpuDeviceInfo> {
@@ -1073,17 +1126,17 @@ pub fn rooms_on_cards(mode: GpuLayersMode, device: Option<usize>) -> Vec<u64> {
     if let Some(i) = device {
         return named(&i).map(|d| sum(&[d])).into_iter().collect();
     }
-    let mut own: Vec<_> = devs.iter().filter(|d| !d.is_unified_memory).collect();
-    own.sort_by_key(|d| std::cmp::Reverse(d.vram_bytes.saturating_mul(d.compute_units as u64)));
+    let mut own: Vec<_> = devs.iter().filter(|d| d.allowed(mode)).collect();
+    own.sort_by_key(|d| std::cmp::Reverse(d.rank()));
     if own.is_empty() { Vec::new() } else { vec![sum(&own[..1]), sum(&own)] }
 }
 
 impl GpuEngine {
     /// The other cards with their own memory, the best first, for a model that does not fit on this one.
-    pub fn other_cards(&self) -> Vec<usize> {
+    pub fn other_cards(&self, mode: GpuLayersMode) -> Vec<usize> {
         let mut devs = list_gpu_devices_with_api(&self.api);
-        devs.retain(|d| d.index != self.device.index && !d.is_unified_memory);
-        devs.sort_by_key(|d| std::cmp::Reverse(d.vram_bytes.saturating_mul(d.compute_units as u64)));
+        devs.retain(|d| d.index != self.device.index && d.allowed(mode));
+        devs.sort_by_key(|d| std::cmp::Reverse(d.rank()));
         devs.iter().map(|d| d.index).collect()
     }
 
@@ -1155,14 +1208,19 @@ impl GpuEngine {
             }
         } else {
             // Auto-select best dedicated VRAM GPU; fall back to integrated only if user explicitly passed Exact(n) or All.
-            let best_discrete = devs
-                .iter()
-                .filter(|d| !d.is_unified_memory)
-                .max_by_key(|d| d.vram_bytes.saturating_mul(d.compute_units as u64));
+            let best_discrete = devs.iter().filter(|d| d.allowed(mode)).max_by_key(|d| d.rank());
             match best_discrete {
                 Some(d) => d.clone(),
                 None => match mode {
-                    GpuLayersMode::Auto | GpuLayersMode::CpuOnly => return Ok(None),
+                    GpuLayersMode::Auto | GpuLayersMode::CpuOnly => {
+                        if let Some(d) = devs.iter().find(|d| d.allowed(GpuLayersMode::All)) {
+                            eprintln!(
+                                "[BeeBit GPU] {} is not used by itself: BeeBit was not tested on cards of this maker yet. Try it with --gpu-layers all or the CPU/GPU button of the app.",
+                                d.name
+                            );
+                        }
+                        return Ok(None);
+                    }
                     GpuLayersMode::All | GpuLayersMode::Exact(_) => devs
                         .iter()
                         .max_by_key(|d| d.vram_bytes.saturating_mul(d.compute_units as u64))
@@ -1192,15 +1250,22 @@ impl GpuEngine {
                 eprintln!("[GPU PROF] probe of {}: {gpu_gbs:.1} GB/s, processor {cpu_gbs:.1} GB/s", device.name);
             }
             if gpu_gbs < cpu_gbs * 1.15 {
-                eprintln!(
-                    "[BeeBit GPU] Auto-mode skipped {} (probe: GPU {:.1} GB/s vs CPU {:.1} GB/s; use --gpu-layers all to force VRAM offload).",
-                    device.name, gpu_gbs, cpu_gbs
-                );
-                unsafe {
-                    kernels.release(&api);
-                    let _ = (api.clReleaseProgram)(program);
-                    let _ = (api.clReleaseCommandQueue)(queue);
-                    let _ = (api.clReleaseContext)(ctx);
+                if gpu_gbs == 0.0 {
+                    eprintln!("[BeeBit GPU] {} failed a short test (an error, no answer or wrong numbers) and is not used.", device.name);
+                } else {
+                    eprintln!(
+                        "[BeeBit GPU] Auto-mode skipped {} (probe: GPU {:.1} GB/s vs CPU {:.1} GB/s; use --gpu-layers all to force VRAM offload).",
+                        device.name, gpu_gbs, cpu_gbs
+                    );
+                }
+                // Every call into the driver of a stopped card may hang: then all is left to the end of the process.
+                if !api.stopped() {
+                    unsafe {
+                        kernels.release(&api);
+                        let _ = (api.clReleaseProgram)(program);
+                        let _ = (api.clReleaseCommandQueue)(queue);
+                        let _ = (api.clReleaseContext)(ctx);
+                    }
                 }
                 return Ok(None);
             }
@@ -1304,8 +1369,7 @@ impl GpuEngine {
         (first.min(pos), &rows[..pos.saturating_sub(first).min(rows.len())])
     }
 
-    /// Waits until at most `left` commands are unfinished. The waiting is done here and not inside the
-    /// driver, which may never come back when the card is reset. `false`: the card has stopped.
+    /// Waits until at most `left` commands are unfinished. `false`: the card has stopped.
     fn wait_until_left(&self, left: usize) -> bool {
         let mut pending = self.pending.borrow_mut();
         if self.api.stopped() {
@@ -1321,32 +1385,9 @@ impl GpuEngine {
             }
             let limit = if self.test_stop > 0 { Duration::from_secs(2) } else { NO_ANSWER_AFTER };
             while pending.len() > left {
-                let ev = pending[0].0;
-                let (mut waited, mut last) = (Duration::ZERO, Instant::now());
-                loop {
-                    let mut state: ClInt = 0;
-                    let p = &mut state as *mut ClInt as *mut c_void;
-                    let err = (self.api.clGetEventInfo)(ev, CL_EVENT_COMMAND_EXECUTION_STATUS, 4, p, ptr::null_mut());
-                    // A finished command is 0, a waiting one more, a failed one less.
-                    if !self.api.check(err) || !self.api.check(state.min(0)) {
-                        return false;
-                    }
-                    if state == 0 {
-                        break;
-                    }
-                    if waited < Duration::from_millis(50) {
-                        std::thread::yield_now();
-                    } else {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    // A computer that slept in between must not look like a card that did.
-                    waited += last.elapsed().min(Duration::from_millis(100));
-                    last = Instant::now();
-                    if waited > limit {
-                        return self.api.check(NO_ANSWER);
-                    }
+                if !self.api.wait_event(pending[0].0, limit) {
+                    return false;
                 }
-                let _ = (self.api.clReleaseEvent)(ev);
                 pending.pop_front();
             }
         }
@@ -2636,6 +2677,7 @@ impl GpuEngine {
 
 /// Multiplies a 14 MiB matrix (larger than a laptop's cache) by one token on the GPU, with the kernel that writes, and
 /// on the CPU: `(gpu_gb_per_s, cpu_gb_per_s)`. Takes about 0.1 s, most of it to wake the card.
+/// The card gets 0 when it gives an error, no answer or other numbers than the CPU.
 /// The matrix is Q4, or that of BitNet (`ternary`): there the card has no whole-number kernel, and the CPU needs few steps.
 fn benchmark_gpu_vs_cpu_probe(
     api: &OpenClApi,
@@ -2697,6 +2739,8 @@ fn benchmark_gpu_vs_cpu_probe(
     let cpu_s = t_cpu.elapsed().as_secs_f64().max(1e-6);
     pool.exit_burst();
     let cpu_gbs = (bytes_total / 1e9) / cpu_s;
+    // All rows are the same.
+    let want = if ternary { gemv_tile4_i2s_w158a8(&tiles_i2s[..bpr], &act_i8, 1.0)[0] } else { gemv_tile4_q4(&tiles_q4[..bpr], &act)[0] };
 
     // 2. GPU GEMV probe
     let mut used = 0usize;
@@ -2743,14 +2787,38 @@ fn benchmark_gpu_vs_cpu_probe(
                     _ => enqueue_matmul(api, queue, kernels, &mat, &g_x, &g_out, 1, 0, rows),
                 }
             }
-            let _ = (api.clFinish)(queue);
-            t.elapsed().as_secs_f64().max(1e-6)
+            let mut ev: ClEvent = ptr::null_mut();
+            let done = !api.stopped()
+                && api.check((api.clEnqueueMarkerWithWaitList)(queue, 0, ptr::null(), &mut ev))
+                && api.check((api.clFlush)(queue))
+                && api.wait_event(ev, PROBE_ANSWER_AFTER);
+            done.then(|| t.elapsed().as_secs_f64().max(1e-6))
         };
         // A sleeping card needs some time to reach its clock.
         let start = std::time::Instant::now();
-        let mut best = passes();
-        while start.elapsed() < Duration::from_millis(80) {
-            best = best.min(passes());
+        let mut best = f64::MAX;
+        while best == f64::MAX || start.elapsed() < Duration::from_millis(80) {
+            // Every call into the driver of a stopped card may hang: its buffers are left as they are.
+            let Some(s) = passes() else { return (0.0, cpu_gbs) };
+            best = best.min(s);
+        }
+        let mut got = vec![0f32; rows];
+        let mut ev: ClEvent = ptr::null_mut();
+        let dst = got.as_mut_ptr() as *mut c_void;
+        let read = api.check((api.clEnqueueReadBuffer)(
+            queue, g_out.mem, CL_FALSE, 0, rows * 4, dst, 0, ptr::null(), &mut ev as *mut ClEvent as *mut c_void,
+        )) && api.check((api.clFlush)(queue))
+            && api.wait_event(ev, PROBE_ANSWER_AFTER);
+        if !read {
+            // The card may still write there.
+            std::mem::forget(got);
+            return (0.0, cpu_gbs);
+        }
+        if got.iter().any(|g| !((g - want).abs() <= 0.01 * want.abs())) {
+            if gpu_profile_enabled() {
+                eprintln!("[GPU PROF] probe: {} from the card, {want} from the processor", got[0]);
+            }
+            best = f64::INFINITY;
         }
         for b in [&mat.buf, &g_x, &g_out].into_iter().chain(quant.iter().flatten()) {
             let _ = (api.clReleaseMemObject)(b.mem);
@@ -6122,6 +6190,27 @@ mod tests {
         }
     }
 
+    /// `auto` takes only cards of makers BeeBit was tried on; asked for by hand, the others work too, after the tested ones.
+    #[test]
+    fn auto_takes_only_tested_cards() {
+        let card = |vendor: &str, gb: u64, own: bool| GpuDeviceInfo {
+            index: 0,
+            name: vendor.into(),
+            vendor: vendor.into(),
+            vram_bytes: gb << 30,
+            max_alloc_bytes: gb << 28,
+            compute_units: 8,
+            max_wg_size: 256,
+            is_unified_memory: !own,
+            device_id: ptr::null_mut(),
+        };
+        let (amd, nv) = (card("Advanced Micro Devices, Inc.", 16, true), card("NVIDIA Corporation", 8, true));
+        assert!(!amd.allowed(GpuLayersMode::Auto) && amd.allowed(GpuLayersMode::All) && amd.allowed(GpuLayersMode::Exact(3)));
+        assert!(nv.allowed(GpuLayersMode::Auto) && card("Intel(R) Corporation", 8, true).allowed(GpuLayersMode::Auto));
+        assert!(!card("Intel(R) Corporation", 8, false).allowed(GpuLayersMode::All));
+        assert!(nv.rank() > amd.rank());
+    }
+
     /// The measurement of `auto` runs in both of its formats on every card (0 would mean that the card failed).
     #[test]
     fn speed_probe_gives_numbers() {
@@ -6137,6 +6226,10 @@ mod tests {
                     let (card, cpu) = benchmark_gpu_vs_cpu_probe(&api, ctx, q, &kernels, &pool, ternary);
                     assert!(card > 0.0 && cpu > 0.0, "{}, ternary {ternary}: card {card} GB/s, processor {cpu} GB/s", dev.name);
                 }
+                // A card that gave an error is not "very fast".
+                api.fault.store(-5, Ordering::Relaxed);
+                assert_eq!(benchmark_gpu_vs_cpu_probe(&api, ctx, q, &kernels, &pool, false).0, 0.0, "{}", dev.name);
+                api.fault.store(0, Ordering::Relaxed);
                 kernels.release(&api);
                 let _ = (api.clReleaseProgram)(program);
                 let _ = (api.clReleaseCommandQueue)(q);

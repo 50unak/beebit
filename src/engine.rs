@@ -2023,7 +2023,7 @@ impl Engine {
         // Other cards help only a model that is too large for the first: every token goes through all of them in turn.
         let more = match cards.first() {
             Some(_) if !fixed.is_empty() => fixed[1..].to_vec(),
-            Some(g) if gpu_device.is_none() => g.other_cards(),
+            Some(g) if gpu_device.is_none() => g.other_cards(gpu_mode),
             _ => Vec::new(),
         };
         for device in more {

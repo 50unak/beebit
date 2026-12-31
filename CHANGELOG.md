@@ -2,7 +2,7 @@
 
 All notable changes to BeeBit are documented in this file.
 
-## [Unreleased]
+## [0.9.7] - unreleased
 
 Speeds are tokens per second, v0.9.6 -> now unless it says otherwise.
 
@@ -30,24 +30,31 @@ Speeds are tokens per second, v0.9.6 -> now unless it says otherwise.
 - **ARM: long texts are read 3 times and written twice as fast.** Qwen3-1.7B `Q4_K_M` after 884 tokens on a 2-core server (Neoverse-N2): reads 17.5 -> 51.9, writes 7.1 -> 14.8.
 - **AVX-512: long texts are read 4 to 25% and answered 4 to 15% faster** (Qwen3-1.7B after 2000 tokens, four AMD and Intel servers).
 - **Small graphics cards are used by themselves when they are faster than the processor.** Before, `auto` skipped every card with fewer than 4 units; now a short measurement in the format of the file decides. MX230 (2 GB) in a laptop, Qwen3-1.7B: reads 69 -> 255, writes 12 -> 25; BitNet stays on the processor there, which is faster.
+- **Cards of makers BeeBit was not tested on (AMD among them) are no longer used by themselves.** Switch them on with the CPU/GPU button or `--gpu-layers all`.
 - A reply without a length limit from the client is no longer cut at 128 tokens.
 - The program file grew to about 3.3 MB (Qwen4, more model families on the card, tools); the size limit checked in CI is now 4 MiB instead of 3.
 - When a chat is longer than the context, the last question and the newest tool results always stay, and the app says what was left out.
 
 ### Fixed
-- **macOS: BeeBit did not know how much RAM is free.** So experts were never read from disk, and the context had no limit. Now it works as on Windows and Linux.
+- **macOS: BeeBit did not know how much RAM is free.** So experts were never read from disk, and the context had no limit. Now it is measured as on Windows and Linux. (A model larger than the RAM was not tried on a Mac yet.)
 - Stop works while a long prompt is read, and a stopped reply is not read again.
 - Gemma 4 12B and 26B no longer read their last reply again before every question. Six conversations waited half as long.
 - Tool calls of Gemma 4, Muse, Phi and Llama models are understood.
 - Two windows with the same chat no longer overwrite each other. Deleting a chat asks first.
 - A model file that does not open no longer stops the app from starting.
 - A card that stops answering no longer freezes the program: the processor goes on.
+- A card that gives an error or wrong numbers in the measurement at the start is not used.
+- When two starts of the app in a row do not finish, the next one leaves the graphics card alone and says so.
+- A download that the server ends too early is no longer taken for a whole model; the next try goes on from there.
+- A model on HuggingFace whose parts lie apart, and files in `Q2_0`, are marked as not supported before the download.
+- Windows: the program file no longer needs the Visual C++ runtime.
 - `SHA256SUMS.txt` can be checked with `sha256sum -c` for the Windows file too.
 
 ### Security
 - The server limits connections, slow clients and the size of a request's head.
 - Control tokens in messages, files and tool results are read as plain text.
 - Damaged model files are refused with a message.
+- A download that began over HTTPS does not follow a redirect to plain HTTP.
 - The app's page can load nothing from other sites and cannot be put into another page.
 
 ## [0.9.6] - 2026-12-25

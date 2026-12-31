@@ -45,7 +45,7 @@ One file of about 3.3 MB, written in pure Rust with no external crates.
 
 ## Features
 
-- **Big models on a CPU.** Mixture-of-experts models up to 35B write about 8 to 11 tokens per second on 4 CPU threads.
+- **Big models on a CPU.** Mixture-of-experts models up to 35B write about 6 to 11 tokens per second on 4 CPU threads.
 - **Works when RAM is short.** If such a model does not fit, BeeBit reads the missing parts from disk while it runs.
 - **Small files.** 1-bit to 8-bit GGUF models run in their original bits, without conversion.
 - **Your choice of interface.** Desktop app, terminal, command line, HTTP API, MCP server and C library.
@@ -54,6 +54,7 @@ One file of about 3.3 MB, written in pure Rust with no external crates.
 ## New in 0.9.7
 
 - **A graphics card for almost every model.** It is used by itself when it is faster than the processor, and you can switch it off.
+  Cards we could not test yet, such as AMD, have to be switched on by hand.
   A model too large for one card is shared among several, or between the card and the processor.
 - **New models.** Qwen4 35B, Muse Glimmer 1.5 30B, Phi-4 14B, and models that come in several files.
 - **Tools in the app.** The model can use your MCP servers. You are asked before every call.
@@ -151,10 +152,10 @@ and how fast your disk is.
 
 ## How 0.9.7 was tested
 
-- **10 model files, 0.9.6 against 0.9.7** on the same processors: the same words, the same quality score, and none got slower.
-- **17 models on NVIDIA Tesla T4 cards and 15 files on a small laptop card** (MX230): sensible answers, and the quality score is that of
-  the processor within about 1%. Gemma 4 is the exception: its score swings more, so a difference of a few percent would not show.
-- **Every button of the app** was pressed on Windows.
+- **10 model files, 0.9.6 against 0.9.7** on the same processors: the same words, the same quality score, and none got slower beyond the usual variation.
+- **17 models on NVIDIA Tesla T4 cards and 15 files on a small laptop card** (MX230): sensible answers from all. For 11 of the 17 the quality
+  score was also compared with the processor: at most 0.6% apart. The score of Gemma 4 swings more, so a difference of a few percent would not show.
+- **The app** was tried button by button on Windows. On Linux and macOS its window was not tried, only the automatic tests ran.
 - **About 180 automatic tests** pass on Windows, Linux and macOS.
 - From 0.9.6, not repeated: two runs of two hours without a pause, and a number hidden in texts of up to 8000 tokens (found 21 out of 21 times).
 
@@ -190,6 +191,7 @@ It listens only on your own computer unless you allow more ([security](SECURITY.
 - 1-bit and 2-bit files are smaller, but answer worse than 4-bit ones, mostly in small models. Use 1-bit files only for
   models of about 30B and larger. For Gemma 4 26B take Google's QAT `Q4_0` file.
 - A graphics card is optional (OpenCL). Qwen4 and Gemma 4 E2B / E4B run on the processor only. Tested on NVIDIA and Intel, not on AMD or Apple.
+  If you have an AMD card, please switch it on and [tell us](https://github.com/layer8labs8/beebit/issues/new/choose) how it went.
 - No pictures or audio, text only.
 
 ## Help and contributing

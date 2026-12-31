@@ -451,6 +451,8 @@ pub struct HfGgufFile {
     pub filename: String,
     pub size_bytes: u64,
     pub url: String,
+    /// Every part of a model in several files lies next to the first.
+    pub whole: bool,
 }
 
 /// Validates and normalizes a HuggingFace repository ID (`owner/repo` or `https://huggingface.co/owner/repo[...]`).
@@ -551,6 +553,7 @@ pub fn parse_hf_tree_json(repo_id: &str, body: &str) -> Vec<HfGgufFile> {
                 filename: fname,
                 size_bytes,
                 url,
+                whole: true,
             });
         } else {
             i += 1;
@@ -562,7 +565,8 @@ pub fn parse_hf_tree_json(repo_id: &str, body: &str) -> Vec<HfGgufFile> {
         let path = PathBuf::from(&f.path);
         let Some((_, part, _)) = part_of_name(&path) else { return true };
         let all = part_paths(&path);
-        f.size_bytes = parts.iter().filter(|(p, _)| all.contains(p)).map(|(_, n)| n).sum();
+        let there: Vec<u64> = parts.iter().filter(|(p, _)| all.contains(p)).map(|(_, n)| *n).collect();
+        (f.size_bytes, f.whole) = (there.iter().sum(), there.len() == all.len());
         part == 1
     });
     let quant_tier = |name: &str| -> u8 {
@@ -712,7 +716,7 @@ const QUANT_NAMES: &[(&str, bool)] = &[
     ("IQ4_NL", true), ("IQ1_S", true), ("IQ1_M", true), ("IQ2_S", true), ("IQ2_M", true),
     ("IQ3_S", true), ("IQ3_M", true), ("TQ1_0", false), ("TQ2_0", false), ("MXFP4", false),
     ("Q2_K", true), ("Q3_K", true), ("Q4_K", true), ("Q5_K", true), ("Q6_K", true), ("Q8_K", true),
-    ("Q8_0", true), ("Q4_0", true), ("Q4_1", true), ("Q5_0", true), ("Q5_1", true),
+    ("PTQ1_0", false), ("PQ2_0", false), ("Q2_0", false), ("Q8_0", true), ("Q4_0", true), ("Q4_1", true), ("Q5_0", true), ("Q5_1", true),
     ("BF16", true), ("F16", true), ("F32", true), ("I2_S", true),
 ];
 
@@ -838,6 +842,8 @@ pub fn addon_note(filename: &str) -> Option<&'static str> {
         Some("draft model add-on, not a chat model")
     } else if n.contains("imatrix") {
         Some("quantization data, not a chat model")
+    } else if n.contains("-ngram-") {
+        Some("a table that belongs to a model, not a chat model")
     } else {
         None
     }
@@ -864,7 +870,7 @@ pub fn fetch_gguf_head(url: &str) -> io::Result<GgufHead> {
     let bytes = {
         use std::process::Command;
         let out = Command::new("curl")
-            .args(["-fsSL", "--max-time", "25", "-r", &format!("0-{}", HEAD - 1), "--"])
+            .args(["-fsSL", "--proto-redir", redirects_to(url), "--max-time", "25", "-r", &format!("0-{}", HEAD - 1), "--"])
             .arg(url)
             .output()
             .map_err(|e| io::Error::new(e.kind(), format!("Failed to invoke curl: {e}")))?;
@@ -982,7 +988,7 @@ fn https_get_text_raw(url: &str, max_bytes: usize) -> io::Result<String> {
     {
         use std::process::Command;
         let out = Command::new("curl")
-            .args(["-fsSL", "--max-time", "25", "--"])
+            .args(["-fsSL", "--proto-redir", redirects_to(url), "--max-time", "25", "--"])
             .arg(url)
             .output()
             .map_err(|e| io::Error::new(e.kind(), format!("Failed to invoke curl: {e}")))?;
@@ -1066,9 +1072,17 @@ fn pull_all_parts(spec: &str, dest_dir: &Path, skip_verify: bool, allow_insecure
     if folder.is_empty() || names.len() == 1 {
         return pull_model_inner(spec, dest_dir, skip_verify, allow_insecure_http, progress);
     }
-    if let (Some(p), Some(size)) = (progress, hf_file_size(folder, &names[0])) {
-        p.whole.store(size, Ordering::Relaxed);
-        p.set_total(0);
+    if let Some(f) = hf_file(folder, &names[0]) {
+        if !f.whole {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("This page does not have all {} files of {} next to each other: BeeBit cannot download such a model yet", names.len(), f.filename),
+            ));
+        }
+        if let Some(p) = progress {
+            p.whole.store(f.size_bytes, Ordering::Relaxed);
+            p.set_total(0);
+        }
     }
     let mut first = None;
     for (i, part) in names.iter().enumerate() {
@@ -1083,12 +1097,12 @@ fn pull_all_parts(spec: &str, dest_dir: &Path, skip_verify: bool, allow_insecure
     first.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no files to download"))
 }
 
-/// Bytes of the model whose first file is `name` in `folder` of a HuggingFace repo (`https://huggingface.co/<owner>/<repo>/resolve/main/...`).
-fn hf_file_size(folder: &str, name: &Path) -> Option<u64> {
+/// The model whose first file is `name` in `folder` of a HuggingFace repo (`https://huggingface.co/<owner>/<repo>/resolve/main/...`).
+fn hf_file(folder: &str, name: &Path) -> Option<HfGgufFile> {
     let (repo, dir) = folder.strip_prefix("https://huggingface.co/")?.split_once("/resolve/main")?;
     let path = format!("{dir}/{}", name.display());
     let (_, files) = list_hf_repo_ggufs(repo).ok()?;
-    files.iter().find(|f| f.path == path.trim_start_matches('/')).map(|f| f.size_bytes)
+    files.into_iter().find(|f| f.path == path.trim_start_matches('/'))
 }
 
 fn pull_model_inner(
@@ -1246,6 +1260,12 @@ fn download_with_resume_progress(
     }
 }
 
+/// Where `curl` may be sent on to: from HTTPS only to HTTPS.
+#[cfg(not(windows))]
+fn redirects_to(url: &str) -> &'static str {
+    if url.starts_with("https://") { "=https" } else { "=http,https" }
+}
+
 #[cfg(not(windows))]
 fn curl_download(
     url: &str,
@@ -1258,7 +1278,7 @@ fn curl_download(
         p.set_total(tot);
     }
     let mut cmd = Command::new("curl");
-    cmd.args(["-fSL", "-C", "-", "-o"]).arg(part_path);
+    cmd.args(["-fSL", "--proto-redir", redirects_to(url), "-C", "-", "-o"]).arg(part_path);
     if progress.is_some() {
         cmd.arg("-sS")
             .arg("--")
@@ -1402,7 +1422,8 @@ fn winhttp_get_bytes_range(url: &str, max_bytes: usize, range: Option<usize>) ->
     const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: Dword = 0;
     const WINHTTP_FLAG_SECURE: Dword = 0x0080_0000;
     const WINHTTP_OPTION_REDIRECT_POLICY: Dword = 88;
-    const WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS: Dword = 2;
+    /// Redirects are followed, but not from HTTPS to HTTP.
+    const WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP: Dword = 1;
     const WINHTTP_QUERY_STATUS_CODE: Dword = 19;
     const WINHTTP_QUERY_FLAG_NUMBER: Dword = 0x2000_0000;
 
@@ -1469,7 +1490,7 @@ fn winhttp_get_bytes_range(url: &str, max_bytes: usize, range: Option<usize>) ->
             winhttp_close(session);
             FreeLibrary(hmod);
         };
-        let policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
         let _ = winhttp_set_opt(req, WINHTTP_OPTION_REDIRECT_POLICY, &policy as *const Dword as *const c_void, 4);
         let range_hdr = range.map(|n| to_wide(&format!("Range: bytes=0-{}\r\n", n.saturating_sub(1))));
         let (hdr_ptr, hdr_len) = match &range_hdr {
@@ -1590,7 +1611,8 @@ fn winhttp_download(
     const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: Dword = 0;
     const WINHTTP_FLAG_SECURE: Dword = 0x0080_0000;
     const WINHTTP_OPTION_REDIRECT_POLICY: Dword = 88;
-    const WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS: Dword = 2;
+    /// Redirects are followed, but not from HTTPS to HTTP.
+    const WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP: Dword = 1;
     const WINHTTP_ADDREQ_FLAG_ADD: Dword = 0x2000_0000;
     const WINHTTP_QUERY_STATUS_CODE: Dword = 19;
     const WINHTTP_QUERY_CONTENT_LENGTH: Dword = 5;
@@ -1696,7 +1718,7 @@ fn winhttp_download(
         };
 
         // Follow HuggingFace 302 redirects to CDN hosts cleanly
-        let policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
         let _ = winhttp_set_opt(
             req,
             WINHTTP_OPTION_REDIRECT_POLICY,
@@ -1863,7 +1885,14 @@ fn winhttp_download(
             t0.elapsed().as_secs_f64()
         );
         cleanup(req, conn, session, hmod);
-        Ok(())
+        // What came stays: the next try goes on from there.
+        match total_bytes {
+            Some(t) if downloaded < t => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("The connection ended after {downloaded} of {t} bytes; start the download again to go on from there"),
+            )),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -2081,6 +2110,35 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A server that ends the connection early: no model file appears, and the next try brings the rest.
+    #[test]
+    fn a_download_that_ends_early_is_not_a_model() {
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 / 3) as u8).collect();
+        let (server, all) = (std::net::TcpListener::bind("127.0.0.1:0").unwrap(), data.clone());
+        let url = format!("http://{}/short.gguf", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (i, mut c) in server.incoming().flatten().enumerate() {
+                let mut req = Vec::new();
+                let mut b = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") && c.read(&mut b).unwrap_or(0) == 1 {
+                    req.push(b[0]);
+                }
+                let req = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                let from: usize = req.split("range: bytes=").nth(1).and_then(|r| r.split('-').next()?.parse().ok()).unwrap_or(0);
+                let status = if from > 0 { "206 Partial Content" } else { "200 OK" };
+                let range = format!("Content-Range: bytes {from}-{}/{}\r\n", all.len() - 1, all.len());
+                let _ = write!(c, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{range}Connection: close\r\n\r\n", all.len() - from);
+                let _ = c.write_all(if i == 0 { &all[..100_000] } else { &all[from..] });
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("beebit_short_{}", std::process::id()));
+        let get = || pull_model_with_progress(&url, &dir, false, true, None);
+        assert!(get().is_err());
+        assert!(!dir.join("short.gguf").exists());
+        assert_eq!(fs::read(get().unwrap()).unwrap(), data);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn unfinished_downloads_of_two_repositories_do_not_mix() {
         let a = part_name("model-Q4.gguf", "https://h.co/a/r/resolve/main/model-Q4.gguf", false);
@@ -2103,5 +2161,14 @@ mod tests {
         let got: Vec<_> = parse_hf_tree_json("o/r", &json).into_iter().map(|f| (f.path, f.size_bytes)).collect();
         assert_eq!(got, [("Q4/m-Q4_K_M-00001-of-00002.gguf".to_string(), 130), ("Q8/m-Q8_0-00001-of-00002.gguf".to_string(), 240)]);
         assert_eq!(quant_of_filename("m-UD-Q4_K_M-00001-of-00002.gguf"), Some(("Q4_K_M".into(), true)));
+        for (name, quant) in [("Bonsai-27B-Q2_0.gguf", "Q2_0"), ("Bonsai-27B-PQ2_0.gguf", "PQ2_0"), ("b-TQ2_0.gguf", "TQ2_0")] {
+            assert_eq!(quant_of_filename(name), Some((quant.into(), false)));
+        }
+        assert_eq!(quant_of_filename("m-Q2_K.gguf"), Some(("Q2_K".into(), true)));
+        // The second file lies elsewhere under another name (Qwen4 with one table for all builds).
+        let json = format!("[{},{}]", file("m-IQ2_S-00001-of-00002.gguf", 100), file("ngram/m-ngram-Q8_0.gguf", 900));
+        let got: Vec<_> = parse_hf_tree_json("o/r", &json).into_iter().map(|f| (f.filename, f.whole)).collect();
+        assert!(addon_note("m-ngram-Q8_0.gguf").is_some());
+        assert!(got.contains(&("m-IQ2_S-00001-of-00002.gguf".to_string(), false)) && got.contains(&("m-ngram-Q8_0.gguf".to_string(), true)));
     }
 }

@@ -76,6 +76,14 @@ jobs:
           if ($n -lt 1 -or $h[0] -eq [IntPtr]::Zero) { throw "Missing embedded icon in beebit.exe!" }
           [RelIconCheck]::DestroyIcon($h[0]) | Out-Null
 
+      - name: Check that the files need no Visual C++ runtime
+        shell: pwsh
+        run: |
+          foreach ($f in "target\release\beebit.exe", "target\release-dll\beebit.dll") {
+            $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path $f)))
+            if ($text -match "(?i)(vcruntime|msvcp|ucrtbase|api-ms-win-crt)[\w-]*\.dll") { throw "$f needs $($Matches[0])" }
+          }
+
       - name: Package beebit-windows-x64.zip
         shell: pwsh
         run: |

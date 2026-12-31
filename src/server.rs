@@ -10,7 +10,7 @@
 
 use crate::fast_head::LmHeadStrategy;
 use crate::gguf::GgufFile;
-use crate::gpu::{list_gpu_devices, GpuLayersMode};
+use crate::gpu::{best_card, GpuLayersMode};
 use crate::memory::process_rss_bytes;
 use crate::pull::{
     addon_note, default_models_dir, discover_local_models, fetch_gguf_head, repo_head_file, list_hf_repo_ggufs, lookup_catalog,
@@ -1574,12 +1574,10 @@ pub(crate) fn format_backend_short(engine: &Engine) -> String {
     }
 }
 
-fn cached_gpu_summary() -> &'static Option<(String, u64)> {
-    static GPU_INFO: OnceLock<Option<(String, u64)>> = OnceLock::new();
-    GPU_INFO.get_or_init(|| {
-        let devs = list_gpu_devices();
-        devs.into_iter().next().map(|d| (d.name, d.vram_bytes))
-    })
+/// Name of the card, and whether BeeBit was tested on cards of its maker.
+fn cached_gpu_summary() -> &'static Option<(String, bool)> {
+    static GPU_INFO: OnceLock<Option<(String, bool)>> = OnceLock::new();
+    GPU_INFO.get_or_init(|| best_card().map(|d| (d.is_tested(), d.name)).map(|(tested, name)| (name, tested)))
 }
 
 /// What the page shows after a start with another model than the wanted one.
@@ -1608,7 +1606,7 @@ fn format_status_json(st: &ServerInfo) -> String {
     let gpu_active = st.gpu_layers > 0;
     let gpu_vram_mb = st.gpu_vram_bytes as f64 / (1024.0 * 1024.0);
     format!(
-        "{{\"status\":\"ok\",\"version\":\"{}\",\"model\":\"{}\",\"arch\":\"{}\",\"mode\":\"{}\",\"thermal\":\"{}\",\"cool_ms\":{},\"backend\":\"{}\",\"layer_ram_mb\":{:.1},\"rss_mb\":{:.1},\"model_file_mb\":{:.1},\"ctx_len\":{},\"ctx_max\":{},\"kv_mb_per_1k\":{:.1},\"ram_free_mb\":{:.0},\"threads\":{},\"has_draft\":{},\"gpu_available\":{},\"gpu_active\":{},\"gpu_layers\":{},\"gpu_vram_mb\":{:.1},\"gpu_name\":\"{}\",\"start_note\":\"{}\"}}",
+        "{{\"status\":\"ok\",\"version\":\"{}\",\"model\":\"{}\",\"arch\":\"{}\",\"mode\":\"{}\",\"thermal\":\"{}\",\"cool_ms\":{},\"backend\":\"{}\",\"layer_ram_mb\":{:.1},\"rss_mb\":{:.1},\"model_file_mb\":{:.1},\"ctx_len\":{},\"ctx_max\":{},\"kv_mb_per_1k\":{:.1},\"ram_free_mb\":{:.0},\"threads\":{},\"has_draft\":{},\"gpu_available\":{},\"gpu_active\":{},\"gpu_layers\":{},\"gpu_vram_mb\":{:.1},\"gpu_name\":\"{}\",\"gpu_tested\":{},\"start_note\":\"{}\"}}",
         env!("CARGO_PKG_VERSION"),
         json_escape(&st.model_name),
         json_escape(&st.arch),
@@ -1630,6 +1628,7 @@ fn format_status_json(st: &ServerInfo) -> String {
         st.gpu_layers,
         gpu_vram_mb,
         json_escape(gpu_detected_name),
+        gpu_detected.as_ref().is_none_or(|(_, tested)| *tested),
         json_escape(&START_NOTE.lock().unwrap_or_else(|e| e.into_inner()))
     )
 }
@@ -1854,6 +1853,8 @@ fn handle_beebit_hf_search(
                         (false, why.to_string())
                     } else if head.is_some() && family.is_none() {
                         (false, format!("{} models are not supported yet", head.as_ref().map_or("", |h| h.arch.as_str())))
+                    } else if !f.whole {
+                        (false, "the page keeps a part of this model under another name: not supported yet".to_string())
                     } else if let Some((q, false)) = &quant {
                         (false, format!("{q} is not supported yet"))
                     } else {

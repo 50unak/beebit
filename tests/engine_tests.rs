@@ -4973,7 +4973,7 @@ fn hf_repo_is_judged_by_its_chat_models() {
     let pick = |names: &[(&str, u64)]| {
         let files: Vec<HfGgufFile> = names
             .iter()
-            .map(|&(n, mb)| HfGgufFile { path: n.into(), filename: n.into(), size_bytes: mb << 20, url: n.into() })
+            .map(|&(n, mb)| HfGgufFile { path: n.into(), filename: n.into(), size_bytes: mb << 20, url: n.into(), whole: true })
             .collect();
         repo_head_file(&files).map(|f| f.filename.clone())
     };

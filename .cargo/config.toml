@@ -2,3 +2,7 @@
 # AVX2 / FMA / F16C micro-kernels are selected dynamically at runtime via
 # `is_x86_feature_detected!` in `src/simd/mod.rs` and `src/tmac.rs`, so the same
 # binary runs cleanly on both older CPUs (scalar fallback) and modern CPUs.
+
+# The C runtime goes into the file: a new Windows does not have vcruntime140.dll.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

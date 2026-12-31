@@ -1615,7 +1615,8 @@ function updateStatusUI(st) {
       ? 'No OpenCL GPU detected (CPU mode)'
       : onGpu
         ? `Active on GPU (${st.gpu_name || 'OpenCL'}, ${fmtMem(st.gpu_vram_mb)} VRAM) — click to switch to CPU`
-        : `Active on CPU — click to offload all layers to ${st.gpu_name || 'OpenCL GPU'}`;
+        : `Active on CPU — click to offload all layers to ${st.gpu_name || 'OpenCL GPU'}` +
+          (st.gpu_tested === false ? ' (cards of this maker are not tested yet)' : '');
   }
   updateFooter();
   if (!activeChat().messages.length) renderThread();
@@ -1837,7 +1838,11 @@ elGpuBtn.addEventListener('click', async () => {
     });
     if (r.ok) {
       state.lastStats = null;
-      updateStatusUI(await r.json());
+      const st = await r.json();
+      updateStatusUI(st);
+      if (st.gpu_active && st.gpu_tested === false) {
+        showNote(`BeeBit was not tested on cards like ${st.gpu_name} yet. If answers look wrong, switch back to CPU.`);
+      }
     } else {
       await showFailure(r, `Not switched to the ${nextMode === 'gpu' ? 'graphics card' : 'processor'}`);
     }

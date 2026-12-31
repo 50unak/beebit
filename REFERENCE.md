@@ -90,6 +90,7 @@ A file in the app that is too long for the context stays attached, and the model
 best, up to about 3000 tokens. Later questions bring their own parts. A chat holds up to 4 MB of text files.
 
 Text that was already read is kept on the disk (`.beekv` next to the models), at most 4 GiB per model.
+A new version of BeeBit starts a new file; the old ones are not deleted by themselves, and you can delete the folder at any time.
 
 ## Speed
 
