@@ -2,7 +2,7 @@
 
 All notable changes to BeeBit are documented in this file.
 
-## [0.9.7] - unreleased
+## [0.9.7] - 2026-12-31
 
 Speeds are tokens per second, v0.9.6 -> now unless it says otherwise.
 
