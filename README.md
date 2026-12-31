@@ -23,7 +23,7 @@ One file of about 3.3 MB, written in pure Rust with no external crates.
 
 <br />
 
-<img src="assets/beebit_app_preview.png" width="880" alt="BeeBit desktop app running Qwen3-1.7B on a laptop CPU" />
+<img src="assets/beebit_app_preview.png" width="880" alt="BeeBit desktop app running Qwen3-1.7B on a laptop with a small graphics card" />
 
 </div>
 
