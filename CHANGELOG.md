@@ -48,6 +48,7 @@ Speeds are tokens per second, v0.9.6 -> now unless it says otherwise.
 - A download that the server ends too early is no longer taken for a whole model; the next try goes on from there.
 - A model on HuggingFace whose parts lie apart, and files in `Q2_0`, are marked as not supported before the download.
 - Windows: the program file no longer needs the Visual C++ runtime.
+- Windows: after BeeBit was closed, the browser of its window kept the port, so the next start took another address.
 - `SHA256SUMS.txt` can be checked with `sha256sum -c` for the Windows file too.
 
 ### Security

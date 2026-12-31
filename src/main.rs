@@ -2136,7 +2136,7 @@ fn cmd_app(args: &[String]) {
 
     let loading = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let allowed_origins = opts.allowed_origins.clone();
-    let loader = listener.try_clone().ok().map(|l| {
+    let loader = listener.try_clone().ok().map(beebit::server::not_for_children).map(|l| {
         let flag = Arc::clone(&loading);
         std::thread::spawn(move || serve_loading_page(l, flag, allowed_origins))
     });

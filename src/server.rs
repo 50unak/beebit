@@ -864,12 +864,32 @@ pub fn run_server_with_listener(
 pub fn handle_connection(stream: TcpStream, shared: Arc<Server>) -> std::io::Result<()> {
     serve_connection(stream, shared, None)
 }
+/// Programs that BeeBit starts (the browser with the app's window, MCP servers) do not get this copy of a socket.
+/// On Windows `try_clone` lets them have it: the port then stayed taken after BeeBit had ended, until the browser ended too.
+#[cfg(windows)]
+pub fn not_for_children<S: std::os::windows::io::AsRawSocket>(copy: S) -> S {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetHandleInformation(handle: usize, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    // SAFETY: the socket is open; only its flag changes.
+    unsafe { SetHandleInformation(copy.as_raw_socket() as usize, HANDLE_FLAG_INHERIT, 0) };
+    copy
+}
+
+/// Elsewhere the copy is closed in started programs anyway.
+#[cfg(not(windows))]
+pub fn not_for_children<S>(copy: S) -> S {
+    copy
+}
+
 
 /// Answers one request, then ends the connection in so many words. Closing the socket is not enough
 /// on Windows: a program started meanwhile (`curl` for a download) inherits it, so the client would
 /// wait for that program to end and then see the connection reset.
 fn serve_connection(stream: TcpStream, shared: Arc<Server>, phone_code: Option<&str>) -> std::io::Result<()> {
-    let end = stream.try_clone()?;
+    let end = not_for_children(stream.try_clone()?);
     let res = answer_request(stream, shared, phone_code);
     let _ = end.shutdown(Shutdown::Write);
     res
@@ -884,7 +904,7 @@ fn answer_request(mut stream: TcpStream, shared: Arc<Server>, phone_code: Option
     if matches!(door, Some(None)) {
         return write_json_error(&mut stream, "503 Service Unavailable", "Too many open connections", None);
     }
-    let mut reader = BufReader::new(Until { stream: stream.try_clone()?, end: Instant::now() + HEAD_TIME });
+    let mut reader = BufReader::new(Until { stream: not_for_children(stream.try_clone()?), end: Instant::now() + HEAD_TIME });
     let mut head_left = MAX_HEAD_BYTES as u64;
     // The next line of the head; nothing when the head is too long.
     let mut next_line = |reader: &mut BufReader<Until>| -> std::io::Result<Option<String>> {
@@ -3993,6 +4013,20 @@ fn ollama_tool_calls_json(calls: &[ToolCall]) -> String {
 #[cfg(test)]
 mod api_json_tests {
     use super::*;
+
+    /// The browser that the app starts lives longer than BeeBit: it must not keep the port.
+    #[test]
+    fn a_started_program_does_not_keep_the_port() {
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = first.local_addr().unwrap();
+        let copy = not_for_children(first.try_clone().unwrap());
+        let (name, args) = if cfg!(windows) { ("ping", ["-n", "20", "127.0.0.1"].as_slice()) } else { ("sleep", ["20"].as_slice()) };
+        let mut child = std::process::Command::new(name).args(args).stdout(std::process::Stdio::null()).spawn().unwrap();
+        drop((first, copy));
+        let still = TcpStream::connect_timeout(&at, Duration::from_millis(700)).is_ok();
+        let _ = (child.kill(), child.wait());
+        assert!(!still, "the started program has the port");
+    }
 
     #[test]
     fn a_reply_is_kept_when_the_next_prompt_repeats_it() {
