@@ -384,7 +384,7 @@ impl RadixKvCache {
     }
 
     fn touch_ram_lru(&mut self, h: u128) {
-        if self.lru.back() == Some(&h) {
+        if self.lru.back() == Some(&h) || !self.ram_blocks.contains_key(&h) {
             return;
         }
         self.lru.retain(|&k| k != h);
@@ -805,5 +805,9 @@ mod tests {
         cache.insert_ram_lru(h_b, Arc::new(CachedBlock { kv_f16: vec![2u16; 128] }));
         assert!(cache.ram_blocks.contains_key(&h_a), "hot block A was evicted instead of LRU block C");
         assert!(!cache.ram_blocks.contains_key(&h_c), "cold block C should have been evicted");
+
+        // Evicted hashes must not be re-inserted into lru.
+        cache.touch_ram_lru(h_c);
+        assert!(!cache.lru.contains(&h_c));
     }
 }
